@@ -403,6 +403,13 @@ class FoliatePWA {
             setTimeout(() => $('#search-input').focus(), 60)
         })
         $('#toc-btn').addEventListener('click', () => this.openDrawer('toc'))
+        $('#fullscreen-btn').addEventListener('click', () => {
+            if (document.fullscreenElement) {
+                document.exitFullscreen?.().catch(() => {})
+            } else {
+                document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {})
+            }
+        })
         $('#settings-btn').addEventListener('click', () => this.openSheet())
         $('#drawer-close-btn').addEventListener('click', () => this.closeModals())
         $('#overlay').addEventListener('click', () => this.closeModals())
