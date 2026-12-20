@@ -2685,8 +2685,7 @@ class FoliatePWA {
         } else {
             for (const st of states) {
                 const card = document.createElement('div')
-                const isHere = st.cfi === this.currentCfi
-                card.className = `position-card${isHere ? '' : ' clickable'}`
+                card.className = 'position-card clickable'
                 const isMe = st.deviceId === myId
                 const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
                 const pct = formatSyncPercent(st.fraction, st.locationLabel || book.locationLabel)
@@ -2695,18 +2694,15 @@ class FoliatePWA {
                 card.innerHTML = `
                     <div class="position-card-top">
                         <span></span>
-                        ${isHere ? '<span class="position-jump-tag">Here</span>' : '<span class="position-jump-tag">Jump</span>'}
                     </div>
                     <div class="position-card-sub"></div>
                 `
                 card.querySelector('.position-card-top span').textContent = label
                 card.querySelector('.position-card-sub').textContent = sub
-                if (!isHere) {
-                    card.addEventListener('click', async () => {
-                        await this.restoreToPosition(book.id, st)
-                        this.closeModals()
-                    })
-                }
+                card.addEventListener('click', async () => {
+                    await this.restoreToPosition(book.id, st)
+                    this.closeModals()
+                })
                 devSec.append(card)
             }
         }
