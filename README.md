@@ -24,6 +24,38 @@ python3 -m http.server 8080
 
 Then open `http://localhost:8080`. Pre-built Iroh WASM artifacts are committed in `sync-wasm/pkg/`, so no build step is required to run locally. To rebuild the WASM module after editing `sync-wasm/src/lib.rs`, run `./sync-wasm/build.sh` (requires Rust with `wasm32-unknown-unknown` and `wasm-bindgen`).
 
+## Always-On Sync Gateway
+
+`sync-gateway/` contains a headless Rust binary (`ebookreader-gateway`) that acts as an always-on Iroh sync hub. It automatically downloads new books and covers from paired devices, honors cross-device delete requests, forwards updates between online devices, and stores its state and books in `$XDG_DATA_HOME/ebookreader-gateway` (default `~/.local/share/ebookreader-gateway`). Browser peers automatically recognize gateways and prefer syncing through them, falling back to direct peer-to-peer connections only when all gateways are offline.
+
+### Building
+
+```bash
+cd sync-gateway
+cargo build --release
+```
+
+### Usage
+
+```bash
+# Show Endpoint ID, XDG data directory, paired peers, and downloaded books (default)
+./target/release/ebookreader-gateway
+
+# Start the gateway (automatically prints a pairing code when no peers are paired yet)
+./target/release/ebookreader-gateway run
+
+# Pair with an existing device using a code from Settings → Sync
+./target/release/ebookreader-gateway run --pair 'reader-pair:v1:...'
+
+# Force printing a fresh pairing code on startup
+./target/release/ebookreader-gateway run --print-pair-code
+```
+
+Optional global flags:
+- `--data-dir <PATH>` — override the XDG data directory
+- `--name <NAME>` — set the device name advertised to paired peers
+- `--relay-url <URL>` — use a custom Iroh relay URL instead of n0's default relays
+
 ## Credits
 
 Powered by [`foliate-js`](https://github.com/johnfactotum/foliate-js).
