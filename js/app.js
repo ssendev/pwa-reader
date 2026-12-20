@@ -238,11 +238,13 @@ function getReaderCSS(settings) {
     const t = getThemeColors(settings)
     const { fontFace, font } = getFontSpec(settings)
     const darkImgCSS = t.scheme === 'dark'
-        ? (settings.darkImages === 'invert'
-            ? 'img, svg image { filter: invert(1) hue-rotate(180deg) !important; }'
-            : settings.darkImages === 'dim'
-                ? 'img, svg image { filter: brightness(0.8) !important; }'
-                : '')
+        ? (settings.darkImages === 'invert-dim'
+            ? 'img, svg, canvas { filter: invert(1) hue-rotate(180deg) brightness(0.75) !important; } svg img, svg svg { filter: none !important; }'
+            : settings.darkImages === 'invert'
+                ? 'img, svg, canvas { filter: invert(1) hue-rotate(180deg) !important; } svg img, svg svg { filter: none !important; }'
+                : settings.darkImages === 'dim'
+                    ? 'img, svg, canvas { filter: brightness(0.75) !important; } svg img, svg svg { filter: none !important; }'
+                    : '')
         : ''
     return `
         @namespace epub "http://www.idpf.org/2007/ops";
@@ -1326,6 +1328,9 @@ class FoliatePWA {
                 return cache.delete('./custom-font.css')
             }).catch(() => {})
         }
+
+        const darkImgMode = t.scheme === 'dark' ? (this.settings.darkImages || 'normal') : 'normal'
+        root.dataset.darkImages = darkImgMode
 
         const meta = document.querySelector('meta[name="theme-color"]')
         if (meta) meta.setAttribute('content', t.bg)

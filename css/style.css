@@ -85,6 +85,27 @@ html, body {
     transition: none !important;
 }
 
+[data-dark-images="dim"] .book-cover-wrap img,
+[data-dark-images="dim"] .drawer-cover,
+[data-dark-images="dim"] .download-book-cover,
+[data-dark-images="dim"] foliate-fxl {
+    filter: brightness(0.75);
+}
+
+[data-dark-images="invert"] .book-cover-wrap img,
+[data-dark-images="invert"] .drawer-cover,
+[data-dark-images="invert"] .download-book-cover,
+[data-dark-images="invert"] foliate-fxl {
+    filter: invert(1) hue-rotate(180deg);
+}
+
+[data-dark-images="invert-dim"] .book-cover-wrap img,
+[data-dark-images="invert-dim"] .drawer-cover,
+[data-dark-images="invert-dim"] .download-book-cover,
+[data-dark-images="invert-dim"] foliate-fxl {
+    filter: invert(1) hue-rotate(180deg) brightness(0.75);
+}
+
 .hidden {
     display: none !important;
 }
