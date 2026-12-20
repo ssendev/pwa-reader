@@ -214,33 +214,35 @@
                 </div>
             </div>
 
-            <div class="setting-row">
-                <label for="font-select">Font</label>
-                <div class="font-select-wrap">
-                    <select id="font-select" class="custom-name-input" aria-label="Font family"></select>
-                    <button id="saved-font-delete-btn" class="btn-small btn-danger hidden" aria-label="Delete saved font">Delete</button>
+            <div class="setting-group font-setting-group">
+                <div class="setting-row">
+                    <label for="font-select">Font</label>
+                    <div class="font-select-wrap">
+                        <select id="font-select" class="custom-name-input" aria-label="Font family"></select>
+                        <button id="saved-font-delete-btn" class="btn-small btn-danger hidden" aria-label="Delete saved font">Delete</button>
+                    </div>
                 </div>
-            </div>
-            <div class="custom-font-panel">
-                <div class="custom-font-actions">
-                    <button id="system-font-btn" class="btn-small btn-secondary">System</button>
-                    <input type="file" id="custom-font-file" accept=".ttf,.otf,.woff,.woff2" hidden>
-                    <button id="custom-font-file-btn" class="btn-small btn-secondary">Load File</button>
-                    <div class="split-menu-wrap">
-                        <button id="google-font-menu-btn" class="btn-small btn-secondary" aria-haspopup="true" aria-expanded="false">Google Fonts ▾</button>
-                        <div id="google-font-menu" class="popover-menu hidden" role="menu">
-                            <a href="https://fonts.google.com/" target="_blank" rel="noopener" class="context-menu-item" role="menuitem">Browse Google Fonts ↗</a>
-                            <div class="popover-google-form">
-                                <input type="text" id="custom-font-name" class="custom-name-input" placeholder="Name, URL, or CSS" aria-label="Google Font name, URL, or CSS">
-                                <button id="google-font-load-btn" class="btn-small">Load Font</button>
+                <div class="custom-font-panel">
+                    <div class="custom-font-actions">
+                        <button id="system-font-btn" class="btn-small btn-secondary">System</button>
+                        <input type="file" id="custom-font-file" accept=".ttf,.otf,.woff,.woff2" hidden>
+                        <button id="custom-font-file-btn" class="btn-small btn-secondary">Load File</button>
+                        <div class="split-menu-wrap">
+                            <button id="google-font-menu-btn" class="btn-small btn-secondary" aria-haspopup="true" aria-expanded="false">Google Fonts ▾</button>
+                            <div id="google-font-menu" class="popover-menu hidden" role="menu">
+                                <a href="https://fonts.google.com/" target="_blank" rel="noopener" class="context-menu-item" role="menuitem">Browse Google Fonts ↗</a>
+                                <div class="popover-google-form">
+                                    <input type="text" id="custom-font-name" class="custom-name-input" placeholder="Name, URL, or CSS" aria-label="Google Font name, URL, or CSS">
+                                    <button id="google-font-load-btn" class="btn-small">Load Font</button>
+                                </div>
                             </div>
                         </div>
                     </div>
+                    <select id="system-font-select" class="custom-name-input hidden" aria-label="Choose system font"></select>
                 </div>
-                <select id="system-font-select" class="custom-name-input hidden" aria-label="Choose system font"></select>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>UI Font Size (px)</label>
                 <div class="stepper">
                     <button id="ui-font-dec" aria-label="Decrease UI font size">A-</button>
@@ -271,7 +273,7 @@
                 <label>Font Weight</label>
                 <div class="stepper">
                     <button id="fw-dec" aria-label="Decrease font weight">-</button>
-                    <input id="fw-val" class="stepper-input" type="number" min="300" max="700" step="100" placeholder="400" aria-label="Font weight">
+                    <input id="fw-val" class="stepper-input" type="number" min="100" max="900" step="100" placeholder="400" aria-label="Font weight">
                     <button id="fw-inc" aria-label="Increase font weight">+</button>
                 </div>
             </div>
@@ -280,7 +282,7 @@
                 <label>Line Spacing</label>
                 <div class="stepper">
                     <button id="lh-dec" aria-label="Decrease line spacing">-</button>
-                    <input id="lh-val" class="stepper-input" type="number" min="1.1" max="2.2" step="0.1" placeholder="1.5" aria-label="Line spacing">
+                    <input id="lh-val" class="stepper-input" type="number" min="0" max="3" step="0.1" placeholder="1.5" aria-label="Line spacing">
                     <button id="lh-inc" aria-label="Increase line spacing">+</button>
                 </div>
             </div>
@@ -289,7 +291,7 @@
                 <label>Letter Spacing (em)</label>
                 <div class="stepper">
                     <button id="ls-dec" aria-label="Decrease letter spacing">-</button>
-                    <input id="ls-val" class="stepper-input" type="number" min="-0.04" max="0.2" step="0.02" placeholder="0" aria-label="Letter spacing">
+                    <input id="ls-val" class="stepper-input" type="number" min="-0.2" max="0.6" step="0.02" placeholder="0" aria-label="Letter spacing">
                     <button id="ls-inc" aria-label="Increase letter spacing">+</button>
                 </div>
             </div>
@@ -298,7 +300,7 @@
                 <label>Paragraph Gap (em)</label>
                 <div class="stepper">
                     <button id="ps-dec" aria-label="Decrease paragraph spacing">-</button>
-                    <input id="ps-val" class="stepper-input" type="number" min="0" max="2" step="0.1" placeholder="0.5" aria-label="Paragraph spacing">
+                    <input id="ps-val" class="stepper-input" type="number" min="0" max="6" step="0.1" placeholder="0.5" aria-label="Paragraph spacing">
                     <button id="ps-inc" aria-label="Increase paragraph spacing">+</button>
                 </div>
             </div>
@@ -341,7 +343,7 @@
                 <label>Max Width (px)</label>
                 <div class="stepper">
                     <button id="mw-dec" aria-label="Decrease max width">-</button>
-                    <input id="mw-val" class="stepper-input" type="number" min="400" max="1600" step="40" placeholder="720" aria-label="Max width">
+                    <input id="mw-val" class="stepper-input" type="number" min="200" max="8000" step="40" placeholder="720" aria-label="Max width">
                     <button id="mw-inc" aria-label="Increase max width">+</button>
                 </div>
             </div>
@@ -350,7 +352,7 @@
                 <label>Max Height (px)</label>
                 <div class="stepper">
                     <button id="mh-dec" aria-label="Decrease max height">-</button>
-                    <input id="mh-val" class="stepper-input" type="number" min="400" max="2400" step="40" placeholder="1440" aria-label="Max height">
+                    <input id="mh-val" class="stepper-input" type="number" min="200" max="8000" step="40" placeholder="1440" aria-label="Max height">
                     <button id="mh-inc" aria-label="Increase max height">+</button>
                 </div>
             </div>
@@ -430,7 +432,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <div class="sync-setting-label">
                     <label>Storage Permission</label>
                     <span id="storage-persist-status" class="sync-summary-text">Checking…</span>
@@ -441,7 +443,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label for="max-pos-history">Saved Positions</label>
                 <div class="stepper">
                     <button id="max-pos-dec" aria-label="Decrease saved positions">-</button>
@@ -450,7 +452,7 @@
                 </div>
             </div>
 
-            <div class="setting-row sync-setting-row">
+            <div class="setting-row sync-setting-row" data-no-focus>
                 <div class="sync-setting-label">
                     <label>Device Sync</label>
                     <span id="settings-sync-summary" class="sync-summary-text">Off</span>
@@ -458,7 +460,12 @@
                 <button id="open-sync-btn" class="btn-small">Sync Devices</button>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
+                <label>Reset Settings</label>
+                <button id="reset-settings-btn" class="btn-small btn-danger">Reset All</button>
+            </div>
+
+            <div class="setting-row" data-no-focus>
                 <label>About</label>
                 <button id="about-btn" class="btn-small btn-secondary">About Reader</button>
             </div>

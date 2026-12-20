@@ -885,10 +885,44 @@ foliate-view {
     margin: 0 auto 14px;
 }
 
+.sheet.sheet-focused {
+    background: transparent;
+    box-shadow: none;
+    pointer-events: none;
+    scrollbar-width: none;
+}
+
+.sheet.sheet-focused::-webkit-scrollbar {
+    display: none;
+}
+
+.sheet.sheet-focused .sheet-handle,
+.sheet.sheet-focused .sheet-content > :not(.setting-focused) {
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.sheet.sheet-focused .setting-focused {
+    visibility: visible;
+    pointer-events: auto;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
+    padding: 10px 13px;
+    margin: -11px -14px;
+}
+
 .sheet-content {
     display: flex;
     flex-direction: column;
     gap: 16px;
+}
+
+.font-setting-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
 }
 
 .setting-group > label, .setting-row > label {
@@ -1003,7 +1037,6 @@ foliate-view {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    margin-top: -6px;
 }
 
 .custom-font-row,

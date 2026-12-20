@@ -469,6 +469,16 @@ class FoliatePWA {
         })
         $('#library-settings-btn').addEventListener('click', () => this.openSheet())
         this.bindSyncEvents()
+        $('#reset-settings-btn').addEventListener('click', async () => {
+            if (!confirm('Reset all settings to defaults?')) return
+            await this.updateSettings({
+                ...DEFAULT_SETTINGS,
+                customThemes: this.settings.customThemes || [],
+                customFonts: this.settings.customFonts || [],
+            })
+            await this.renderLibrary()
+            this.showToast('Settings reset to defaults')
+        })
         const aboutDialog = $('#about-dialog')
         $('#about-btn').addEventListener('click', () => {
             this.closeModals()
@@ -669,16 +679,16 @@ class FoliatePWA {
         })
 
         $('#lh-dec').addEventListener('click', () =>
-            this.updateSettings({ lineHeight: Math.max(1.1, +(this.settings.lineHeight - 0.1).toFixed(1)) }))
-        bindStepperInput('#lh-val', 'lineHeight', 1.1, 2.2, 1)
+            this.updateSettings({ lineHeight: Math.max(0, +(this.settings.lineHeight - 0.1).toFixed(1)) }))
+        bindStepperInput('#lh-val', 'lineHeight', 0, 3, 1)
         $('#lh-inc').addEventListener('click', () =>
-            this.updateSettings({ lineHeight: Math.min(2.2, +(this.settings.lineHeight + 0.1).toFixed(1)) }))
+            this.updateSettings({ lineHeight: Math.min(3, +(this.settings.lineHeight + 0.1).toFixed(1)) }))
 
         $('#ls-dec').addEventListener('click', () =>
-            this.updateSettings({ letterSpacing: Math.max(-0.04, +((this.settings.letterSpacing || 0) - 0.02).toFixed(2)) }))
-        bindStepperInput('#ls-val', 'letterSpacing', -0.04, 0.2, 2)
+            this.updateSettings({ letterSpacing: Math.max(-0.2, +((this.settings.letterSpacing || 0) - 0.02).toFixed(2)) }))
+        bindStepperInput('#ls-val', 'letterSpacing', -0.2, 0.6, 2)
         $('#ls-inc').addEventListener('click', () =>
-            this.updateSettings({ letterSpacing: Math.min(0.2, +((this.settings.letterSpacing || 0) + 0.02).toFixed(2)) }))
+            this.updateSettings({ letterSpacing: Math.min(0.6, +((this.settings.letterSpacing || 0) + 0.02).toFixed(2)) }))
 
         $('#justify-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-justify]')
@@ -693,28 +703,28 @@ class FoliatePWA {
         })
 
         $('#fw-dec').addEventListener('click', () =>
-            this.updateSettings({ fontWeight: Math.max(300, (this.settings.fontWeight || 400) - 100) }))
-        bindStepperInput('#fw-val', 'fontWeight', 300, 700)
+            this.updateSettings({ fontWeight: Math.max(100, (this.settings.fontWeight || 400) - 100) }))
+        bindStepperInput('#fw-val', 'fontWeight', 100, 900)
         $('#fw-inc').addEventListener('click', () =>
-            this.updateSettings({ fontWeight: Math.min(700, (this.settings.fontWeight || 400) + 100) }))
+            this.updateSettings({ fontWeight: Math.min(900, (this.settings.fontWeight || 400) + 100) }))
 
         $('#ps-dec').addEventListener('click', () =>
             this.updateSettings({ paragraphSpacing: Math.max(0, +((this.settings.paragraphSpacing ?? 0.5) - 0.1).toFixed(1)) }))
-        bindStepperInput('#ps-val', 'paragraphSpacing', 0, 2, 1)
+        bindStepperInput('#ps-val', 'paragraphSpacing', 0, 6, 1)
         $('#ps-inc').addEventListener('click', () =>
-            this.updateSettings({ paragraphSpacing: Math.min(2, +((this.settings.paragraphSpacing ?? 0.5) + 0.1).toFixed(1)) }))
+            this.updateSettings({ paragraphSpacing: Math.min(6, +((this.settings.paragraphSpacing ?? 0.5) + 0.1).toFixed(1)) }))
 
         $('#mw-dec').addEventListener('click', () =>
-            this.updateSettings({ maxWidth: Math.max(400, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) - 40) }))
-        bindStepperInput('#mw-val', 'maxWidth', 400, 1600)
+            this.updateSettings({ maxWidth: Math.max(200, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) - 40) }))
+        bindStepperInput('#mw-val', 'maxWidth', 200, 8000)
         $('#mw-inc').addEventListener('click', () =>
-            this.updateSettings({ maxWidth: Math.min(1600, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) + 40) }))
+            this.updateSettings({ maxWidth: Math.min(8000, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) + 40) }))
 
         $('#mh-dec').addEventListener('click', () =>
-            this.updateSettings({ maxHeight: Math.max(400, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) - 40) }))
-        bindStepperInput('#mh-val', 'maxHeight', 400, 2400)
+            this.updateSettings({ maxHeight: Math.max(200, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) - 40) }))
+        bindStepperInput('#mh-val', 'maxHeight', 200, 8000)
         $('#mh-inc').addEventListener('click', () =>
-            this.updateSettings({ maxHeight: Math.min(2400, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) + 40) }))
+            this.updateSettings({ maxHeight: Math.min(8000, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) + 40) }))
 
         $('#columns-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-columns]')
@@ -1032,8 +1042,28 @@ class FoliatePWA {
             }
         }, { passive: true })
 
+        // Focus only the active setting area when a visual setting is changed
+        const settingsSheet = $('#settings-sheet')
+        const maybeFocusSetting = target => {
+            if (!settingsSheet.classList.contains('show')) return
+            const area = target.closest('#settings-sheet .sheet-content > .setting-group, #settings-sheet .sheet-content > .setting-row')
+            if (!area || area.hasAttribute('data-no-focus')) return
+            this.focusSetting(area)
+        }
+        settingsSheet.addEventListener('click', e => {
+            const btn = e.target.closest('button')
+            if (!btn) return
+            maybeFocusSetting(btn)
+        })
+        settingsSheet.addEventListener('input', e => {
+            if (e.target.matches('input, select')) maybeFocusSetting(e.target)
+        })
+        settingsSheet.addEventListener('change', e => {
+            if (e.target.matches('input, select')) maybeFocusSetting(e.target)
+        })
+
         // Keyboard arrow adjustment for focused steppers (buttons only, not number inputs)
-        $('#settings-sheet').addEventListener('keydown', e => {
+        settingsSheet.addEventListener('keydown', e => {
             if (e.target.tagName === 'INPUT') return
             const stepper = e.target.closest('.stepper')
             if (!stepper) return
@@ -2197,7 +2227,34 @@ class FoliatePWA {
         else el.textContent = this.storagePersisted ? 'Enabled' : 'Not enabled'
     }
 
+    focusSetting(area) {
+        const sheet = $('#settings-sheet')
+        if (this.focusedSettingEl === area && sheet.classList.contains('sheet-focused')) return
+        this.unfocusSetting()
+        this.focusedSettingEl = area
+        area.classList.add('setting-focused')
+        sheet.classList.add('sheet-focused')
+        this._onFocusedSettingLeave = () => {
+            const active = document.activeElement
+            if (active && area.contains(active) && active.matches('select, input[type="color"]')) return
+            this.unfocusSetting()
+        }
+        area.addEventListener('mouseleave', this._onFocusedSettingLeave)
+    }
+
+    unfocusSetting() {
+        const sheet = $('#settings-sheet')
+        if (this.focusedSettingEl && this._onFocusedSettingLeave) {
+            this.focusedSettingEl.removeEventListener('mouseleave', this._onFocusedSettingLeave)
+        }
+        this.focusedSettingEl = null
+        this._onFocusedSettingLeave = null
+        sheet.classList.remove('sheet-focused')
+        sheet.querySelectorAll('.setting-focused').forEach(el => el.classList.remove('setting-focused'))
+    }
+
     openSheet() {
+        this.unfocusSetting()
         const maxPosInput = $('#max-pos-history')
         if (maxPosInput && document.activeElement !== maxPosInput) {
             maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
@@ -2211,6 +2268,7 @@ class FoliatePWA {
         this.drawerOpenedByHover = false
         const activeEl = this.getDrawerScrollEl(this.lastDrawerTab)
         if (activeEl) this.drawerScrollTops[this.lastDrawerTab] = activeEl.scrollTop
+        this.unfocusSetting()
         $('#overlay').classList.remove('show', 'transparent')
         $('#toc-drawer').classList.remove('show')
         $('#settings-sheet').classList.remove('show')
