@@ -869,7 +869,7 @@ export class SyncManager {
     async _handleGetBook(msg, responder) {
         const book = await getBookByContentHash(msg.contentHash)
         if (!book || !book.hasFile || !book.fileBlob) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Book file not available on this device' }), null)
+            await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
             return
         }
         const buf = await book.fileBlob.arrayBuffer()
@@ -1178,6 +1178,7 @@ export class SyncManager {
         }
 
         let lastErr = null
+        let reachedAnyPeer = false
         for (const peer of ordered) {
             try {
                 const resp = await this.node.download_blob(
@@ -1186,9 +1187,10 @@ export class SyncManager {
                     JSON.stringify({ type: 'GET_BOOK', contentHash }),
                     onProgress || null,
                 )
+                reachedAnyPeer = true
                 const header = JSON.parse(resp.headerJson)
                 if (!header.ok) {
-                    lastErr = new Error(header.error || `${peer.name} does not have this book`)
+                    lastErr = new Error(`${peer.name} doesn't have this book downloaded`)
                     continue
                 }
                 const bytes = resp.body
@@ -1216,7 +1218,10 @@ export class SyncManager {
                 lastErr = err
             }
         }
-        throw lastErr || new Error('Could not download book from any paired device')
+        if (reachedAnyPeer) {
+            throw new Error('None of your currently online devices have this book file downloaded. Open the app on a device that has the book and try again.')
+        }
+        throw lastErr || new Error('Could not reach any paired device. Open the app on a device that has this book and try again.')
     }
 
     // -------------------------------------------------------------------------
