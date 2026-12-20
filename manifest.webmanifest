@@ -5,8 +5,9 @@
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["fullscreen", "standalone"],
   "orientation": "any",
-  "background_color": "#ffffff",
+  "background_color": "#2e7d32",
   "theme_color": "#2e7d32",
   "icons": [
     {
