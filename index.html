@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="sepia">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#2e7d32">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <title>Reader</title>
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="./icons/icon-192.png">
+    <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+    <input type="file" id="file-input" accept=".epub,.mobi,.azw,.azw3,.fb2,.cbz" multiple hidden>
+
+    <!-- Library View -->
+    <div id="library-view" class="screen active">
+        <header class="app-bar">
+            <div class="app-bar-brand">
+                <svg class="icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/>
+                </svg>
+                <h1>Reader</h1>
+            </div>
+            <div class="app-bar-actions">
+                <button id="library-settings-btn" class="icon-btn" aria-label="Appearance settings" title="Appearance settings">
+                    <svg class="icon" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 20h16M7 16l5-12 5 12M9 12h6"/>
+                    </svg>
+                </button>
+                <button id="about-btn" class="icon-btn" aria-label="About" title="About">
+                    <svg class="icon" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9"/>
+                        <path d="M12 11v5M12 8h.01"/>
+                    </svg>
+                </button>
+                <button id="add-book-btn" class="btn-primary" aria-label="Add Book">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M12 5v14M5 12h14"/>
+                    </svg>
+                    <span>Add Book</span>
+                </button>
+            </div>
+        </header>
+
+        <main id="library-main">
+            <div id="empty-state" class="empty-state hidden">
+                <svg class="icon empty-icon" width="64" height="64" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/>
+                </svg>
+                <h2>Your library is empty</h2>
+                <p>Add EPUB, MOBI, AZW3, FB2, or CBZ files to read offline.</p>
+                <button id="empty-add-btn" class="btn-primary">Choose Books</button>
+            </div>
+
+            <div id="book-grid" class="book-grid"></div>
+        </main>
+    </div>
+
+    <!-- Reader View -->
+    <div id="reader-view" class="screen">
+        <div id="reader-container"></div>
+        <div id="left-edge-zone" class="left-edge-zone" aria-hidden="true"></div>
+
+        <!-- Top Reader Toolbar -->
+        <header id="reader-header" class="reader-toolbar reader-header">
+            <button id="back-btn" class="icon-btn" aria-label="Back to library" title="Back to library">
+                <svg class="icon" width="24" height="24" viewBox="0 0 24 24">
+                    <path d="M15 6l-6 6 6 6"/>
+                </svg>
+            </button>
+            <button id="toc-btn" class="icon-btn" aria-label="Table of contents" title="Table of contents">
+                <svg class="icon" width="24" height="24" viewBox="0 0 24 24">
+                    <path d="M4 6h16M4 12h16M4 18h10"/>
+                </svg>
+            </button>
+            <div class="reader-title-wrap">
+                <div id="reader-title" class="reader-title"></div>
+                <div id="reader-chapter" class="reader-chapter"></div>
+            </div>
+            <button id="bookmark-btn" class="icon-btn" aria-label="Toggle bookmark" title="Toggle bookmark">
+                <svg class="icon" width="22" height="22" viewBox="0 0 24 24">
+                    <path d="M6 4h12v16l-6-4-6 4V4z"/>
+                </svg>
+            </button>
+            <button id="search-btn" class="icon-btn" aria-label="Search in book" title="Search in book">
+                <svg class="icon" width="22" height="22" viewBox="0 0 24 24">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="M20 20l-3.5-3.5"/>
+                </svg>
+            </button>
+            <button id="settings-btn" class="icon-btn" aria-label="Appearance settings" title="Appearance settings">
+                <svg class="icon" width="24" height="24" viewBox="0 0 24 24">
+                    <path d="M4 20h16M7 16l5-12 5 12M9 12h6"/>
+                </svg>
+            </button>
+        </header>
+
+        <!-- Bottom Reader Toolbar -->
+        <footer id="reader-footer" class="reader-toolbar reader-footer" title="Click to show progress">
+            <div class="progress-content">
+                <div class="progress-meta">
+                    <span id="progress-percent">0%</span>
+                    <span id="progress-loc"></span>
+                </div>
+                <div class="progress-row">
+                    <button id="prev-btn" class="icon-btn" aria-label="Previous page">
+                        <svg class="icon" width="22" height="22" viewBox="0 0 24 24">
+                            <path d="M15 6l-6 6 6 6"/>
+                        </svg>
+                    </button>
+                    <input id="progress-slider" type="range" min="0" max="1" step="any" value="0" aria-label="Reading progress">
+                    <button id="next-btn" class="icon-btn" aria-label="Next page">
+                        <svg class="icon" width="22" height="22" viewBox="0 0 24 24">
+                            <path d="M9 6l6 6-6 6"/>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Dimming overlay for drawer/sheet -->
+    <div id="overlay" class="overlay" aria-hidden="true"></div>
+
+    <!-- TOC Sidebar Drawer -->
+    <aside id="toc-drawer" class="drawer" aria-label="Table of contents">
+        <div class="drawer-header">
+            <img id="drawer-cover" class="drawer-cover" alt="">
+            <div class="drawer-meta">
+                <h2 id="drawer-title"></h2>
+                <p id="drawer-author"></p>
+            </div>
+            <button id="drawer-close-btn" class="icon-btn drawer-close-btn" aria-label="Close menu" title="Close">
+                <svg class="icon" width="22" height="22" viewBox="0 0 24 24">
+                    <path d="M18 6L6 18M6 6l12 12"/>
+                </svg>
+            </button>
+        </div>
+        <div class="drawer-tabs" role="tablist">
+            <button class="drawer-tab active" data-tab="toc" role="tab" aria-selected="true">Contents</button>
+            <button class="drawer-tab" data-tab="bookmarks" role="tab" aria-selected="false">Bookmarks</button>
+            <button class="drawer-tab" data-tab="search" role="tab" aria-selected="false">Search</button>
+        </div>
+        <div id="toc-view" class="toc-view drawer-panel active"></div>
+        <div id="bookmarks-view" class="toc-view drawer-panel hidden"></div>
+        <div id="search-view" class="drawer-panel hidden">
+            <form id="search-form" class="search-form">
+                <input type="search" id="search-input" class="custom-name-input" placeholder="Search in book…" aria-label="Search in book">
+                <button type="submit" class="btn-small">Go</button>
+            </form>
+            <div id="search-results" class="toc-view"></div>
+        </div>
+    </aside>
+
+    <!-- Settings Bottom Sheet -->
+    <section id="settings-sheet" class="sheet" aria-label="Reader settings">
+        <div class="sheet-handle"></div>
+        <div class="sheet-content">
+            <div class="setting-group">
+                <label>Theme</label>
+                <div class="theme-picker" id="theme-picker"></div>
+                <div id="custom-colors-row" class="custom-colors hidden">
+                    <div class="custom-name-row">
+                        <input type="text" id="custom-name" class="custom-name-input" placeholder="Theme name" aria-label="Custom theme name">
+                        <button id="custom-save-btn" class="btn-small">Save</button>
+                        <button id="custom-delete-btn" class="btn-small btn-danger hidden" aria-label="Delete theme">Delete</button>
+                    </div>
+                    <div class="custom-color-pickers">
+                        <label class="color-field">
+                            <span>Page BG</span>
+                            <input type="color" id="custom-bg" value="#f4ecd8">
+                        </label>
+                        <label class="color-field">
+                            <span>Page Text</span>
+                            <input type="color" id="custom-fg" value="#3b2f2f">
+                        </label>
+                        <label class="color-field">
+                            <span>Menu BG</span>
+                            <input type="color" id="custom-menu" value="#f8f2e2">
+                        </label>
+                        <label class="color-field">
+                            <span>Menu Text</span>
+                            <input type="color" id="custom-menu-fg" value="#3b2f2f">
+                        </label>
+                        <label class="color-field">
+                            <span>Accent BG</span>
+                            <input type="color" id="custom-accent" value="#2e7d32">
+                        </label>
+                        <label class="color-field">
+                            <span>Accent Text</span>
+                            <input type="color" id="custom-accent-text" value="#ffffff">
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label for="font-select">Font</label>
+                <div class="font-select-wrap">
+                    <select id="font-select" class="custom-name-input" aria-label="Font family"></select>
+                    <button id="saved-font-delete-btn" class="btn-small btn-danger hidden" aria-label="Delete saved font">Delete</button>
+                </div>
+            </div>
+            <div class="custom-font-panel">
+                <div class="custom-font-actions">
+                    <button id="system-font-btn" class="btn-small btn-secondary">System</button>
+                    <input type="file" id="custom-font-file" accept=".ttf,.otf,.woff,.woff2" hidden>
+                    <button id="custom-font-file-btn" class="btn-small btn-secondary">Load File</button>
+                    <div class="split-menu-wrap">
+                        <button id="google-font-menu-btn" class="btn-small btn-secondary" aria-haspopup="true" aria-expanded="false">Google Fonts ▾</button>
+                        <div id="google-font-menu" class="popover-menu hidden" role="menu">
+                            <a href="https://fonts.google.com/" target="_blank" rel="noopener" class="context-menu-item" role="menuitem">Browse Google Fonts ↗</a>
+                            <div class="popover-google-form">
+                                <input type="text" id="custom-font-name" class="custom-name-input" placeholder="Name, URL, or CSS" aria-label="Google Font name, URL, or CSS">
+                                <button id="google-font-load-btn" class="btn-small">Load Font</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <select id="system-font-select" class="custom-name-input hidden" aria-label="Choose system font"></select>
+            </div>
+
+            <div class="setting-row">
+                <label>UI Font Size (px)</label>
+                <div class="stepper">
+                    <button id="ui-font-dec" aria-label="Decrease UI font size">A-</button>
+                    <input id="ui-font-size-val" class="stepper-input" type="number" min="6" max="48" step="1" placeholder="16" aria-label="UI font size">
+                    <button id="ui-font-inc" aria-label="Increase UI font size">A+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Book Size (rem)</label>
+                <div class="stepper">
+                    <button id="book-size-dec" aria-label="Decrease book size">-</button>
+                    <input id="book-size-val" class="stepper-input" type="number" min="3" max="120" step="0.5" placeholder="8.5" aria-label="Book size">
+                    <button id="book-size-inc" aria-label="Increase book size">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Font Size (px)</label>
+                <div class="stepper">
+                    <button id="font-dec" aria-label="Decrease font size">A-</button>
+                    <input id="font-size-val" class="stepper-input" type="number" min="6" max="64" step="1" placeholder="18" aria-label="Font size">
+                    <button id="font-inc" aria-label="Increase font size">A+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Font Weight</label>
+                <div class="stepper">
+                    <button id="fw-dec" aria-label="Decrease font weight">-</button>
+                    <input id="fw-val" class="stepper-input" type="number" min="300" max="700" step="100" placeholder="400" aria-label="Font weight">
+                    <button id="fw-inc" aria-label="Increase font weight">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Line Spacing</label>
+                <div class="stepper">
+                    <button id="lh-dec" aria-label="Decrease line spacing">-</button>
+                    <input id="lh-val" class="stepper-input" type="number" min="1.1" max="2.2" step="0.1" placeholder="1.5" aria-label="Line spacing">
+                    <button id="lh-inc" aria-label="Increase line spacing">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Letter Spacing (em)</label>
+                <div class="stepper">
+                    <button id="ls-dec" aria-label="Decrease letter spacing">-</button>
+                    <input id="ls-val" class="stepper-input" type="number" min="-0.04" max="0.2" step="0.02" placeholder="0" aria-label="Letter spacing">
+                    <button id="ls-inc" aria-label="Increase letter spacing">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Paragraph Gap (em)</label>
+                <div class="stepper">
+                    <button id="ps-dec" aria-label="Decrease paragraph spacing">-</button>
+                    <input id="ps-val" class="stepper-input" type="number" min="0" max="2" step="0.1" placeholder="0.5" aria-label="Paragraph spacing">
+                    <button id="ps-inc" aria-label="Increase paragraph spacing">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Alignment</label>
+                <div class="segmented" id="justify-picker">
+                    <button data-justify="true">Justify</button>
+                    <button data-justify="false">Left</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Hyphens</label>
+                <div class="segmented" id="hyphen-picker">
+                    <button data-hyphen="true">On</button>
+                    <button data-hyphen="false">Off</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Margin X (%)</label>
+                <div class="stepper">
+                    <button id="mx-dec" aria-label="Decrease horizontal margin">-</button>
+                    <input id="mx-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Horizontal margin">
+                    <button id="mx-inc" aria-label="Increase horizontal margin">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Margin Y (%)</label>
+                <div class="stepper">
+                    <button id="my-dec" aria-label="Decrease vertical margin">-</button>
+                    <input id="my-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Vertical margin">
+                    <button id="my-inc" aria-label="Increase vertical margin">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Max Width (px)</label>
+                <div class="stepper">
+                    <button id="mw-dec" aria-label="Decrease max width">-</button>
+                    <input id="mw-val" class="stepper-input" type="number" min="400" max="1600" step="40" placeholder="720" aria-label="Max width">
+                    <button id="mw-inc" aria-label="Increase max width">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Max Height (px)</label>
+                <div class="stepper">
+                    <button id="mh-dec" aria-label="Decrease max height">-</button>
+                    <input id="mh-val" class="stepper-input" type="number" min="400" max="2400" step="40" placeholder="1440" aria-label="Max height">
+                    <button id="mh-inc" aria-label="Increase max height">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Columns</label>
+                <div class="segmented" id="columns-picker">
+                    <button data-columns="1">1</button>
+                    <button data-columns="2">2</button>
+                    <button data-columns="3">3</button>
+                    <button data-columns="4">4</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Layout</label>
+                <div class="segmented" id="flow-picker">
+                    <button data-flow="paginated">Paginated</button>
+                    <button data-flow="scrolled">Scrolled</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Page Animation</label>
+                <div class="segmented" id="anim-picker">
+                    <button data-anim="false">Off</button>
+                    <button data-anim="true">On</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Menu Animation</label>
+                <div class="segmented" id="menu-anim-picker">
+                    <button data-menu-anim="false">Off</button>
+                    <button data-menu-anim="true">On</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Dark Images</label>
+                <div class="segmented" id="dark-img-picker">
+                    <button data-dark-img="normal">Normal</button>
+                    <button data-dark-img="dim">Dim</button>
+                    <button data-dark-img="invert">Invert</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Menu Side</label>
+                <div class="segmented" id="menu-side-picker">
+                    <button data-menu-side="left">Left</button>
+                    <button data-menu-side="right">Right</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Reader Progress</label>
+                <div class="segmented" id="progress-mode-picker">
+                    <button data-show-progress="false">On Click</button>
+                    <button data-show-progress="true">Always</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Library Progress</label>
+                <div class="segmented" id="library-progress-picker">
+                    <button data-lib-progress="false">Hide</button>
+                    <button data-lib-progress="true">Show</button>
+                </div>
+            </div>
+
+            <div class="setting-row">
+                <label>Bookmark Progress</label>
+                <div class="segmented" id="bookmark-progress-picker">
+                    <button data-bm-progress="false">Hide</button>
+                    <button data-bm-progress="true">Show</button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <div id="book-context-menu" class="context-menu" role="menu" aria-hidden="true">
+        <button id="ctx-completed-btn" class="context-menu-item" role="menuitem">Mark as completed</button>
+        <button id="ctx-remove-btn" class="context-menu-item danger" role="menuitem">Remove from library</button>
+    </div>
+
+    <dialog id="about-dialog" class="about-dialog">
+        <h2>About Reader</h2>
+        <p>An offline-first e-book reader PWA supporting EPUB, MOBI, AZW3, FB2, and CBZ.</p>
+        <p class="about-credit">
+            Powered by <a href="https://github.com/johnfactotum/foliate-js" target="_blank" rel="noopener">foliate-js</a>.
+        </p>
+        <div class="about-actions">
+            <button id="about-close-btn" class="btn-primary">Close</button>
+        </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./js/app.js"></script>
+</body>
+</html>
