@@ -215,14 +215,16 @@ export function mergeBookmarks(localBookmarks, localTombstones, remoteBookmarks,
     return { bookmarks: active, bookmarkTombstones: tombstones }
 }
 
-function pushPositionHistory(history, entry) {
+function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) {
+    if (maxHistory === 0) return []
     const list = Array.isArray(history) ? [...history] : []
     if (list.length > 0 && list[0].cfi === entry.cfi && list[0].replacedBy?.cfi === entry.replacedBy?.cfi) {
         list[0] = entry
-        return list.slice(0, MAX_POSITION_HISTORY)
+    } else {
+        list.unshift(entry)
     }
-    list.unshift(entry)
-    return list.slice(0, MAX_POSITION_HISTORY)
+    if (maxHistory == null || !Number.isFinite(maxHistory)) return list
+    return list.slice(0, Math.max(0, Math.floor(maxHistory)))
 }
 
 export function deleteProposalKey(proposal) {
@@ -249,6 +251,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
     myDeviceId,
     myDeviceName,
     now = Date.now(),
+    maxPositionHistory = MAX_POSITION_HISTORY,
 }) {
     if (!remoteBook?.contentHash) {
         return {
@@ -398,7 +401,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
                         updatedAt: best.updatedAt || now,
                     },
                 }
-                base.positionHistory = pushPositionHistory(base.positionHistory, displacedPosition)
+                base.positionHistory = pushPositionHistory(base.positionHistory, displacedPosition, maxPositionHistory)
             }
             base.lastCfi = best.cfi
             base.progressFraction = best.fraction || 0

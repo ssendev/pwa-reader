@@ -33,6 +33,7 @@ export const DEFAULT_SETTINGS = {
     showLibraryProgress: false,
     showBookmarkProgress: false,
     askPersistentStorage: true,
+    maxPositionHistory: 10, // null = unlimited
     menuSide: 'left', // left | right
 }
 
@@ -155,13 +156,24 @@ export async function saveSyncSettings(syncSettings) {
         store.put({ key: 'sync', value: syncSettings }))
 }
 
-export async function getAllPeers() {
+export async function getAllPeerRecords() {
     const peers = await withStore('syncPeers', 'readonly', store => store.getAll())
     return peers.sort((a, b) => (b.lastSeenAt || b.addedAt || 0) - (a.lastSeenAt || a.addedAt || 0))
 }
 
-export async function getPeer(endpointId) {
+export async function getAllPeers() {
+    const peers = await getAllPeerRecords()
+    return peers.filter(p => (p.addedAt || 0) > (p.removedAt || 0))
+}
+
+export async function getPeerRecord(endpointId) {
     return withStore('syncPeers', 'readonly', store => store.get(endpointId))
+}
+
+export async function getPeer(endpointId) {
+    const peer = await getPeerRecord(endpointId)
+    if (!peer || (peer.removedAt || 0) >= (peer.addedAt || 0)) return null
+    return peer
 }
 
 export async function savePeer(peer) {

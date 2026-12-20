@@ -8,9 +8,10 @@ import {
     getSyncSettings,
     saveSyncSettings,
     getAllPeers,
+    getAllPeerRecords,
     getPeer,
+    getPeerRecord,
     savePeer,
-    deletePeer,
 } from './db.js'
 import {
     sha256Hex,
@@ -550,17 +551,22 @@ export class SyncManager {
             throw new Error(header.error || 'Pairing rejected')
         }
 
+        const now = Date.now()
         const peer = {
             endpointId: ticket.endpointId,
             name: header.deviceName || ticket.deviceName || 'Paired Device',
             relayUrl: header.relayUrl || ticket.relayUrl || '',
-            addedAt: Date.now(),
-            lastSeenAt: Date.now(),
+            addedAt: now,
+            removedAt: 0,
+            lastSeenAt: now,
         }
         await savePeer(peer)
         this.onlinePeers.add(peer.endpointId)
         this.callbacks.onPeerPaired?.(peer)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        // Propagate newly added device to all other online devices
+        this._broadcastPeerRoster().catch(() => {})
 
         // Immediately run full state sync with the newly paired device
         this.syncWithPeer(peer.endpointId).catch(err => console.warn('Initial sync failed:', err))
@@ -568,11 +574,22 @@ export class SyncManager {
     }
 
     async removePeer(endpointId) {
-        await deletePeer(endpointId)
+        const existing = await getPeerRecord(endpointId)
+        const now = Date.now()
+        await savePeer({
+            endpointId,
+            name: existing?.name || 'Removed Device',
+            relayUrl: existing?.relayUrl || '',
+            addedAt: existing?.addedAt || 0,
+            removedAt: Math.max(now, (existing?.addedAt || 0) + 1),
+            lastSeenAt: existing?.lastSeenAt || 0,
+        })
         this.onlinePeers.delete(endpointId)
         this.peerAvailableFiles.delete(endpointId)
         this.node?.disconnect_peer(endpointId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        // Propagate removal to all other online devices
+        this._broadcastPeerRoster().catch(() => {})
     }
 
     // -------------------------------------------------------------------------
@@ -610,6 +627,9 @@ export class SyncManager {
         switch (msg.type) {
             case 'HELLO':
                 await this._handleHello(peerId, msg, responder)
+                break
+            case 'PEER_ROSTER_UPDATE':
+                await this._handlePeerRosterUpdate(msg, responder)
                 break
             case 'STATE_SUMMARY':
                 await this._handleStateSummary(peerId, msg, responder)
@@ -654,12 +674,14 @@ export class SyncManager {
         // Single-use pairing token consumed
         this.activePairing = null
 
+        const now = Date.now()
         const peer = {
             endpointId: peerId,
             name: msg.deviceName || 'Paired Device',
             relayUrl: msg.relayUrl || '',
-            addedAt: Date.now(),
-            lastSeenAt: Date.now(),
+            addedAt: now,
+            removedAt: 0,
+            lastSeenAt: now,
         }
         await savePeer(peer)
         this.onlinePeers.add(peerId)
@@ -673,6 +695,9 @@ export class SyncManager {
 
         this.callbacks.onPeerPaired?.(peer)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        // Propagate newly added device to all other online devices
+        this._broadcastPeerRoster().catch(() => {})
 
         // Kick off sync shortly after accept
         setTimeout(() => {
@@ -695,17 +720,103 @@ export class SyncManager {
         return { books, digests }
     }
 
+    async _serializePeerRoster() {
+        const records = await getAllPeerRecords()
+        return records.map(p => ({
+            endpointId: p.endpointId,
+            name: p.name || 'Paired Device',
+            relayUrl: p.relayUrl || '',
+            addedAt: p.addedAt || 0,
+            removedAt: p.removedAt || 0,
+        }))
+    }
+
+    async _mergePeerRoster(remoteRoster) {
+        if (!Array.isArray(remoteRoster) || !remoteRoster.length) return
+        let changed = false
+        const newlyAdded = []
+
+        for (const entry of remoteRoster) {
+            if (!entry?.endpointId || entry.endpointId === this.endpointId) continue
+            const local = await getPeerRecord(entry.endpointId)
+            const localAdded = local?.addedAt || 0
+            const localRemoved = local?.removedAt || 0
+            const remoteAdded = entry.addedAt || 0
+            const remoteRemoved = entry.removedAt || 0
+
+            const nextAdded = Math.max(localAdded, remoteAdded)
+            const nextRemoved = Math.max(localRemoved, remoteRemoved)
+            const wasActive = localAdded > localRemoved
+            const isActive = nextAdded > nextRemoved
+
+            if (!local || nextAdded !== localAdded || nextRemoved !== localRemoved) {
+                await savePeer({
+                    endpointId: entry.endpointId,
+                    name: entry.name || local?.name || 'Paired Device',
+                    relayUrl: entry.relayUrl || local?.relayUrl || '',
+                    addedAt: nextAdded,
+                    removedAt: nextRemoved,
+                    lastSeenAt: local?.lastSeenAt || 0,
+                })
+                changed = true
+                if (!wasActive && isActive) {
+                    newlyAdded.push(entry.endpointId)
+                } else if (wasActive && !isActive) {
+                    this.onlinePeers.delete(entry.endpointId)
+                    this.peerAvailableFiles.delete(entry.endpointId)
+                    this.node?.disconnect_peer(entry.endpointId)
+                }
+            }
+        }
+
+        if (changed) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            for (const newPeerId of newlyAdded) {
+                this.syncWithPeer(newPeerId).catch(() => {})
+            }
+        }
+    }
+
+    async _broadcastPeerRoster() {
+        if (!this.node) return
+        const peers = await getAllPeers()
+        const roster = await this._serializePeerRoster()
+        for (const peer of peers) {
+            if (!this.onlinePeers.has(peer.endpointId)) continue
+            this.node.send_rpc(
+                peer.endpointId,
+                peer.relayUrl || null,
+                JSON.stringify({
+                    type: 'PEER_ROSTER_UPDATE',
+                    deviceName: this.deviceName,
+                    peers: roster,
+                }),
+                null,
+            ).catch(() => {})
+        }
+    }
+
+    async _handlePeerRosterUpdate(msg, responder) {
+        await responder.reply(JSON.stringify({ ok: true }), null)
+        await this._mergePeerRoster(msg.peers)
+    }
+
     async _handleHello(peerId, msg, responder) {
         if (Array.isArray(msg.localFileHashes)) {
             this.peerAvailableFiles.set(peerId, new Set(msg.localFileHashes))
         }
+        if (Array.isArray(msg.peers)) {
+            await this._mergePeerRoster(msg.peers)
+        }
         const localFileHashes = await this._localFileHashes()
+        const peers = await this._serializePeerRoster()
         await responder.reply(JSON.stringify({
             type: 'HELLO_ACK',
             ok: true,
             deviceName: this.deviceName,
             relayUrl: this.relayUrl || '',
             localFileHashes,
+            peers,
         }), null)
     }
 
@@ -798,8 +909,9 @@ export class SyncManager {
         try {
             const relayHint = peer.relayUrl || null
 
-            // 1. HELLO — exchange device names & available downloadable book hashes
+            // 1. HELLO — exchange device names, peer roster & available downloadable book hashes
             const localFileHashes = await this._localFileHashes()
+            const localPeers = await this._serializePeerRoster()
             const helloResp = await this.node.send_rpc(
                 peerId,
                 relayHint,
@@ -809,6 +921,7 @@ export class SyncManager {
                     deviceName: this.deviceName,
                     relayUrl: this.relayUrl || '',
                     localFileHashes,
+                    peers: localPeers,
                 }),
                 null,
             )
@@ -817,6 +930,9 @@ export class SyncManager {
 
             if (Array.isArray(helloAck.localFileHashes)) {
                 this.peerAvailableFiles.set(peerId, new Set(helloAck.localFileHashes))
+            }
+            if (Array.isArray(helloAck.peers)) {
+                await this._mergePeerRoster(helloAck.peers)
             }
             await savePeer({
                 ...peer,
@@ -886,10 +1002,14 @@ export class SyncManager {
         for (const remoteBook of remoteBooks) {
             if (!remoteBook?.contentHash) continue
             const localBook = await getBookByContentHash(remoteBook.contentHash)
+            const maxPos = this.callbacks.getMaxPositionHistory
+                ? this.callbacks.getMaxPositionHistory()
+                : undefined
             const result = mergeRemoteBookState(localBook, remoteBook, {
                 myDeviceId: this.endpointId,
                 myDeviceName: this.deviceName,
                 now: Date.now(),
+                maxPositionHistory: maxPos,
             })
 
             if (result.changed && result.book) {

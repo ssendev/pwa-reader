@@ -1738,3 +1738,55 @@ foliate-view {
     color: var(--accent);
     flex-shrink: 0;
 }
+
+.positions-heading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.positions-clear-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.positions-clear-btn:hover {
+    background: var(--active-bg);
+}
+
+.position-card-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.position-del-btn {
+    width: 1.75rem;
+    height: 1.75rem;
+    color: var(--text-muted);
+}
+
+.position-del-btn:hover {
+    background: var(--active-bg);
+    color: var(--text);
+}
+
+.position-del-btn .icon {
+    width: 1.15rem;
+    height: 1.15rem;
+    margin-inline-start: 0;
+    padding-inline-end: 0;
+    fill: none;
+    opacity: 1;
+}

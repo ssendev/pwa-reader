@@ -29,6 +29,17 @@ import {
 
 const $ = sel => document.querySelector(sel)
 const percentFormat = new Intl.NumberFormat('en', { style: 'percent' })
+const syncPercentFormatters = [0, 1, 2].map(digits => new Intl.NumberFormat(undefined, {
+    style: 'percent',
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+}))
+function formatSyncPercent(fraction, locationLabel = '') {
+    const match = typeof locationLabel === 'string' && locationLabel.match(/\/\s*(\d+)/)
+    const total = match ? parseInt(match[1], 10) : 0
+    const digits = total > 0 ? (total <= 100 ? 0 : total <= 1000 ? 1 : 2) : 1
+    return syncPercentFormatters[digits].format(fraction || 0)
+}
 const IMPORT_VERSION = 3
 
 const THEMES = {
@@ -308,6 +319,7 @@ class FoliatePWA {
             onBookPositionSynced: info => this.onBookPositionSynced(info),
             onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
             onPeerPaired: peer => this.onPeerPaired(peer),
+            getMaxPositionHistory: () => this.settings?.maxPositionHistory,
         })
         this.applyThemeUI()
         this.bindEvents()
@@ -430,7 +442,11 @@ class FoliatePWA {
                 const rawGranted = await this.requestPersistentStorage()
                 const granted = rawGranted && await this.checkStoragePersisted()
                 this.storagePersisted = granted
-                this.updateStorageStatusUI()
+                const maxPosInput = $('#max-pos-history')
+        if (maxPosInput && document.activeElement !== maxPosInput) {
+            maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
+        }
+        this.updateStorageStatusUI()
                 if (granted) {
                     this.showToast('Persistent storage granted — click again to add books')
                 } else {
@@ -444,6 +460,7 @@ class FoliatePWA {
         $('#empty-add-btn').addEventListener('click', onAddClick)
 
         $('#library-sync-btn').addEventListener('click', () => this.openSyncDialog())
+        $('#reader-sync-btn').addEventListener('click', () => this.openDrawer('positions'))
         $('#open-sync-btn').addEventListener('click', () => {
             this.closeModals()
             this.openSyncDialog()
@@ -914,14 +931,50 @@ class FoliatePWA {
                     const rawGranted = await req
                     const granted = rawGranted && await this.checkStoragePersisted()
                     this.storagePersisted = granted
-                    this.updateStorageStatusUI()
+                    const maxPosInput = $('#max-pos-history')
+        if (maxPosInput && document.activeElement !== maxPosInput) {
+            maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
+        }
+        this.updateStorageStatusUI()
                     this.showToast(granted ? 'Persistent storage enabled' : 'Persistent storage not granted')
                 }
             } else {
                 await this.updateSettings({ askPersistentStorage: false })
                 this.storagePersisted = await this.checkStoragePersisted()
-                this.updateStorageStatusUI()
+                const maxPosInput = $('#max-pos-history')
+        if (maxPosInput && document.activeElement !== maxPosInput) {
+            maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
+        }
+        this.updateStorageStatusUI()
             }
+        })
+
+        const maxPosEl = $('#max-pos-history')
+        const applyMaxPos = () => {
+            const raw = maxPosEl.value.trim()
+            if (raw === '') {
+                this.updateSettings({ maxPositionHistory: null })
+                return
+            }
+            const num = parseInt(raw, 10)
+            if (Number.isNaN(num)) return
+            this.updateSettings({ maxPositionHistory: Math.max(0, num) })
+        }
+        maxPosEl.addEventListener('change', applyMaxPos)
+        maxPosEl.addEventListener('keydown', e => {
+            if (e.key === 'Enter') {
+                e.preventDefault()
+                applyMaxPos()
+                maxPosEl.blur()
+            }
+        })
+        $('#max-pos-dec').addEventListener('click', () => {
+            const cur = this.settings.maxPositionHistory
+            this.updateSettings({ maxPositionHistory: cur == null ? 10 : Math.max(0, cur - 1) })
+        })
+        $('#max-pos-inc').addEventListener('click', () => {
+            const cur = this.settings.maxPositionHistory
+            this.updateSettings({ maxPositionHistory: cur == null ? 1 : cur + 1 })
         })
 
         $('#menu-side-picker').addEventListener('click', e => {
@@ -1316,6 +1369,10 @@ class FoliatePWA {
         document.querySelectorAll('#storage-prompt-picker [data-storage-prompt]').forEach(btn => {
             btn.classList.toggle('active', (btn.dataset.storagePrompt === 'true') === askStorage)
         })
+        const maxPosInput = $('#max-pos-history')
+        if (maxPosInput && document.activeElement !== maxPosInput) {
+            maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
+        }
         this.updateStorageStatusUI()
         const isRight = this.settings.menuSide === 'right'
         document.querySelectorAll('#menu-side-picker [data-menu-side]').forEach(btn => {
@@ -1740,10 +1797,10 @@ class FoliatePWA {
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
             const prevSnap = record.positionHistory?.[0]
             const dev = record.activeSource.deviceName || 'another device'
-            const pctStr = percentFormat.format(record.progressFraction || 0)
+            const pctStr = formatSyncPercent(record.progressFraction, record.locationLabel)
             await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
             if (prevSnap?.cfi) {
-                const prevPct = percentFormat.format(prevSnap.fraction || 0)
+                const prevPct = formatSyncPercent(prevSnap.fraction, prevSnap.locationLabel || record.locationLabel)
                 this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(id, prevSnap),
@@ -2116,6 +2173,10 @@ class FoliatePWA {
     }
 
     openSheet() {
+        const maxPosInput = $('#max-pos-history')
+        if (maxPosInput && document.activeElement !== maxPosInput) {
+            maxPosInput.value = this.settings.maxPositionHistory == null ? '' : `${this.settings.maxPositionHistory}`
+        }
         this.updateStorageStatusUI()
         $('#overlay').classList.add('transparent', 'show')
         $('#settings-sheet').classList.add('show')
@@ -2283,18 +2344,18 @@ class FoliatePWA {
     }
 
     async updateSyncHeaderVisibility(status = null) {
-        const btn = $('#library-sync-btn')
-        if (!btn) return
         const st = status || this.sync?.getStatusSnapshot?.()
         const peers = await getAllPeers()
         const show = Boolean(st?.enabled || peers.length > 0)
-        btn.classList.toggle('hidden', !show)
+        for (const btn of [$('#library-sync-btn'), $('#reader-sync-btn')]) {
+            btn?.classList.toggle('hidden', !show)
+        }
         requestAnimationFrame(() => this.updateAppBarLayout())
     }
 
     onSyncStatusChange(status) {
-        const dot = $('#library-sync-dot')
-        if (dot) {
+        for (const dot of [$('#library-sync-dot'), $('#reader-sync-dot')]) {
+            if (!dot) continue
             dot.classList.toggle('hidden', !status.enabled)
             dot.classList.toggle('online', status.status === 'online')
             dot.classList.toggle('error', status.status === 'error')
@@ -2532,9 +2593,9 @@ class FoliatePWA {
                 this.renderPositions(updated)
             }
             const dev = appliedFrom.deviceName || 'another device'
-            const pctStr = percentFormat.format(appliedFrom.fraction || 0)
+            const pctStr = formatSyncPercent(appliedFrom.fraction, appliedFrom.locationLabel)
             if (displacedPosition?.cfi) {
-                const prevPct = percentFormat.format(displacedPosition.fraction || 0)
+                const prevPct = formatSyncPercent(displacedPosition.fraction, displacedPosition.locationLabel || appliedFrom.locationLabel)
                 this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(bookId, displacedPosition),
@@ -2566,7 +2627,7 @@ class FoliatePWA {
                 await this.view.goTo(snapshot.cfi).catch(err => console.error(err))
                 this.renderPositions(updated)
             }
-            const pctStr = percentFormat.format(snapshot.fraction || 0)
+            const pctStr = formatSyncPercent(snapshot.fraction, snapshot.locationLabel || updated.locationLabel)
             this.showToast(`Restored position (${pctStr})`)
         }
     }
@@ -2583,7 +2644,7 @@ class FoliatePWA {
         curSec.innerHTML = '<div class="positions-heading">Current Position</div>'
         const curCard = document.createElement('div')
         curCard.className = 'position-card current'
-        const curPct = percentFormat.format(book.progressFraction || 0)
+        const curPct = formatSyncPercent(book.progressFraction, book.locationLabel)
         const src = book.activeSource
         let provenance = 'Read on this device'
         if (src?.type === 'synced') {
@@ -2620,7 +2681,7 @@ class FoliatePWA {
                 card.className = `position-card${isHere ? '' : ' clickable'}`
                 const isMe = st.deviceId === myId
                 const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
-                const pct = percentFormat.format(st.fraction || 0)
+                const pct = formatSyncPercent(st.fraction, st.locationLabel || book.locationLabel)
                 const sub = [st.chapter || st.locationLabel || '', pct, formatRelativeTime(st.updatedAt)]
                     .filter(Boolean).join(' · ')
                 card.innerHTML = `
@@ -2648,32 +2709,76 @@ class FoliatePWA {
         if (history.length) {
             const histSec = document.createElement('div')
             histSec.className = 'positions-section'
-            histSec.innerHTML = '<div class="positions-heading">Previous Positions (Before Sync)</div>'
-            for (const snap of history) {
+            const headingRow = document.createElement('div')
+            headingRow.className = 'positions-heading-row'
+            const heading = document.createElement('div')
+            heading.className = 'positions-heading'
+            heading.textContent = 'Previous Positions'
+            heading.title = 'Positions this device was at before syncing from another device. Click any entry to restore.'
+            const clearBtn = document.createElement('button')
+            clearBtn.className = 'positions-clear-btn'
+            clearBtn.textContent = 'Clear'
+            clearBtn.addEventListener('click', async () => {
+                if (!confirm('Clear all previous positions for this book?')) return
+                const updated = await updateBookProgress(book.id, { positionHistory: [] })
+                if (updated) this.renderPositions(updated)
+            })
+            headingRow.append(heading, clearBtn)
+            histSec.append(headingRow)
+
+            history.forEach((snap, idx) => {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
-                const wasPct = percentFormat.format(snap.fraction || 0)
+                const wasPct = formatSyncPercent(snap.fraction, snap.locationLabel || book.locationLabel)
                 const byDev = snap.replacedBy?.deviceName || 'another device'
-                const byPct = percentFormat.format(snap.replacedBy?.fraction || 0)
+                const byPct = formatSyncPercent(snap.replacedBy?.fraction, snap.replacedBy?.locationLabel || book.locationLabel)
                 card.innerHTML = `
                     <div class="position-card-top">
                         <span></span>
-                        <span class="position-jump-tag">Restore</span>
+                        <div class="position-card-actions">
+                            <button class="icon-btn position-del-btn" aria-label="Delete previous position" title="Delete">
+                                <svg class="icon" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                            </button>
+                        </div>
                     </div>
                     <div class="position-card-sub"></div>
                 `
-                card.querySelector('.position-card-top span').textContent =
-                    `Was at ${snap.chapter || snap.locationLabel || 'position'} (${wasPct})`
+                const spot = snap.chapter || snap.locationLabel
+                card.querySelector('.position-card-top span').textContent = spot ? `${spot} · ${wasPct}` : wasPct
                 card.querySelector('.position-card-sub').textContent =
-                    `Before syncing from ${byDev} (${byPct}) · ${formatRelativeTime(snap.savedAt)}`
+                    `${byDev} (${byPct}) · ${formatRelativeTime(snap.savedAt)}`
+                card.querySelector('.position-del-btn').addEventListener('click', async e => {
+                    e.stopPropagation()
+                    if (!confirm('Delete this previous position?')) return
+                    const updated = await updateBookProgress(book.id, existing => {
+                        const nextHist = [...(existing.positionHistory || [])]
+                        nextHist.splice(idx, 1)
+                        return { positionHistory: nextHist }
+                    })
+                    if (updated) this.renderPositions(updated)
+                })
                 card.addEventListener('click', async () => {
                     await this.restoreToPosition(book.id, snap)
                     this.closeModals()
                 })
                 histSec.append(card)
-            }
+            })
             container.append(histSec)
         }
+
+        // 4. Button to open Device Sync settings dialog
+        const actionsWrap = document.createElement('div')
+        actionsWrap.className = 'positions-section'
+        const manageBtn = document.createElement('button')
+        manageBtn.className = 'btn-small btn-secondary'
+        manageBtn.style.width = '100%'
+        manageBtn.textContent = 'Manage Sync Devices'
+        manageBtn.addEventListener('click', () => {
+            this.closeModals()
+            this.openSyncDialog()
+        })
+        actionsWrap.append(manageBtn)
+        container.append(actionsWrap)
     }
 
     async openDownloadDialog(book) {
