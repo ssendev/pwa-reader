@@ -116,7 +116,7 @@ html, body {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: calc(10px + var(--safe-top)) 14px 10px;
+    padding: max(10px, var(--safe-top)) 14px 10px;
     background: var(--surface-elevated);
     color: var(--menu-text, var(--text));
     border-bottom: 1px solid var(--border);
@@ -453,7 +453,7 @@ foliate-view {
     display: flex;
     align-items: center;
     gap: 4px;
-    padding: calc(6px + var(--safe-top)) 8px 6px;
+    padding: max(6px, var(--safe-top)) 8px 6px;
     border-bottom: 1px solid var(--border);
     transform: translateY(-100%);
     overflow-x: auto;
