@@ -299,6 +299,7 @@ class FoliatePWA {
     lastDrawerTab = 'toc'
     drawerScrollTops = {}
     drawerOpenedByHover = false
+    drawerOpenedAt = 0
     sync = null
     lastSavedCfi = null
     isRestoringLocation = false
@@ -521,9 +522,9 @@ class FoliatePWA {
         $('#drawer-close-btn').addEventListener('click', () => this.closeModals())
         $('#overlay').addEventListener('click', () => this.closeModals())
         $('#overlay').addEventListener('mouseenter', () => {
-            if (this.drawerOpenedByHover && $('#toc-drawer').classList.contains('show')) {
-                this.closeModals()
-            }
+            if (!this.drawerOpenedByHover || !$('#toc-drawer').classList.contains('show')) return
+            if (Date.now() - this.drawerOpenedAt < 320) return
+            this.closeModals()
         })
 
         document.querySelectorAll('.drawer-tab').forEach(tab => {
@@ -2156,6 +2157,7 @@ class FoliatePWA {
     }
 
     openDrawer(tab = null) {
+        this.drawerOpenedAt = Date.now()
         this.switchDrawerTab(tab || this.lastDrawerTab || 'toc')
         $('#overlay').classList.remove('transparent')
         $('#overlay').classList.add('show')
