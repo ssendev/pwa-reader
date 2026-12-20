@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v121'
+const CACHE_NAME = 'foliate-pwa-v133'
 
 const PRECACHE_URLS = [
     './',
@@ -7,6 +7,13 @@ const PRECACHE_URLS = [
     './css/style.css',
     './js/db.js',
     './js/app.js',
+    './js/sync.js',
+    './js/sync-model.js',
+    './js/qr.js',
+    './js/vendor/qrcode.mjs',
+    './js/vendor/jsqr.mjs',
+    './sync-wasm/pkg/ebookreader_sync_wasm.js',
+    './sync-wasm/pkg/ebookreader_sync_wasm_bg.wasm',
     './icons/icon.svg',
     './icons/icon-192.png',
     './icons/icon-512.png',

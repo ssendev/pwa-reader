@@ -4,12 +4,28 @@ import {
     DEFAULT_SETTINGS,
     getAllBooks,
     getBook,
+    getBookByContentHash,
     saveBook,
     updateBookProgress,
     deleteBook,
     getSettings,
     saveSettings,
+    getAllPeers,
 } from './db.js'
+import {
+    recordLocalNavigation,
+    restoreBookPosition,
+    ensureBookSyncFields,
+} from './sync-model.js'
+import {
+    SyncManager,
+    formatBytes,
+    formatRelativeTime,
+} from './sync.js'
+import {
+    renderQrSvg,
+    startQrScanner,
+} from './qr.js'
 
 const $ = sel => document.querySelector(sel)
 const percentFormat = new Intl.NumberFormat('en', { style: 'percent' })
@@ -272,15 +288,34 @@ class FoliatePWA {
     lastDrawerTab = 'toc'
     drawerScrollTops = {}
     drawerOpenedByHover = false
+    sync = null
+    lastSavedCfi = null
+    isRestoringLocation = false
+    ignoreNextRelocateCfi = null
+    stopQrScan = null
+    pairingCountdownTimer = null
+    downloadBookTarget = null
+    isDownloadingBook = false
+    storagePersisted = false
+    storagePromptedThisSession = false
 
     async init() {
         this.settings = await getSettings()
+        this.storagePersisted = await this.checkStoragePersisted()
+        this.sync = new SyncManager({
+            onStatusChange: status => this.onSyncStatusChange(status),
+            onLibraryChanged: () => this.onSyncLibraryChanged(),
+            onBookPositionSynced: info => this.onBookPositionSynced(info),
+            onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
+            onPeerPaired: peer => this.onPeerPaired(peer),
+        })
         this.applyThemeUI()
         this.bindEvents()
         this.registerServiceWorker()
         this.handleLaunchQueue()
         await this.renderLibrary()
         await this.syncFromHash()
+        this.sync.init().catch(err => console.warn('Sync init failed:', err))
     }
 
     getBookIdFromHash() {
@@ -317,13 +352,31 @@ class FoliatePWA {
             console.warn('Service worker registration failed:', err))
     }
 
-    async requestPersistentStorage() {
-        if (!navigator.storage?.persist) return
+    async checkStoragePersisted() {
+        if (!navigator.storage?.persist) return false
         try {
-            const already = await navigator.storage.persisted?.()
-            if (!already) await navigator.storage.persist()
+            if (navigator.permissions?.query) {
+                const perm = await navigator.permissions.query({ name: 'persistent-storage' })
+                if (perm.state !== 'granted') return false
+            }
+        } catch { /* fallback to storage.persisted() */ }
+        try {
+            return Boolean(await navigator.storage.persisted?.())
+        } catch {
+            return false
+        }
+    }
+
+    requestPersistentStorage() {
+        if (!navigator.storage?.persist) return Promise.resolve(false)
+        try {
+            return navigator.storage.persist().then(Boolean).catch(err => {
+                console.warn('Persistent storage request failed:', err)
+                return false
+            })
         } catch (err) {
             console.warn('Persistent storage request failed:', err)
+            return Promise.resolve(false)
         }
     }
 
@@ -339,26 +392,69 @@ class FoliatePWA {
         }
     }
 
-    showToast(msg) {
+    showToast(msg, { actionLabel = null, onAction = null, duration = null } = {}) {
         const el = $('#toast')
-        el.textContent = msg
+        const msgEl = $('#toast-msg')
+        const btnEl = $('#toast-action')
+        msgEl.textContent = msg
+        if (actionLabel && onAction) {
+            btnEl.textContent = actionLabel
+            btnEl.classList.remove('hidden')
+            el.classList.add('has-action')
+            btnEl.onclick = () => {
+                el.classList.remove('show', 'has-action')
+                clearTimeout(this._toastTimer)
+                onAction()
+            }
+        } else {
+            btnEl.classList.add('hidden')
+            btnEl.onclick = null
+            el.classList.remove('has-action')
+        }
         el.classList.add('show')
         clearTimeout(this._toastTimer)
-        this._toastTimer = setTimeout(() => el.classList.remove('show'), 2600)
+        const ms = duration ?? (actionLabel ? 7000 : 2600)
+        this._toastTimer = setTimeout(() => {
+            el.classList.remove('show', 'has-action')
+        }, ms)
     }
 
     bindEvents() {
         const fileInput = $('#file-input')
-        const onAddClick = () => {
-            this.requestPersistentStorage()
+        const onAddClick = async () => {
+            if (this.settings.askPersistentStorage !== false
+                && !this.storagePersisted
+                && !this.storagePromptedThisSession
+                && navigator.storage?.persist) {
+                this.storagePromptedThisSession = true
+                const rawGranted = await this.requestPersistentStorage()
+                const granted = rawGranted && await this.checkStoragePersisted()
+                this.storagePersisted = granted
+                this.updateStorageStatusUI()
+                if (granted) {
+                    this.showToast('Persistent storage granted — click again to add books')
+                } else {
+                    this.showToast('Click Add Book again to choose files')
+                }
+                return
+            }
             fileInput.click()
         }
         $('#add-book-btn').addEventListener('click', onAddClick)
         $('#empty-add-btn').addEventListener('click', onAddClick)
 
+        $('#library-sync-btn').addEventListener('click', () => this.openSyncDialog())
+        $('#open-sync-btn').addEventListener('click', () => {
+            this.closeModals()
+            this.openSyncDialog()
+        })
         $('#library-settings-btn').addEventListener('click', () => this.openSheet())
+        this.bindSyncEvents()
         const aboutDialog = $('#about-dialog')
-        $('#about-btn').addEventListener('click', () => aboutDialog.showModal())
+        $('#about-btn').addEventListener('click', () => {
+            this.closeModals()
+            aboutDialog.showModal()
+        })
         $('#about-close-btn').addEventListener('click', () => aboutDialog.close())
         aboutDialog.addEventListener('click', e => {
             if (e.target === aboutDialog) aboutDialog.close()
@@ -805,6 +901,29 @@ class FoliatePWA {
             this.renderBookmarks()
         })
 
+        $('#storage-prompt-picker').addEventListener('click', async e => {
+            const btn = e.target.closest('[data-storage-prompt]')
+            if (!btn) return
+            const ask = btn.dataset.storagePrompt === 'true'
+            if (ask) {
+                const req = (!this.storagePersisted && navigator.storage?.persist)
+                    ? this.requestPersistentStorage()
+                    : null
+                await this.updateSettings({ askPersistentStorage: true })
+                if (req) {
+                    const rawGranted = await req
+                    const granted = rawGranted && await this.checkStoragePersisted()
+                    this.storagePersisted = granted
+                    this.updateStorageStatusUI()
+                    this.showToast(granted ? 'Persistent storage enabled' : 'Persistent storage not granted')
+                }
+            } else {
+                await this.updateSettings({ askPersistentStorage: false })
+                this.storagePersisted = await this.checkStoragePersisted()
+                this.updateStorageStatusUI()
+            }
+        })
+
         $('#menu-side-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-menu-side]')
             if (!btn) return
@@ -854,17 +973,24 @@ class FoliatePWA {
             const book = this.contextBook
             this.closeContextMenu()
             if (!book) return
-            await updateBookProgress(book.id, { completed: !book.completed })
+            await updateBookProgress(book.id, {
+                completed: !book.completed,
+                completedUpdatedAt: Date.now(),
+            })
+            this.sync?.notifyLocalBookChanged(book.id, { immediate: true })
             await this.renderLibrary()
+        })
+        $('#ctx-download-btn').addEventListener('click', () => {
+            const book = this.contextBook
+            this.closeContextMenu()
+            if (!book) return
+            this.openDownloadDialog(book)
         })
         $('#ctx-remove-btn').addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
             if (!book) return
-            if (confirm(`Remove "${book.title}" from your library?`)) {
-                await deleteBook(book.id)
-                await this.renderLibrary()
-            }
+            await this.handleRemoveBook(book)
         })
         document.addEventListener('click', e => {
             if (!e.target.closest('#book-context-menu')) this.closeContextMenu()
@@ -934,7 +1060,12 @@ class FoliatePWA {
 
     openContextMenu(book, x, y) {
         this.contextBook = book
+        const isRemoteOnly = book.hasFile === false || !book.fileBlob
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
+        $('#ctx-download-btn').classList.toggle('hidden', !isRemoteOnly)
+        $('#ctx-remove-btn').textContent = isRemoteOnly
+            ? 'Remove from library'
+            : (this.sync?.isEnabled ? 'Remove local copy' : 'Remove from library')
         const menu = $('#book-context-menu')
         menu.classList.add('show')
         menu.setAttribute('aria-hidden', 'false')
@@ -1181,6 +1312,11 @@ class FoliatePWA {
         document.querySelectorAll('#bookmark-progress-picker [data-bm-progress]').forEach(btn => {
             btn.classList.toggle('active', (btn.dataset.bmProgress === 'true') === Boolean(this.settings.showBookmarkProgress))
         })
+        const askStorage = this.settings.askPersistentStorage !== false
+        document.querySelectorAll('#storage-prompt-picker [data-storage-prompt]').forEach(btn => {
+            btn.classList.toggle('active', (btn.dataset.storagePrompt === 'true') === askStorage)
+        })
+        this.updateStorageStatusUI()
         const isRight = this.settings.menuSide === 'right'
         document.querySelectorAll('#menu-side-picker [data-menu-side]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.menuSide === (this.settings.menuSide || 'left'))
@@ -1328,24 +1464,69 @@ class FoliatePWA {
             } catch { /* ignore missing cover */ }
             book.destroy?.()
 
-            const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
-            await saveBook({
-                id,
-                title,
-                author,
-                coverDataUrl,
-                importVersion: IMPORT_VERSION,
-                fileBlob: file,
-                fileName: file.name,
-                addedAt: Date.now(),
-                lastOpenedAt: Date.now(),
-                progressFraction: 0,
-                lastCfi: null,
-                locationLabel: '',
-            })
+            const meta = await this.sync.prepareNewBookMetadata(file, coverDataUrl)
+            const existing = await getBookByContentHash(meta.contentHash)
+            const now = Date.now()
+            let id
+
+            if (existing) {
+                id = existing.id
+                await updateBookProgress(id, {
+                    title: existing.title || title,
+                    author: existing.author || author,
+                    coverDataUrl: existing.coverDataUrl || coverDataUrl,
+                    coverHash: existing.coverHash || meta.coverHash,
+                    coverUpdatedAt: existing.coverUpdatedAt || meta.coverUpdatedAt,
+                    importVersion: IMPORT_VERSION,
+                    fileBlob: file,
+                    fileName: file.name,
+                    fileSize: meta.fileSize,
+                    mimeType: meta.mimeType,
+                    hasFile: true,
+                    hiddenLocally: false,
+                    lastOpenedAt: now,
+                })
+                this.sync.notifyLocalBookChanged(id, { immediate: true })
+                this.sync.broadcastAvailableFiles().catch(() => {})
+            } else {
+                id = meta.contentHash
+                await saveBook({
+                    id,
+                    contentHash: meta.contentHash,
+                    title,
+                    author,
+                    coverDataUrl,
+                    coverHash: meta.coverHash,
+                    coverUpdatedAt: meta.coverUpdatedAt,
+                    importVersion: IMPORT_VERSION,
+                    fileBlob: file,
+                    fileName: file.name,
+                    fileSize: meta.fileSize,
+                    mimeType: meta.mimeType,
+                    hasFile: true,
+                    hiddenLocally: false,
+                    addedAt: now,
+                    lastOpenedAt: now,
+                    metaUpdatedAt: now,
+                    completedUpdatedAt: 0,
+                    progressFraction: 0,
+                    lastCfi: null,
+                    lastChapter: '',
+                    locationLabel: '',
+                    deviceStates: {},
+                    activeHlc: null,
+                    activeSource: null,
+                    positionHistory: [],
+                    bookmarks: [],
+                    bookmarkTombstones: {},
+                    dismissedDeleteProposals: {},
+                })
+                this.sync.notifyLocalBookChanged(id, { immediate: true })
+                this.sync.broadcastAvailableFiles().catch(() => {})
+            }
 
             await this.renderLibrary()
-            this.showToast(`Added "${title}"`)
+            this.showToast(existing ? `Downloaded/linked "${title}"` : `Added "${title}"`)
             if (openAfter) {
                 await this.openBook(id)
             }
@@ -1412,12 +1593,19 @@ class FoliatePWA {
             card.addEventListener('touchend', cancelLongPress, { passive: true })
             card.addEventListener('touchcancel', cancelLongPress, { passive: true })
 
+            const isRemoteOnly = book.hasFile === false || !book.fileBlob
+            if (isRemoteOnly) card.classList.add('remote-only')
+
             card.addEventListener('click', () => {
                 if (longPressed) {
                     longPressed = false
                     return
                 }
-                this.openBook(book.id)
+                if (isRemoteOnly) {
+                    this.openDownloadDialog(book)
+                } else {
+                    this.openBook(book.id)
+                }
             })
 
             const coverWrap = document.createElement('div')
@@ -1469,6 +1657,14 @@ class FoliatePWA {
                 coverWrap.append(badge)
             }
 
+            if (isRemoteOnly) {
+                const dlBadge = document.createElement('div')
+                dlBadge.className = 'book-remote-badge'
+                dlBadge.title = 'On another device — click to download'
+                dlBadge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>`
+                coverWrap.append(dlBadge)
+            }
+
             const info = document.createElement('div')
             info.className = 'book-info'
             info.innerHTML = `
@@ -1489,11 +1685,19 @@ class FoliatePWA {
     async openBook(id, { updateHash = true } = {}) {
         const record = await getBook(id)
         if (!record) return
+        if (record.hasFile === false || !record.fileBlob) {
+            this.openDownloadDialog(record)
+            return
+        }
 
         this.currentBookId = id
         this.currentCfi = record.lastCfi || null
+        this.lastSavedCfi = record.lastCfi || null
+        this.isRestoringLocation = true
+        this.ignoreNextRelocateCfi = null
         this.currentBookmarks = Array.isArray(record.bookmarks) ? [...record.bookmarks] : []
         this.renderBookmarks()
+        this.renderPositions(record)
         this.updateBookmarkButton()
         $('#search-results').innerHTML = ''
         $('#search-input').value = ''
@@ -1529,6 +1733,24 @@ class FoliatePWA {
             await view.init({ lastLocation: record.lastCfi })
         } else {
             await view.init({})
+        }
+        this.isRestoringLocation = false
+
+        // If the book was synced from another device while closed, offer a quick Undo toast
+        if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
+            const prevSnap = record.positionHistory?.[0]
+            const dev = record.activeSource.deviceName || 'another device'
+            const pctStr = percentFormat.format(record.progressFraction || 0)
+            await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
+            if (prevSnap?.cfi) {
+                const prevPct = percentFormat.format(prevSnap.fraction || 0)
+                this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
+                    actionLabel: 'Undo',
+                    onAction: () => this.restoreToPosition(id, prevSnap),
+                })
+            } else {
+                this.showToast(`Synced from ${dev} (${pctStr})`)
+            }
         }
 
         const { book } = view
@@ -1663,16 +1885,43 @@ class FoliatePWA {
         if (tocItem?.href) this.tocView?.setCurrentHref?.(tocItem.href)
 
         if (this.currentBookId) {
+            const bookId = this.currentBookId
             const atEnd = (fraction || 0) >= 0.99
                 || (location?.total > 0 && location?.current >= location.total)
-            const updates = {
-                progressFraction: fraction || 0,
-                lastCfi: cfi || null,
-                locationLabel: loc,
-                lastOpenedAt: Date.now(),
+
+            if (this.isRestoringLocation) {
+                // Initial restore on book open: never bump deviceStates timestamp so
+                // opening a book on a stale device cannot clobber another device's progress.
+                this.lastSavedCfi = cfi || this.lastSavedCfi
+                return
             }
-            if (atEnd) updates.completed = true
-            updateBookProgress(this.currentBookId, updates)
+
+            if (this.ignoreNextRelocateCfi && cfi === this.ignoreNextRelocateCfi) {
+                this.ignoreNextRelocateCfi = null
+                this.lastSavedCfi = cfi
+                return
+            }
+
+            if (cfi && cfi !== this.lastSavedCfi) {
+                this.lastSavedCfi = cfi
+                const deviceId = this.sync?.deviceId || 'local'
+                const deviceName = this.sync?.deviceName || 'This device'
+                updateBookProgress(bookId, existing => recordLocalNavigation(existing, {
+                    deviceId,
+                    deviceName,
+                    cfi,
+                    fraction: fraction || 0,
+                    chapter: tocItem?.label || '',
+                    locationLabel: loc,
+                    atEnd,
+                    now: Date.now(),
+                })).then(updated => {
+                    this.sync?.notifyLocalBookChanged(bookId)
+                    if (updated && this.lastDrawerTab === 'positions') {
+                        this.renderPositions(updated)
+                    }
+                })
+            }
         }
     }
 
@@ -1690,6 +1939,7 @@ class FoliatePWA {
     getDrawerScrollEl(tabName) {
         if (tabName === 'toc') return $('#toc-view')
         if (tabName === 'bookmarks') return $('#bookmarks-view')
+        if (tabName === 'positions') return $('#positions-view')
         if (tabName === 'search') return $('#search-results')
         return null
     }
@@ -1706,7 +1956,14 @@ class FoliatePWA {
         })
         $('#toc-view').classList.toggle('hidden', tabName !== 'toc')
         $('#bookmarks-view').classList.toggle('hidden', tabName !== 'bookmarks')
+        $('#positions-view').classList.toggle('hidden', tabName !== 'positions')
         $('#search-view').classList.toggle('hidden', tabName !== 'search')
+
+        if (tabName === 'positions' && this.currentBookId) {
+            getBook(this.currentBookId).then(b => {
+                if (b && this.currentBookId === b.id) this.renderPositions(b)
+            })
+        }
 
         const nextEl = this.getDrawerScrollEl(tabName)
         if (nextEl && this.drawerScrollTops[tabName] != null) {
@@ -1725,8 +1982,11 @@ class FoliatePWA {
     async toggleBookmark() {
         if (!this.currentBookId || !this.currentCfi) return
         const idx = this.currentBookmarks.findIndex(b => b.cfi === this.currentCfi)
+        const now = Date.now()
+        let removedCfi = null
         if (idx >= 0) {
             if (!confirm('Remove this bookmark?')) return
+            removedCfi = this.currentCfi
             this.currentBookmarks.splice(idx, 1)
             this.showToast('Bookmark removed')
         } else {
@@ -1734,11 +1994,16 @@ class FoliatePWA {
                 cfi: this.currentCfi,
                 chapter: this.currentChapter || '',
                 fraction: this.currentFraction || 0,
-                createdAt: Date.now(),
+                createdAt: now,
             })
             this.showToast('Bookmarked')
         }
-        await updateBookProgress(this.currentBookId, { bookmarks: this.currentBookmarks })
+        await updateBookProgress(this.currentBookId, existing => {
+            const tombstones = { ...(existing.bookmarkTombstones || {}) }
+            if (removedCfi) tombstones[removedCfi] = now
+            return { bookmarks: this.currentBookmarks, bookmarkTombstones: tombstones }
+        })
+        this.sync?.notifyLocalBookChanged(this.currentBookId, { immediate: true })
         this.updateBookmarkButton()
         this.renderBookmarks()
     }
@@ -1770,8 +2035,13 @@ class FoliatePWA {
             del.addEventListener('click', async e => {
                 e.stopPropagation()
                 if (!confirm(`Remove bookmark "${baseText}"?`)) return
+                const now = Date.now()
                 this.currentBookmarks = this.currentBookmarks.filter(b => b.cfi !== bm.cfi)
-                await updateBookProgress(this.currentBookId, { bookmarks: this.currentBookmarks })
+                await updateBookProgress(this.currentBookId, existing => ({
+                    bookmarks: this.currentBookmarks,
+                    bookmarkTombstones: { ...(existing.bookmarkTombstones || {}), [bm.cfi]: now },
+                }))
+                this.sync?.notifyLocalBookChanged(this.currentBookId, { immediate: true })
                 this.updateBookmarkButton()
                 this.renderBookmarks()
             })
@@ -1838,7 +2108,15 @@ class FoliatePWA {
         requestAnimationFrame(() => this.updateDrawerHeaderClamp())
     }
 
+    updateStorageStatusUI() {
+        const el = $('#storage-persist-status')
+        if (!el) return
+        if (!navigator.storage?.persist) el.textContent = 'Not supported'
+        else el.textContent = this.storagePersisted ? 'Enabled' : 'Not enabled'
+    }
+
     openSheet() {
+        this.updateStorageStatusUI()
         $('#overlay').classList.add('transparent', 'show')
         $('#settings-sheet').classList.add('show')
     }
@@ -1853,11 +2131,17 @@ class FoliatePWA {
     }
 
     async closeReader({ updateHash = true } = {}) {
+        const closingBookId = this.currentBookId
+        this.sync?.flushPendingPushes()
+        if (closingBookId) this.sync?.notifyLocalBookChanged(closingBookId, { immediate: true })
         this.closeModals()
         this.view?.close?.()
         this.view = null
         this.tocView = null
         this.currentBookId = null
+        this.lastSavedCfi = null
+        this.isRestoringLocation = false
+        this.ignoreNextRelocateCfi = null
         $('#reader-container').innerHTML = ''
         $('#reader-view').classList.remove('active')
         $('#library-view').classList.add('active')
@@ -1867,6 +2151,676 @@ class FoliatePWA {
             history.pushState(null, '', location.pathname + location.search)
         }
         await this.renderLibrary()
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync UI, Pairing, Recovery & Safe Delete Proposals
+    // -------------------------------------------------------------------------
+
+    bindSyncEvents() {
+        const syncDialog = $('#sync-dialog')
+        $('#sync-close-btn').addEventListener('click', () => this.closeSyncDialog())
+        syncDialog.addEventListener('click', e => {
+            if (e.target === syncDialog) this.closeSyncDialog()
+        })
+        syncDialog.addEventListener('close', () => this.cleanupSyncModal())
+
+        $('#sync-enable-picker').addEventListener('click', async e => {
+            const btn = e.target.closest('[data-sync-enabled]')
+            if (!btn) return
+            const enable = btn.dataset.syncEnabled === 'true'
+            await this.sync.setEnabled(enable)
+            this.renderSyncDialog()
+        })
+
+        $('#sync-name-save-btn').addEventListener('click', async () => {
+            const name = $('#sync-device-name').value.trim()
+            await this.sync.updateConfig({ deviceName: name })
+            this.showToast('Device name saved')
+        })
+
+        $('#sync-relay-save-btn').addEventListener('click', async () => {
+            const relayUrl = $('#sync-relay-url').value.trim()
+            await this.sync.updateConfig({ relayUrl })
+            this.showToast(relayUrl ? 'Custom relay applied' : 'Reset to default relays')
+            this.renderSyncDialog()
+        })
+
+        $('#sync-show-qr-btn').addEventListener('click', () => this.startHostPairingUI())
+        $('#sync-host-cancel-btn').addEventListener('click', () => this.stopHostPairingUI())
+        $('#sync-copy-code-btn').addEventListener('click', async () => {
+            const code = $('#sync-code-display').value
+            if (!code) return
+            try {
+                await navigator.clipboard.writeText(code)
+                this.showToast('Sync code copied')
+            } catch {
+                $('#sync-code-display').select()
+                document.execCommand?.('copy')
+                this.showToast('Sync code copied')
+            }
+        })
+
+        $('#sync-join-btn').addEventListener('click', () => {
+            this.stopHostPairingUI()
+            $('#sync-join-panel').classList.toggle('hidden')
+            $('#sync-join-status').textContent = ''
+            if (!$('#sync-join-panel').classList.contains('hidden')) {
+                $('#sync-paste-input').focus()
+            } else {
+                this.stopScannerUI()
+            }
+        })
+
+        $('#sync-scan-qr-btn').addEventListener('click', () => this.startScannerUI())
+        $('#sync-stop-scan-btn').addEventListener('click', () => this.stopScannerUI())
+        $('#sync-pair-submit-btn').addEventListener('click', () => {
+            const code = $('#sync-paste-input').value.trim()
+            if (code) this.submitPairCode(code)
+        })
+        $('#sync-paste-input').addEventListener('keydown', e => {
+            if (e.key === 'Enter') {
+                e.preventDefault()
+                const code = $('#sync-paste-input').value.trim()
+                if (code) this.submitPairCode(code)
+            }
+        })
+
+        $('#sync-now-all-btn').addEventListener('click', async () => {
+            this.showToast('Syncing with paired devices…')
+            await this.sync.syncAllPeers()
+            this.renderSyncPeers()
+        })
+
+        // Download book dialog
+        const dlDialog = $('#download-book-dialog')
+        $('#download-book-cancel-btn').addEventListener('click', () => {
+            if (!this.isDownloadingBook) dlDialog.close()
+        })
+        dlDialog.addEventListener('click', e => {
+            if (e.target === dlDialog && !this.isDownloadingBook) dlDialog.close()
+        })
+        $('#download-book-confirm-btn').addEventListener('click', () => this.confirmDownloadBook())
+
+        // Delete proposals checkbox dialog
+        const delDialog = $('#delete-proposals-dialog')
+        $('#delete-proposals-keep-btn').addEventListener('click', async () => {
+            await this.sync.resolveDeleteProposals([])
+            delDialog.close()
+            this.showToast('Kept all books on this device')
+        })
+        $('#delete-proposals-apply-btn').addEventListener('click', async () => {
+            const checked = Array.from(
+                document.querySelectorAll('#delete-proposals-list input[type="checkbox"]:checked')
+            ).map(el => el.value)
+            const currentBook = this.currentBookId ? await getBook(this.currentBookId) : null
+            await this.sync.resolveDeleteProposals(checked)
+            delDialog.close()
+            if (currentBook) {
+                const refreshed = await getBook(currentBook.id)
+                if (!refreshed || refreshed.hiddenLocally) {
+                    await this.closeReader()
+                }
+            }
+            this.showToast(checked.length ? `Deleted ${checked.length} book(s)` : 'Kept all books')
+        })
+    }
+
+    openSyncDialog() {
+        const dialog = $('#sync-dialog')
+        this.renderSyncDialog()
+        if (!dialog.open) dialog.showModal()
+    }
+
+    closeSyncDialog() {
+        $('#sync-dialog').close()
+    }
+
+    cleanupSyncModal() {
+        this.stopScannerUI()
+        this.stopHostPairingUI()
+        $('#sync-join-panel').classList.add('hidden')
+    }
+
+    async updateSyncHeaderVisibility(status = null) {
+        const btn = $('#library-sync-btn')
+        if (!btn) return
+        const st = status || this.sync?.getStatusSnapshot?.()
+        const peers = await getAllPeers()
+        const show = Boolean(st?.enabled || peers.length > 0)
+        btn.classList.toggle('hidden', !show)
+        requestAnimationFrame(() => this.updateAppBarLayout())
+    }
+
+    onSyncStatusChange(status) {
+        const dot = $('#library-sync-dot')
+        if (dot) {
+            dot.classList.toggle('hidden', !status.enabled)
+            dot.classList.toggle('online', status.status === 'online')
+            dot.classList.toggle('error', status.status === 'error')
+        }
+        this.updateSyncHeaderVisibility(status)
+
+        const summary = $('#settings-sync-summary')
+        if (summary) {
+            if (!status.enabled) summary.textContent = 'Off'
+            else if (status.syncing) summary.textContent = 'Syncing…'
+            else if (status.status === 'online') {
+                summary.textContent = status.onlineCount > 0
+                    ? `Online · ${status.onlineCount} connected`
+                    : 'Online · waiting for peers'
+            } else if (status.status === 'starting') summary.textContent = 'Starting…'
+            else if (status.status === 'error') summary.textContent = `Error: ${status.error || 'failed'}`
+            else summary.textContent = 'Offline'
+        }
+
+        if ($('#sync-dialog')?.open) {
+            this.renderSyncDialog()
+        }
+    }
+
+    async renderSyncDialog() {
+        const st = this.sync.getStatusSnapshot()
+        document.querySelectorAll('#sync-enable-picker [data-sync-enabled]').forEach(btn => {
+            btn.classList.toggle('active', (btn.dataset.syncEnabled === 'true') === st.enabled)
+        })
+
+        const badge = $('#sync-status-badge')
+        badge.className = 'sync-badge'
+        if (!st.enabled) badge.textContent = 'Off'
+        else if (st.syncing) { badge.textContent = 'Syncing…'; badge.classList.add('online') }
+        else if (st.status === 'online') { badge.textContent = 'Online'; badge.classList.add('online') }
+        else if (st.status === 'starting') badge.textContent = 'Starting…'
+        else if (st.status === 'error') { badge.textContent = 'Error'; badge.classList.add('error') }
+        else badge.textContent = 'Offline'
+
+        const nameInput = $('#sync-device-name')
+        if (document.activeElement !== nameInput) {
+            nameInput.value = this.sync.settings?.deviceName || ''
+        }
+        const relayInput = $('#sync-relay-url')
+        if (document.activeElement !== relayInput) {
+            relayInput.value = this.sync.settings?.relayUrl || ''
+        }
+        $('#sync-endpoint-info').textContent = st.endpointId
+            ? `Endpoint ID: ${st.endpointId}${st.relayUrl ? `\nRelay: ${st.relayUrl}` : ''}`
+            : (st.error ? `Error: ${st.error}` : 'Enable sync to initialize Iroh endpoint.')
+
+        await this.renderSyncPeers()
+    }
+
+    async renderSyncPeers() {
+        const list = $('#sync-peers-list')
+        const peers = await getAllPeers()
+        $('#sync-now-all-btn').classList.toggle('hidden', peers.length === 0 || !this.sync.isEnabled)
+        list.innerHTML = ''
+        if (!peers.length) {
+            list.innerHTML = '<div class="sync-empty">No devices paired yet.</div>'
+            return
+        }
+        for (const peer of peers) {
+            const online = this.sync.onlinePeers.has(peer.endpointId)
+            const row = document.createElement('div')
+            row.className = 'sync-peer-row'
+
+            const dot = document.createElement('span')
+            dot.className = `sync-peer-dot${online ? ' online' : ''}`
+            dot.title = online ? 'Connected' : 'Offline'
+
+            const info = document.createElement('div')
+            info.className = 'sync-peer-info'
+            const nameEl = document.createElement('div')
+            nameEl.className = 'sync-peer-name'
+            nameEl.textContent = peer.name || 'Paired Device'
+            const metaEl = document.createElement('div')
+            metaEl.className = 'sync-peer-meta'
+            metaEl.textContent = `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
+            info.append(nameEl, metaEl)
+
+            const syncBtn = document.createElement('button')
+            syncBtn.className = 'btn-small btn-secondary'
+            syncBtn.textContent = 'Sync'
+            syncBtn.disabled = !this.sync.isEnabled
+            syncBtn.addEventListener('click', async () => {
+                syncBtn.disabled = true
+                const ok = await this.sync.syncWithPeer(peer.endpointId)
+                this.showToast(ok ? `Synced with ${peer.name}` : `${peer.name} is offline`)
+                this.renderSyncPeers()
+            })
+
+            const rmBtn = document.createElement('button')
+            rmBtn.className = 'btn-small btn-danger'
+            rmBtn.textContent = 'Remove'
+            rmBtn.addEventListener('click', async () => {
+                if (!confirm(`Unpair "${peer.name}"?`)) return
+                await this.sync.removePeer(peer.endpointId)
+                this.renderSyncPeers()
+                this.showToast(`Removed ${peer.name}`)
+            })
+
+            row.append(dot, info, syncBtn, rmBtn)
+            list.append(row)
+        }
+    }
+
+    async startHostPairingUI() {
+        this.stopScannerUI()
+        $('#sync-join-panel').classList.add('hidden')
+        const hostPanel = $('#sync-host-panel')
+        hostPanel.classList.remove('hidden')
+        $('#sync-qr-box').innerHTML = '<span class="sync-hint">Connecting…</span>'
+        $('#sync-code-display').value = ''
+        $('#sync-host-status').textContent = 'Connecting to Iroh relay…'
+
+        try {
+            const session = await this.sync.startPairingSession()
+            $('#sync-qr-box').innerHTML = renderQrSvg(session.code, 'M')
+            $('#sync-code-display').value = session.code
+            this.renderSyncDialog()
+
+            clearInterval(this.pairingCountdownTimer)
+            const updateCountdown = () => {
+                const rem = Math.max(0, Math.ceil((session.expiresAt - Date.now()) / 1000))
+                if (rem <= 0 || !this.sync.activePairing) {
+                    clearInterval(this.pairingCountdownTimer)
+                    if (!this.sync.activePairing) return
+                    $('#sync-host-status').textContent = 'Code expired. Click Show QR / Code again.'
+                    return
+                }
+                const m = Math.floor(rem / 60)
+                const s = String(rem % 60).padStart(2, '0')
+                $('#sync-host-status').textContent = `Waiting for other device… (${m}:${s})`
+            }
+            updateCountdown()
+            this.pairingCountdownTimer = setInterval(updateCountdown, 1000)
+        } catch (err) {
+            console.error(err)
+            $('#sync-host-status').textContent = `Error: ${err?.message || err}`
+        }
+    }
+
+    stopHostPairingUI() {
+        clearInterval(this.pairingCountdownTimer)
+        this.pairingCountdownTimer = null
+        this.sync?.cancelPairingSession()
+        $('#sync-host-panel').classList.add('hidden')
+    }
+
+    async startScannerUI() {
+        this.stopScannerUI()
+        const statusEl = $('#sync-join-status')
+        statusEl.textContent = 'Starting camera…'
+        try {
+            $('#sync-scanner-wrap').classList.remove('hidden')
+            $('#sync-stop-scan-btn').classList.remove('hidden')
+            this.stopQrScan = await startQrScanner($('#sync-scanner-video'), {
+                onCode: code => {
+                    this.stopScannerUI()
+                    $('#sync-paste-input').value = code
+                    this.submitPairCode(code)
+                },
+                onError: () => {},
+            })
+            statusEl.textContent = 'Point camera at the QR code on the other device…'
+        } catch (err) {
+            this.stopScannerUI()
+            statusEl.textContent = err?.message || 'Could not access camera'
+        }
+    }
+
+    stopScannerUI() {
+        if (this.stopQrScan) {
+            this.stopQrScan()
+            this.stopQrScan = null
+        }
+        $('#sync-scanner-wrap').classList.add('hidden')
+        $('#sync-stop-scan-btn').classList.add('hidden')
+    }
+
+    async submitPairCode(code) {
+        const statusEl = $('#sync-join-status')
+        const btn = $('#sync-pair-submit-btn')
+        btn.disabled = true
+        statusEl.textContent = 'Connecting via Iroh…'
+        try {
+            const peer = await this.sync.pairWithCode(code)
+            $('#sync-paste-input').value = ''
+            $('#sync-join-panel').classList.add('hidden')
+            statusEl.textContent = ''
+            this.showToast(`Paired with ${peer.name}`)
+            this.renderSyncDialog()
+        } catch (err) {
+            console.error(err)
+            statusEl.textContent = `Pairing failed: ${err?.message || err}`
+        } finally {
+            btn.disabled = false
+        }
+    }
+
+    onPeerPaired(peer) {
+        this.stopHostPairingUI()
+        this.showToast(`Paired with ${peer.name}`)
+        if ($('#sync-dialog')?.open) this.renderSyncDialog()
+    }
+
+    async onSyncLibraryChanged() {
+        if (!this.currentBookId) {
+            await this.renderLibrary()
+        } else {
+            const book = await getBook(this.currentBookId)
+            if (book) {
+                this.currentBookmarks = Array.isArray(book.bookmarks) ? [...book.bookmarks] : []
+                this.renderBookmarks()
+                this.updateBookmarkButton()
+                this.renderPositions(book)
+            }
+        }
+    }
+
+    async onBookPositionSynced({ bookId, appliedFrom, displacedPosition }) {
+        if (this.currentBookId === bookId && this.view && appliedFrom?.cfi) {
+            this.ignoreNextRelocateCfi = appliedFrom.cfi
+            try {
+                await this.view.goTo(appliedFrom.cfi)
+            } catch (err) {
+                console.warn('Could not navigate to synced CFI:', err)
+                this.ignoreNextRelocateCfi = null
+            }
+            const updated = await getBook(bookId)
+            if (updated) {
+                await updateBookProgress(bookId, { syncNoticeShownAt: Date.now() })
+                this.renderPositions(updated)
+            }
+            const dev = appliedFrom.deviceName || 'another device'
+            const pctStr = percentFormat.format(appliedFrom.fraction || 0)
+            if (displacedPosition?.cfi) {
+                const prevPct = percentFormat.format(displacedPosition.fraction || 0)
+                this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
+                    actionLabel: 'Undo',
+                    onAction: () => this.restoreToPosition(bookId, displacedPosition),
+                })
+            } else {
+                this.showToast(`Synced from ${dev} (${pctStr})`)
+            }
+        }
+    }
+
+    async restoreToPosition(bookId, snapshot) {
+        if (!snapshot?.cfi) return
+        const deviceId = this.sync?.deviceId || 'local'
+        const deviceName = this.sync?.deviceName || 'This device'
+        const updated = await updateBookProgress(bookId, existing => restoreBookPosition(existing, {
+            deviceId,
+            deviceName,
+            cfi: snapshot.cfi,
+            fraction: snapshot.fraction || 0,
+            chapter: snapshot.chapter || '',
+            locationLabel: snapshot.locationLabel || '',
+            now: Date.now(),
+        }))
+        if (updated) {
+            this.sync?.notifyLocalBookChanged(bookId, { immediate: true })
+            if (this.currentBookId === bookId && this.view) {
+                this.ignoreNextRelocateCfi = snapshot.cfi
+                this.lastSavedCfi = snapshot.cfi
+                await this.view.goTo(snapshot.cfi).catch(err => console.error(err))
+                this.renderPositions(updated)
+            }
+            const pctStr = percentFormat.format(snapshot.fraction || 0)
+            this.showToast(`Restored position (${pctStr})`)
+        }
+    }
+
+    renderPositions(book) {
+        const container = $('#positions-view')
+        if (!container || !book) return
+        container.innerHTML = ''
+        const myId = this.sync?.deviceId || 'local'
+
+        // 1. Current position & provenance
+        const curSec = document.createElement('div')
+        curSec.className = 'positions-section'
+        curSec.innerHTML = '<div class="positions-heading">Current Position</div>'
+        const curCard = document.createElement('div')
+        curCard.className = 'position-card current'
+        const curPct = percentFormat.format(book.progressFraction || 0)
+        const src = book.activeSource
+        let provenance = 'Read on this device'
+        if (src?.type === 'synced') {
+            provenance = `Synced from ${src.deviceName || 'another device'} · ${formatRelativeTime(src.syncedAt)}`
+        } else if (src?.updatedAt) {
+            provenance = `Read on this device · ${formatRelativeTime(src.updatedAt)}`
+        }
+        curCard.innerHTML = `
+            <div class="position-card-top">
+                <span></span>
+                <span>${curPct}</span>
+            </div>
+            <div class="position-card-sub"></div>
+        `
+        curCard.querySelector('.position-card-top span').textContent = book.lastChapter || book.locationLabel || 'Current spot'
+        curCard.querySelector('.position-card-sub').textContent = provenance
+        curSec.append(curCard)
+        container.append(curSec)
+
+        // 2. Per-device last read positions
+        const states = Object.values(book.deviceStates || {})
+            .filter(s => s?.cfi)
+            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+
+        const devSec = document.createElement('div')
+        devSec.className = 'positions-section'
+        devSec.innerHTML = '<div class="positions-heading">Devices</div>'
+        if (!states.length) {
+            devSec.innerHTML += '<div class="drawer-empty">No device history yet.</div>'
+        } else {
+            for (const st of states) {
+                const card = document.createElement('div')
+                const isHere = st.cfi === this.currentCfi
+                card.className = `position-card${isHere ? '' : ' clickable'}`
+                const isMe = st.deviceId === myId
+                const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
+                const pct = percentFormat.format(st.fraction || 0)
+                const sub = [st.chapter || st.locationLabel || '', pct, formatRelativeTime(st.updatedAt)]
+                    .filter(Boolean).join(' · ')
+                card.innerHTML = `
+                    <div class="position-card-top">
+                        <span></span>
+                        ${isHere ? '<span class="position-jump-tag">Here</span>' : '<span class="position-jump-tag">Jump</span>'}
+                    </div>
+                    <div class="position-card-sub"></div>
+                `
+                card.querySelector('.position-card-top span').textContent = label
+                card.querySelector('.position-card-sub').textContent = sub
+                if (!isHere) {
+                    card.addEventListener('click', async () => {
+                        await this.restoreToPosition(book.id, st)
+                        this.closeModals()
+                    })
+                }
+                devSec.append(card)
+            }
+        }
+        container.append(devSec)
+
+        // 3. Pre-sync recovery snapshots (bounded, zero page-turn bloat)
+        const history = Array.isArray(book.positionHistory) ? book.positionHistory : []
+        if (history.length) {
+            const histSec = document.createElement('div')
+            histSec.className = 'positions-section'
+            histSec.innerHTML = '<div class="positions-heading">Previous Positions (Before Sync)</div>'
+            for (const snap of history) {
+                const card = document.createElement('div')
+                card.className = 'position-card clickable'
+                const wasPct = percentFormat.format(snap.fraction || 0)
+                const byDev = snap.replacedBy?.deviceName || 'another device'
+                const byPct = percentFormat.format(snap.replacedBy?.fraction || 0)
+                card.innerHTML = `
+                    <div class="position-card-top">
+                        <span></span>
+                        <span class="position-jump-tag">Restore</span>
+                    </div>
+                    <div class="position-card-sub"></div>
+                `
+                card.querySelector('.position-card-top span').textContent =
+                    `Was at ${snap.chapter || snap.locationLabel || 'position'} (${wasPct})`
+                card.querySelector('.position-card-sub').textContent =
+                    `Before syncing from ${byDev} (${byPct}) · ${formatRelativeTime(snap.savedAt)}`
+                card.addEventListener('click', async () => {
+                    await this.restoreToPosition(book.id, snap)
+                    this.closeModals()
+                })
+                histSec.append(card)
+            }
+            container.append(histSec)
+        }
+    }
+
+    async openDownloadDialog(book) {
+        this.downloadBookTarget = book
+        this.isDownloadingBook = false
+        const dialog = $('#download-book-dialog')
+        $('#download-book-title').textContent = book.title || 'Untitled'
+        $('#download-book-author').textContent = book.author || 'Unknown author'
+        $('#download-book-size').textContent = book.fileSize ? `Size: ${formatBytes(book.fileSize)}` : ''
+
+        const coverImg = $('#download-book-cover')
+        if (book.coverDataUrl?.startsWith('data:image/')) {
+            coverImg.src = book.coverDataUrl
+            coverImg.classList.remove('hidden')
+        } else {
+            coverImg.classList.add('hidden')
+        }
+
+        const peers = await this.sync.findPeersWithBook(book.contentHash)
+        const onlineHolders = peers.filter(p => p.online && p.hasBook)
+        const anyOnline = peers.filter(p => p.online)
+        const peersEl = $('#download-book-peers')
+        if (onlineHolders.length) {
+            peersEl.textContent = `Available now from: ${onlineHolders.map(p => p.name).join(', ')}`
+        } else if (anyOnline.length) {
+            peersEl.textContent = `Online peers: ${anyOnline.map(p => p.name).join(', ')}`
+        } else if (peers.length) {
+            peersEl.textContent = 'Paired devices appear offline — open the app on another device to download.'
+        } else {
+            peersEl.textContent = 'No paired devices connected.'
+        }
+
+        $('#download-progress-wrap').classList.add('hidden')
+        $('#download-progress-fill').style.width = '0%'
+        const confirmBtn = $('#download-book-confirm-btn')
+        confirmBtn.disabled = !this.sync.isEnabled || peers.length === 0
+        confirmBtn.textContent = 'Download'
+        $('#download-book-cancel-btn').disabled = false
+
+        if (!dialog.open) dialog.showModal()
+    }
+
+    async confirmDownloadBook() {
+        const book = this.downloadBookTarget
+        if (!book || this.isDownloadingBook) return
+        this.isDownloadingBook = true
+        const confirmBtn = $('#download-book-confirm-btn')
+        const cancelBtn = $('#download-book-cancel-btn')
+        const progWrap = $('#download-progress-wrap')
+        const progFill = $('#download-progress-fill')
+        const progText = $('#download-progress-text')
+
+        confirmBtn.disabled = true
+        cancelBtn.disabled = true
+        progWrap.classList.remove('hidden')
+        progFill.style.width = '0%'
+        progText.textContent = 'Requesting book from peer…'
+
+        try {
+            const bookId = await this.sync.downloadBookFromPeer(book.contentHash, {
+                onProgress: (received, total) => {
+                    const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
+                    progFill.style.width = `${pct}%`
+                    progText.textContent = total > 0
+                        ? `Downloading… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`
+                        : `Downloading… ${formatBytes(received)}`
+                },
+            })
+            this.isDownloadingBook = false
+            $('#download-book-dialog').close()
+            this.showToast(`Downloaded "${book.title}"`)
+            await this.renderLibrary()
+            await this.openBook(bookId)
+        } catch (err) {
+            console.error(err)
+            this.isDownloadingBook = false
+            confirmBtn.disabled = false
+            cancelBtn.disabled = false
+            progText.textContent = `Download failed: ${err?.message || err}`
+        }
+    }
+
+    async handleRemoveBook(book) {
+        const isRemoteOnly = book.hasFile === false || !book.fileBlob
+        const peers = await getAllPeers()
+        const hasPeers = this.sync?.isEnabled && peers.length > 0
+
+        if (!isRemoteOnly) {
+            // Downloaded locally: local-only removal by default
+            const promptMsg = hasPeers
+                ? `Remove local copy of "${book.title}"? (Synced devices will keep their copies.)`
+                : `Remove "${book.title}" from your library?`
+            if (!confirm(promptMsg)) return
+            const outcome = await this.sync.removeBookLocally(book)
+            await this.renderLibrary()
+            if (outcome === 'offloaded') {
+                this.showToast('Removed local file (still available to download)')
+            } else {
+                this.showToast(`Removed "${book.title}"`)
+            }
+            return
+        }
+
+        // Not downloaded locally (synced stub): ask whether to propose deleting on all devices
+        if (!confirm(`Remove "${book.title}" from your library?`)) return
+        if (hasPeers) {
+            const onAll = confirm(
+                `Also ask your other synced devices to delete "${book.title}"?\n\nOK = Ask all devices to delete\nCancel = Remove on this device only`
+            )
+            if (onAll) {
+                await this.sync.proposeDeleteOnAllDevices(book)
+                await this.renderLibrary()
+                this.showToast('Removed here & sent delete request to synced devices')
+                return
+            }
+        }
+        await this.sync.removeBookLocally(book)
+        await this.renderLibrary()
+        this.showToast(`Removed "${book.title}" on this device`)
+    }
+
+    openDeleteProposalsDialog(proposals) {
+        if (!proposals?.length) return
+        const dialog = $('#delete-proposals-dialog')
+        const list = $('#delete-proposals-list')
+        list.innerHTML = ''
+        for (const p of proposals) {
+            const label = document.createElement('label')
+            label.className = 'delete-proposal-item'
+            const cb = document.createElement('input')
+            cb.type = 'checkbox'
+            cb.value = p.key
+            cb.checked = true
+            const text = document.createElement('div')
+            text.className = 'delete-proposal-text'
+            const titleEl = document.createElement('div')
+            titleEl.className = 'delete-proposal-title'
+            titleEl.textContent = p.title || 'Untitled'
+            const subEl = document.createElement('div')
+            subEl.className = 'sync-hint'
+            const localNote = p.hasFile ? 'downloaded here' : 'not downloaded here'
+            subEl.textContent = `${p.author ? `${p.author} · ` : ''}Deleted on ${p.deviceName || 'another device'} (${localNote})`
+            text.append(titleEl, subEl)
+            label.append(cb, text)
+            list.append(label)
+        }
+        if (!dialog.open) dialog.showModal()
     }
 }
 

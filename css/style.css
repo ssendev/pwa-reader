@@ -1272,6 +1272,10 @@ foliate-view {
     padding: 10px 18px;
     border-radius: 999px;
     font-size: 0.85rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    max-width: calc(100vw - 24px);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.2s ease, transform 0.2s ease;
@@ -1281,4 +1285,456 @@ foliate-view {
 .toast.show {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
+}
+
+.toast.has-action {
+    pointer-events: auto;
+    padding-right: 10px;
+}
+
+.toast-action {
+    border: none;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-text);
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+/* Sync UI */
+.sync-header-btn {
+    position: relative;
+}
+
+.sync-status-dot {
+    fill: transparent;
+    stroke: none;
+    opacity: 0;
+}
+
+.sync-status-dot.online {
+    fill: var(--accent);
+    opacity: 1;
+}
+
+.sync-status-dot.error {
+    fill: #e53935;
+    opacity: 1;
+}
+
+.sync-setting-row {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+}
+
+.sync-setting-label {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.sync-summary-text {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+}
+
+.book-remote-badge {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    width: 1.8rem;
+    height: 1.8rem;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.72);
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.book-remote-badge .icon {
+    width: 1rem;
+    height: 1rem;
+}
+
+.book-card.remote-only .book-cover-wrap img,
+.book-card.remote-only .book-cover-fallback {
+    opacity: 0.82;
+}
+
+.sync-dialog {
+    max-width: 440px;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.sync-dialog-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.sync-dialog-header h2 {
+    margin: 0;
+    flex: 1;
+}
+
+.sync-badge {
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--active-bg);
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.sync-badge.online {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--accent);
+}
+
+.sync-badge.error {
+    background: rgba(229, 57, 53, 0.16);
+    color: #e53935;
+}
+
+.sync-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 0;
+    border-top: 1px solid var(--border);
+}
+
+.sync-name-row,
+.sync-code-row,
+.sync-pair-actions,
+.sync-join-camera-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.sync-pair-actions > button {
+    flex: 1;
+}
+
+.sync-subpanel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.sync-hint {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+.sync-mono {
+    font-family: ui-monospace, "Roboto Mono", monospace;
+    font-size: 0.78rem;
+}
+
+.sync-qr-box {
+    width: min(220px, 100%);
+    aspect-ratio: 1;
+    margin: 0 auto;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.sync-qr-box svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+.sync-host-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.sync-scanner-wrap {
+    width: 100%;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #000;
+    aspect-ratio: 4 / 3;
+}
+
+.sync-scanner-wrap video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.sync-peers-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.sync-peers-header h3 {
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+.sync-peers-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sync-peer-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.sync-peer-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    opacity: 0.5;
+    flex-shrink: 0;
+}
+
+.sync-peer-dot.online {
+    background: #4caf50;
+    opacity: 1;
+}
+
+.sync-peer-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.sync-peer-name {
+    font-size: 0.86rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.sync-peer-meta {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+}
+
+.sync-empty {
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    padding: 6px 0;
+}
+
+.sync-advanced {
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+    font-size: 0.84rem;
+}
+
+.sync-advanced summary {
+    cursor: pointer;
+    color: var(--text-muted);
+    font-weight: 600;
+}
+
+.sync-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.sync-field-label {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+
+.sync-endpoint-info {
+    font-family: ui-monospace, "Roboto Mono", monospace;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    word-break: break-all;
+}
+
+.sync-dialog-actions {
+    gap: 8px;
+}
+
+/* Download book dialog */
+.download-book-summary {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    margin: 10px 0 12px;
+}
+
+.download-book-cover {
+    width: 64px;
+    height: 96px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.download-book-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.download-book-title {
+    font-weight: 700;
+    font-size: 0.96rem;
+    color: var(--menu-text, var(--text));
+}
+
+.download-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.download-progress-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--active-bg);
+    overflow: hidden;
+}
+
+.download-progress-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.15s ease;
+}
+
+/* Delete proposals checkbox list */
+.delete-proposals-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 12px 0;
+    max-height: 45vh;
+    overflow-y: auto;
+}
+
+.delete-proposal-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    cursor: pointer;
+}
+
+.delete-proposal-item input[type="checkbox"] {
+    margin-top: 3px;
+    accent-color: var(--accent);
+    flex-shrink: 0;
+}
+
+.delete-proposal-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.delete-proposal-title {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text);
+}
+
+/* Reader Drawer Sync/Positions Panel */
+.positions-section {
+    margin-bottom: 14px;
+}
+
+.positions-heading {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    padding: 4px 8px 6px;
+}
+
+.position-card {
+    padding: 9px 10px;
+    border-radius: 8px;
+    margin-bottom: 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.position-card.clickable {
+    cursor: pointer;
+}
+
+.position-card.clickable:hover {
+    background: var(--active-bg);
+}
+
+.position-card.current {
+    border-color: var(--accent);
+}
+
+.position-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--menu-text, var(--text));
+}
+
+.position-card-sub {
+    margin-top: 3px;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    line-height: 1.35;
+}
+
+.position-jump-tag {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--accent);
+    flex-shrink: 0;
 }

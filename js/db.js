@@ -1,5 +1,5 @@
 const DB_NAME = 'foliate-pwa-db'
-const DB_VERSION = 1
+const DB_VERSION = 2
 
 export const DEFAULT_SETTINGS = {
     theme: 'system', // system | light | sepia | dark | warm-dark | amoled | custom:<id> | custom-draft
@@ -32,7 +32,15 @@ export const DEFAULT_SETTINGS = {
     showProgress: false,
     showLibraryProgress: false,
     showBookmarkProgress: false,
+    askPersistentStorage: true,
     menuSide: 'left', // left | right
+}
+
+export const DEFAULT_SYNC_SETTINGS = {
+    enabled: false,
+    deviceName: '',
+    secretKey: null, // Array<number>(32) persisted safely in IndexedDB
+    relayUrl: '',
 }
 
 function openDB() {
@@ -40,12 +48,21 @@ function openDB() {
         const req = indexedDB.open(DB_NAME, DB_VERSION)
         req.onupgradeneeded = () => {
             const db = req.result
+            let booksStore
             if (!db.objectStoreNames.contains('books')) {
-                const store = db.createObjectStore('books', { keyPath: 'id' })
-                store.createIndex('lastOpenedAt', 'lastOpenedAt')
+                booksStore = db.createObjectStore('books', { keyPath: 'id' })
+                booksStore.createIndex('lastOpenedAt', 'lastOpenedAt')
+            } else {
+                booksStore = req.transaction.objectStore('books')
+            }
+            if (!booksStore.indexNames.contains('contentHash')) {
+                booksStore.createIndex('contentHash', 'contentHash', { unique: false })
             }
             if (!db.objectStoreNames.contains('settings')) {
                 db.createObjectStore('settings', { keyPath: 'key' })
+            }
+            if (!db.objectStoreNames.contains('syncPeers')) {
+                db.createObjectStore('syncPeers', { keyPath: 'endpointId' })
             }
         }
         req.onsuccess = () => resolve(req.result)
@@ -64,13 +81,30 @@ async function withStore(storeName, mode, fn) {
     })
 }
 
-export async function getAllBooks() {
+export async function getAllBookRecords() {
     const books = await withStore('books', 'readonly', store => store.getAll())
     return books.sort((a, b) => (b.lastOpenedAt || b.addedAt || 0) - (a.lastOpenedAt || a.addedAt || 0))
 }
 
+export async function getAllBooks() {
+    const books = await getAllBookRecords()
+    return books.filter(b => !b.hiddenLocally)
+}
+
 export async function getBook(id) {
     return withStore('books', 'readonly', store => store.get(id))
+}
+
+export async function getBookByContentHash(contentHash) {
+    if (!contentHash) return null
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('books', 'readonly')
+        const idx = tx.objectStore('books').index('contentHash')
+        const req = idx.get(contentHash)
+        req.onsuccess = () => resolve(req.result || null)
+        req.onerror = () => reject(req.error)
+    })
 }
 
 export async function saveBook(book) {
@@ -86,7 +120,9 @@ export async function updateBookProgress(id, updates) {
         getReq.onsuccess = () => {
             const existing = getReq.result
             if (!existing) return resolve(null)
-            const updated = { ...existing, ...updates }
+            const patch = typeof updates === 'function' ? updates(existing) : updates
+            if (!patch) return resolve(existing)
+            const updated = { ...existing, ...patch }
             const putReq = store.put(updated)
             putReq.onsuccess = () => resolve(updated)
             putReq.onerror = () => reject(putReq.error)
@@ -107,4 +143,31 @@ export async function getSettings() {
 export async function saveSettings(settings) {
     return withStore('settings', 'readwrite', store =>
         store.put({ key: 'reader', value: settings }))
+}
+
+export async function getSyncSettings() {
+    const record = await withStore('settings', 'readonly', store => store.get('sync'))
+    return { ...DEFAULT_SYNC_SETTINGS, ...(record?.value || {}) }
+}
+
+export async function saveSyncSettings(syncSettings) {
+    return withStore('settings', 'readwrite', store =>
+        store.put({ key: 'sync', value: syncSettings }))
+}
+
+export async function getAllPeers() {
+    const peers = await withStore('syncPeers', 'readonly', store => store.getAll())
+    return peers.sort((a, b) => (b.lastSeenAt || b.addedAt || 0) - (a.lastSeenAt || a.addedAt || 0))
+}
+
+export async function getPeer(endpointId) {
+    return withStore('syncPeers', 'readonly', store => store.get(endpointId))
+}
+
+export async function savePeer(peer) {
+    return withStore('syncPeers', 'readwrite', store => store.put(peer))
+}
+
+export async function deletePeer(endpointId) {
+    return withStore('syncPeers', 'readwrite', store => store.delete(endpointId))
 }
