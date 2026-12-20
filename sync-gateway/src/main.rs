@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run the always-on gateway daemon (default)
+    /// Run the always-on gateway daemon
     Run {
         /// Pair with an existing device using a `reader-pair:v1:...` code on startup
         #[arg(long)]
@@ -47,7 +47,7 @@ enum Commands {
         #[arg(long)]
         print_pair_code: bool,
     },
-    /// Show gateway EndpointId, XDG data directory, paired peers, and stored books
+    /// Show gateway EndpointId, XDG data directory, paired peers, and stored books (default)
     Status,
 }
 
@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
     let store = Store::open(data_dir, cli.name)?;
 
     match cli.command {
-        Some(Commands::Status) => {
+        None | Some(Commands::Status) => {
             let key = store.load_or_create_secret_key()?;
             let endpoint_id = key.public().to_string();
             let active_peers: Vec<_> = store
@@ -97,14 +97,10 @@ async fn main() -> Result<()> {
             println!("Books:       {downloaded_books}/{total_books} downloaded");
             Ok(())
         }
-        command => {
-            let (pair_code, print_pair_code) = match command {
-                Some(Commands::Run {
-                    pair,
-                    print_pair_code,
-                }) => (pair, print_pair_code),
-                _ => (None, false),
-            };
+        Some(Commands::Run {
+            pair: pair_code,
+            print_pair_code,
+        }) => {
 
             let data_dir_display = store.data_dir().display().to_string();
             let gw = Gateway::start(store, cli.relay_url).await?;
@@ -125,8 +121,6 @@ async fn main() -> Result<()> {
                 let code = gw.start_pairing_session().await;
                 println!("\nPairing code (valid for 10 minutes — paste into EbookReader Settings → Sync):\n{code}\n");
             }
-
-            gw.sync_all_peers().await;
 
             // Wait for Ctrl+C / SIGTERM
             shutdown_signal().await;

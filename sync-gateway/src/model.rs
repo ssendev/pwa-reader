@@ -699,8 +699,8 @@ struct PairingPayload {
 }
 
 pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
-    let trimmed = raw.trim();
-    let encoded = trimmed
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let encoded = cleaned
         .strip_prefix(PAIRING_PREFIX)
         .ok_or_else(|| anyhow::anyhow!("Invalid sync code format (expected {PAIRING_PREFIX}...)"))?;
     let bytes = URL_SAFE_NO_PAD

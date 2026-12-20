@@ -2558,7 +2558,8 @@ class FoliatePWA {
             list.innerHTML = '<div class="sync-empty">No devices paired yet.</div>'
             return
         }
-        for (const peer of peers) {
+        const sortedPeers = [...peers].sort((a, b) => Number(Boolean(b.isGateway)) - Number(Boolean(a.isGateway)))
+        for (const peer of sortedPeers) {
             const online = this.sync.onlinePeers.has(peer.endpointId)
             const row = document.createElement('div')
             row.className = 'sync-peer-row'
@@ -2571,7 +2572,16 @@ class FoliatePWA {
             info.className = 'sync-peer-info'
             const nameEl = document.createElement('div')
             nameEl.className = 'sync-peer-name'
-            nameEl.textContent = peer.name || 'Paired Device'
+            const nameText = document.createElement('span')
+            nameText.className = 'sync-peer-name-text'
+            nameText.textContent = peer.name || 'Paired Device'
+            nameEl.append(nameText)
+            if (peer.isGateway) {
+                const badge = document.createElement('span')
+                badge.className = 'sync-peer-badge'
+                badge.textContent = 'Gateway'
+                nameEl.append(badge)
+            }
             const metaEl = document.createElement('div')
             metaEl.className = 'sync-peer-meta'
             metaEl.textContent = `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`

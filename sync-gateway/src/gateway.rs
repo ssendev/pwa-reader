@@ -26,7 +26,6 @@ use crate::wire::{
 };
 
 const PAIRING_TTL_MS: u64 = 10 * 60 * 1000; // 10 minutes
-const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 struct PairingSession {
     secret: String,
@@ -91,17 +90,6 @@ impl Gateway {
                         Err(e) => debug!("Incoming connection failed: {e}"),
                     }
                 });
-            }
-        });
-
-        // Spawn periodic sync & reconnect loop
-        let gw_loop = Arc::clone(&gw);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(SYNC_INTERVAL);
-            loop {
-                interval.tick().await;
-                gw_loop.sync_all_peers().await;
-                gw_loop.download_missing_books().await;
             }
         });
 

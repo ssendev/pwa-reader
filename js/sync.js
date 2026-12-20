@@ -25,7 +25,7 @@ import {
 
 const PAIRING_PREFIX = 'reader-pair:v1:'
 const PAIRING_TTL_MS = 5 * 60 * 1000
-const RECONNECT_INTERVAL_MS = 30_000
+const RECONNECT_INTERVAL_MS = 60 * 60 * 1000
 const PROGRESS_DEBOUNCE_MS = 3_000
 
 let wasmModulePromise = null
@@ -111,7 +111,7 @@ export function formatRelativeTime(ts) {
 }
 
 export function parsePairingCode(raw) {
-    const trimmed = (raw || '').trim()
+    const trimmed = (raw || '').replace(/\s+/g, '')
     if (!trimmed.startsWith(PAIRING_PREFIX)) {
         throw new Error('Invalid sync code format')
     }
