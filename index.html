@@ -10,6 +10,29 @@
     <link rel="manifest" href="./manifest.webmanifest">
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="./icons/icon-192.png">
+    <script>
+        try {
+            var b = JSON.parse(localStorage.getItem('foliate-ui-boot') || 'null');
+            if (b) {
+                var r = document.documentElement;
+                if (b.theme) r.dataset.theme = b.theme;
+                if (b.vars) {
+                    for (var k in b.vars) r.style.setProperty(k, b.vars[k]);
+                }
+                if (b.uiFontSize) r.style.fontSize = b.uiFontSize + 'px';
+                if (b.hasCustomFont) {
+                    var l = document.createElement('link');
+                    l.rel = 'stylesheet';
+                    l.href = './custom-font.css';
+                    document.head.appendChild(l);
+                }
+                if (b.themeColor) {
+                    var m = document.querySelector('meta[name="theme-color"]');
+                    if (m) m.setAttribute('content', b.themeColor);
+                }
+            }
+        } catch (e) {}
+    </script>
     <link rel="stylesheet" href="./css/style.css">
 </head>
 <body>
@@ -45,6 +68,23 @@
                 </button>
             </div>
         </header>
+        <script>
+            try {
+                var b = JSON.parse(localStorage.getItem('foliate-ui-boot') || 'null');
+                if (b && b.showSync) {
+                    var sb = document.getElementById('library-sync-btn');
+                    if (sb) sb.classList.remove('hidden');
+                }
+                var ab = document.querySelector('.app-bar');
+                if (ab && ab.clientWidth) {
+                    if (ab.scrollWidth > ab.clientWidth) ab.classList.add('compact-add');
+                    if (ab.scrollWidth > ab.clientWidth) {
+                        ab.classList.add('compact-brand');
+                        if (ab.scrollWidth > ab.clientWidth) ab.classList.remove('compact-brand');
+                    }
+                }
+            } catch (e) {}
+        </script>
 
         <main id="library-main">
             <div id="empty-state" class="empty-state hidden">

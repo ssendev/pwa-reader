@@ -314,6 +314,8 @@ class FoliatePWA {
 
     async init() {
         this.settings = await getSettings()
+        this.applyThemeUI()
+        document.fonts?.ready?.then(() => this.updateAppBarLayout())
         this.storagePersisted = await this.checkStoragePersisted()
         this.sync = new SyncManager({
             onStatusChange: status => this.onSyncStatusChange(status),
@@ -323,7 +325,6 @@ class FoliatePWA {
             onPeerPaired: peer => this.onPeerPaired(peer),
             getMaxPositionHistory: () => this.settings?.maxPositionHistory,
         })
-        this.applyThemeUI()
         this.bindEvents()
         this.registerServiceWorker()
         this.handleLaunchQueue()
@@ -1269,6 +1270,13 @@ class FoliatePWA {
         this.updateDrawerHeaderClamp()
     }
 
+    updateBootCache(patch) {
+        try {
+            const prev = JSON.parse(localStorage.getItem('foliate-ui-boot') || '{}') || {}
+            localStorage.setItem('foliate-ui-boot', JSON.stringify({ ...prev, ...patch }))
+        } catch { /* ignore storage errors */ }
+    }
+
     applyThemeUI() {
         const custom = getCustomTheme(this.settings)
         const isCustom = Boolean(custom)
@@ -1308,6 +1316,16 @@ class FoliatePWA {
             document.head.append(fontStyleEl)
         }
         fontStyleEl.textContent = fontFace
+        if ('caches' in window) {
+            caches.open('foliate-custom-font').then(cache => {
+                if (fontFace) {
+                    return cache.put('./custom-font.css', new Response(fontFace, {
+                        headers: { 'Content-Type': 'text/css; charset=utf-8' },
+                    }))
+                }
+                return cache.delete('./custom-font.css')
+            }).catch(() => {})
+        }
 
         const meta = document.querySelector('meta[name="theme-color"]')
         if (meta) meta.setAttribute('content', t.bg)
@@ -1331,10 +1349,38 @@ class FoliatePWA {
         const uiSize = this.settings.uiFontSize || DEFAULT_SETTINGS.uiFontSize
         root.style.fontSize = `${uiSize}px`
         const padT = Math.min(1, Math.max(0, (uiSize - 16) / (48 - 16)))
-        root.style.setProperty('--btn-pad-y', `${(0.38 - padT * 0.18).toFixed(3)}rem`)
-        root.style.setProperty('--btn-pad-x', `${(0.75 - padT * 0.25).toFixed(3)}rem`)
+        const btnPadY = `${(0.38 - padT * 0.18).toFixed(3)}rem`
+        const btnPadX = `${(0.75 - padT * 0.25).toFixed(3)}rem`
+        root.style.setProperty('--btn-pad-y', btnPadY)
+        root.style.setProperty('--btn-pad-x', btnPadX)
         const bookSize = this.settings.bookSize || DEFAULT_SETTINGS.bookSize
         root.style.setProperty('--book-size', `${bookSize}rem`)
+
+        const bootVars = {
+            '--reader-font': font,
+            '--btn-pad-y': btnPadY,
+            '--btn-pad-x': btnPadX,
+            '--book-size': `${bookSize}rem`,
+        }
+        if (isCustom) {
+            bootVars['--bg'] = t.bg
+            bootVars['--text'] = t.fg
+            bootVars['--surface-elevated'] = t.menuBg
+            bootVars['--surface'] = t.bg
+            bootVars['--menu-text'] = t.menuFg
+            bootVars['--text-muted'] = `color-mix(in srgb, ${t.menuFg} 68%, ${t.menuBg})`
+            bootVars['--border'] = `color-mix(in srgb, ${t.menuFg} 18%, transparent)`
+            bootVars['--active-bg'] = `color-mix(in srgb, ${t.menuFg} 12%, transparent)`
+            bootVars['--accent'] = t.accent
+            bootVars['--accent-text'] = t.accentText
+        }
+        this.updateBootCache({
+            theme: root.dataset.theme,
+            themeColor: t.bg,
+            uiFontSize: uiSize,
+            vars: bootVars,
+            hasCustomFont: Boolean(fontFace),
+        })
         const setStepperVal = (id, val, def) => {
             const el = $(id)
             if (document.activeElement === el) return
@@ -2436,6 +2482,7 @@ class FoliatePWA {
         for (const btn of [$('#library-sync-btn'), $('#reader-sync-btn')]) {
             btn?.classList.toggle('hidden', !show)
         }
+        this.updateBootCache({ showSync: show })
         requestAnimationFrame(() => this.updateAppBarLayout())
     }
 

@@ -1,4 +1,5 @@
-const CACHE_NAME = 'foliate-pwa-v153'
+const CACHE_NAME = 'foliate-pwa-v160'
+const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 
 const PRECACHE_URLS = [
     './',
@@ -45,7 +46,7 @@ self.addEventListener('activate', event => {
     event.waitUntil(
         caches.keys().then(keys =>
             Promise.all(keys
-                .filter(key => key !== CACHE_NAME)
+                .filter(key => key !== CACHE_NAME && key !== CUSTOM_FONT_CACHE)
                 .map(key => caches.delete(key)))
         ).then(() => self.clients.claim())
     )
@@ -55,6 +56,17 @@ self.addEventListener('fetch', event => {
     if (event.request.method !== 'GET') return
     const url = new URL(event.request.url)
     if (url.origin !== self.location.origin) return
+
+    if (url.pathname.endsWith('/custom-font.css')) {
+        event.respondWith(
+            caches.open(CUSTOM_FONT_CACHE)
+                .then(cache => cache.match('./custom-font.css'))
+                .then(cached => cached || new Response('', {
+                    headers: { 'Content-Type': 'text/css; charset=utf-8' },
+                }))
+        )
+        return
+    }
 
     event.respondWith(
         caches.match(event.request).then(cached => {
