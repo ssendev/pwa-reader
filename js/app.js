@@ -302,7 +302,8 @@ class FoliatePWA {
     sync = null
     lastSavedCfi = null
     isRestoringLocation = false
-    ignoreNextRelocateCfi = null
+    isProgrammaticNavigation = false
+    suppressRelocateUntil = 0
     stopQrScan = null
     pairingCountdownTimer = null
     downloadBookTarget = null
@@ -1751,7 +1752,8 @@ class FoliatePWA {
         this.currentCfi = record.lastCfi || null
         this.lastSavedCfi = record.lastCfi || null
         this.isRestoringLocation = true
-        this.ignoreNextRelocateCfi = null
+        this.isProgrammaticNavigation = false
+        this.suppressRelocateUntil = 0
         this.currentBookmarks = Array.isArray(record.bookmarks) ? [...record.bookmarks] : []
         this.renderBookmarks()
         this.renderPositions(record)
@@ -1792,6 +1794,7 @@ class FoliatePWA {
             await view.init({})
         }
         this.isRestoringLocation = false
+        this.suppressRelocateUntil = Date.now() + 500
 
         // If the book was synced from another device while closed, offer a quick Undo toast
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
@@ -1946,16 +1949,11 @@ class FoliatePWA {
             const atEnd = (fraction || 0) >= 0.99
                 || (location?.total > 0 && location?.current >= location.total)
 
-            if (this.isRestoringLocation) {
-                // Initial restore on book open: never bump deviceStates timestamp so
-                // opening a book on a stale device cannot clobber another device's progress.
+            if (this.isRestoringLocation || this.isProgrammaticNavigation || Date.now() < this.suppressRelocateUntil) {
+                // Initial restore or programmatic sync jump: foliate-js may snap the
+                // CFI to a different page range on different screen/font sizes, so
+                // never treat this relocate as user navigation.
                 this.lastSavedCfi = cfi || this.lastSavedCfi
-                return
-            }
-
-            if (this.ignoreNextRelocateCfi && cfi === this.ignoreNextRelocateCfi) {
-                this.ignoreNextRelocateCfi = null
-                this.lastSavedCfi = cfi
                 return
             }
 
@@ -2202,7 +2200,8 @@ class FoliatePWA {
         this.currentBookId = null
         this.lastSavedCfi = null
         this.isRestoringLocation = false
-        this.ignoreNextRelocateCfi = null
+        this.isProgrammaticNavigation = false
+        this.suppressRelocateUntil = 0
         $('#reader-container').innerHTML = ''
         $('#reader-view').classList.remove('active')
         $('#library-view').classList.add('active')
@@ -2580,12 +2579,14 @@ class FoliatePWA {
 
     async onBookPositionSynced({ bookId, appliedFrom, displacedPosition }) {
         if (this.currentBookId === bookId && this.view && appliedFrom?.cfi) {
-            this.ignoreNextRelocateCfi = appliedFrom.cfi
+            this.isProgrammaticNavigation = true
             try {
                 await this.view.goTo(appliedFrom.cfi)
             } catch (err) {
                 console.warn('Could not navigate to synced CFI:', err)
-                this.ignoreNextRelocateCfi = null
+            } finally {
+                this.isProgrammaticNavigation = false
+                this.suppressRelocateUntil = Date.now() + 500
             }
             const updated = await getBook(bookId)
             if (updated) {
@@ -2622,9 +2623,16 @@ class FoliatePWA {
         if (updated) {
             this.sync?.notifyLocalBookChanged(bookId, { immediate: true })
             if (this.currentBookId === bookId && this.view) {
-                this.ignoreNextRelocateCfi = snapshot.cfi
+                this.isProgrammaticNavigation = true
                 this.lastSavedCfi = snapshot.cfi
-                await this.view.goTo(snapshot.cfi).catch(err => console.error(err))
+                try {
+                    await this.view.goTo(snapshot.cfi)
+                } catch (err) {
+                    console.error(err)
+                } finally {
+                    this.isProgrammaticNavigation = false
+                    this.suppressRelocateUntil = Date.now() + 500
+                }
                 this.renderPositions(updated)
             }
             const pctStr = formatSyncPercent(snapshot.fraction, snapshot.locationLabel || updated.locationLabel)
