@@ -1337,6 +1337,11 @@ foliate-view {
 
 .sync-status-dot.online {
     fill: var(--accent);
+    opacity: 0.3;
+}
+
+.sync-status-dot.connected {
+    fill: var(--accent);
     opacity: 1;
 }
 

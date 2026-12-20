@@ -2386,6 +2386,7 @@ class FoliatePWA {
             if (!dot) continue
             dot.classList.toggle('hidden', !status.enabled)
             dot.classList.toggle('online', status.status === 'online')
+            dot.classList.toggle('connected', status.status === 'online' && status.onlineCount > 0)
             dot.classList.toggle('error', status.status === 'error')
         }
         this.updateSyncHeaderVisibility(status)

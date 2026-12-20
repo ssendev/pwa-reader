@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v147'
+const CACHE_NAME = 'foliate-pwa-v149'
 
 const PRECACHE_URLS = [
     './',
