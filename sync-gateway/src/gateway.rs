@@ -135,7 +135,7 @@ impl Gateway {
 
         let device_name = self.store.lock().await.device_name().to_string();
         let relay = self.relay_url();
-        let code = encode_pairing_code(&self.endpoint_id, &relay, &secret, &device_name);
+        let code = encode_pairing_code(&self.endpoint_id, &relay, &secret, &device_name, true);
 
         *self.active_pairing.lock().await = Some(PairingSession { secret, expires_at });
         code
@@ -163,6 +163,7 @@ impl Gateway {
                     "secret": ticket.secret,
                     "deviceName": device_name,
                     "relayUrl": relay_url,
+                    "isGateway": true,
                 })
                 .to_string(),
                 &[],
@@ -194,6 +195,10 @@ impl Gateway {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&ticket.relay_url)
                 .to_string(),
+            is_gateway: header
+                .get("isGateway")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(ticket.is_gateway),
             added_at: now,
             removed_at: 0,
             last_seen_at: now,
@@ -408,6 +413,11 @@ impl Gateway {
                     peer.relay_url = relay.to_string();
                 }
             }
+            if let Some(is_gw) = msg.get("isGateway").and_then(|v| v.as_bool()) {
+                if is_gw && !peer.is_gateway {
+                    peer.is_gateway = true;
+                }
+            }
             let _ = store.save_state();
         }
 
@@ -513,6 +523,10 @@ impl Gateway {
             endpoint_id: peer_id.to_string(),
             name: peer_name.clone(),
             relay_url: peer_relay,
+            is_gateway: msg
+                .get("isGateway")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             added_at: now,
             removed_at: 0,
             last_seen_at: now,
@@ -533,6 +547,7 @@ impl Gateway {
                 "ok": true,
                 "deviceName": device_name,
                 "relayUrl": relay_url,
+                "isGateway": true,
             }),
             &[],
         )
@@ -594,6 +609,7 @@ impl Gateway {
                 "ok": true,
                 "deviceName": device_name,
                 "relayUrl": self.relay_url(),
+                "isGateway": true,
                 "localFileHashes": local_file_hashes,
                 "peers": peers,
             }),
@@ -779,6 +795,8 @@ impl Gateway {
                         } else {
                             local.as_ref().map(|p| p.relay_url.clone()).unwrap_or_default()
                         },
+                        is_gateway: entry.is_gateway
+                            || local.as_ref().map(|p| p.is_gateway).unwrap_or(false),
                         added_at: next_added,
                         removed_at: next_removed,
                         last_seen_at: local.as_ref().map(|p| p.last_seen_at).unwrap_or(0),
@@ -944,6 +962,7 @@ impl Gateway {
                     "protocolVersion": 1,
                     "deviceName": device_name,
                     "relayUrl": self.relay_url(),
+                    "isGateway": true,
                     "localFileHashes": local_file_hashes,
                     "peers": local_peers,
                 })
@@ -1467,6 +1486,7 @@ impl Gateway {
             "protocolVersion": 1,
             "deviceName": device_name,
             "relayUrl": self.relay_url(),
+            "isGateway": true,
             "localFileHashes": local_file_hashes,
         })
         .to_string();

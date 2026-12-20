@@ -628,6 +628,8 @@ pub struct PeerRecord {
     #[serde(default)]
     pub relay_url: String,
     #[serde(default)]
+    pub is_gateway: bool,
+    #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
     pub removed_at: u64,
@@ -654,6 +656,8 @@ pub struct WirePeer {
     #[serde(default)]
     pub relay_url: String,
     #[serde(default)]
+    pub is_gateway: bool,
+    #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
     pub removed_at: u64,
@@ -665,6 +669,7 @@ impl From<&PeerRecord> for WirePeer {
             endpoint_id: p.endpoint_id.clone(),
             name: p.name.clone(),
             relay_url: p.relay_url.clone(),
+            is_gateway: p.is_gateway,
             added_at: p.added_at,
             removed_at: p.removed_at,
         }
@@ -677,6 +682,7 @@ pub struct PairingTicket {
     pub relay_url: String,
     pub secret: String,
     pub device_name: String,
+    pub is_gateway: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -688,6 +694,8 @@ struct PairingPayload {
     s: String,
     #[serde(default)]
     n: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    g: bool,
 }
 
 pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
@@ -712,6 +720,7 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
         } else {
             payload.n
         },
+        is_gateway: payload.g,
     })
 }
 
@@ -720,6 +729,7 @@ pub fn encode_pairing_code(
     relay_url: &str,
     secret: &str,
     device_name: &str,
+    is_gateway: bool,
 ) -> String {
     let payload = PairingPayload {
         v: 1,
@@ -727,6 +737,7 @@ pub fn encode_pairing_code(
         r: relay_url.to_string(),
         s: secret.to_string(),
         n: device_name.to_string(),
+        g: is_gateway,
     };
     let json = serde_json::to_vec(&payload).expect("serialize pairing payload");
     format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))

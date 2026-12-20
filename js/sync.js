@@ -129,6 +129,7 @@ export function parsePairingCode(raw) {
         relayUrl: parsed.r ? String(parsed.r) : '',
         secret: String(parsed.s),
         deviceName: parsed.n ? String(parsed.n) : 'Peer Device',
+        isGateway: Boolean(parsed.g),
     }
 }
 
@@ -556,6 +557,7 @@ export class SyncManager {
             endpointId: ticket.endpointId,
             name: header.deviceName || ticket.deviceName || 'Paired Device',
             relayUrl: header.relayUrl || ticket.relayUrl || '',
+            isGateway: Boolean(header.isGateway || ticket.isGateway),
             addedAt: now,
             removedAt: 0,
             lastSeenAt: now,
@@ -580,6 +582,7 @@ export class SyncManager {
             endpointId,
             name: existing?.name || 'Removed Device',
             relayUrl: existing?.relayUrl || '',
+            isGateway: Boolean(existing?.isGateway),
             addedAt: existing?.addedAt || 0,
             removedAt: Math.max(now, (existing?.addedAt || 0) + 1),
             lastSeenAt: existing?.lastSeenAt || 0,
@@ -622,6 +625,7 @@ export class SyncManager {
         const peerPatch = { ...peer, lastSeenAt: Date.now() }
         if (msg.deviceName && msg.deviceName !== peer.name) peerPatch.name = msg.deviceName
         if (msg.relayUrl && msg.relayUrl !== peer.relayUrl) peerPatch.relayUrl = msg.relayUrl
+        if (msg.isGateway && !peer.isGateway) peerPatch.isGateway = true
         await savePeer(peerPatch)
 
         switch (msg.type) {
@@ -679,6 +683,7 @@ export class SyncManager {
             endpointId: peerId,
             name: msg.deviceName || 'Paired Device',
             relayUrl: msg.relayUrl || '',
+            isGateway: Boolean(msg.isGateway),
             addedAt: now,
             removedAt: 0,
             lastSeenAt: now,
@@ -726,6 +731,7 @@ export class SyncManager {
             endpointId: p.endpointId,
             name: p.name || 'Paired Device',
             relayUrl: p.relayUrl || '',
+            isGateway: Boolean(p.isGateway),
             addedAt: p.addedAt || 0,
             removedAt: p.removedAt || 0,
         }))
@@ -748,19 +754,21 @@ export class SyncManager {
             const nextRemoved = Math.max(localRemoved, remoteRemoved)
             const wasActive = localAdded > localRemoved
             const isActive = nextAdded > nextRemoved
+            const nextIsGateway = Boolean(entry.isGateway || local?.isGateway)
 
-            if (!local || nextAdded !== localAdded || nextRemoved !== localRemoved) {
+            if (!local || nextAdded !== localAdded || nextRemoved !== localRemoved || nextIsGateway !== Boolean(local?.isGateway)) {
                 await savePeer({
                     endpointId: entry.endpointId,
                     name: entry.name || local?.name || 'Paired Device',
                     relayUrl: entry.relayUrl || local?.relayUrl || '',
+                    isGateway: nextIsGateway,
                     addedAt: nextAdded,
                     removedAt: nextRemoved,
                     lastSeenAt: local?.lastSeenAt || 0,
                 })
                 changed = true
                 if (!wasActive && isActive) {
-                    newlyAdded.push(entry.endpointId)
+                    newlyAdded.push({ endpointId: entry.endpointId, isGateway: nextIsGateway })
                 } else if (wasActive && !isActive) {
                     this.onlinePeers.delete(entry.endpointId)
                     this.peerAvailableFiles.delete(entry.endpointId)
@@ -771,18 +779,27 @@ export class SyncManager {
 
         if (changed) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            for (const newPeerId of newlyAdded) {
-                this.syncWithPeer(newPeerId).catch(() => {})
+            const allPeers = await getAllPeers()
+            const hasOnlineGateway = allPeers.some(p => p.isGateway && this.onlinePeers.has(p.endpointId))
+            for (const item of newlyAdded) {
+                if (item.isGateway || !hasOnlineGateway) {
+                    this.syncWithPeer(item.endpointId).catch(() => {})
+                }
             }
         }
+    }
+
+    _targetPeersForBroadcast(peers) {
+        const online = peers.filter(p => this.onlinePeers.has(p.endpointId))
+        const onlineGateways = online.filter(p => p.isGateway)
+        return onlineGateways.length > 0 ? onlineGateways : online
     }
 
     async _broadcastPeerRoster() {
         if (!this.node) return
         const peers = await getAllPeers()
         const roster = await this._serializePeerRoster()
-        for (const peer of peers) {
-            if (!this.onlinePeers.has(peer.endpointId)) continue
+        for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
                 peer.endpointId,
                 peer.relayUrl || null,
@@ -891,11 +908,25 @@ export class SyncManager {
         if (!this.node) return
         const peers = await getAllPeers()
         if (!peers.length) return
-        await Promise.allSettled(
-            peers
-                .filter(p => !onlyOffline || !this.onlinePeers.has(p.endpointId))
-                .map(p => this.syncWithPeer(p.endpointId))
-        )
+
+        const gateways = peers.filter(p => p.isGateway)
+        const regularPeers = peers.filter(p => !p.isGateway)
+
+        if (gateways.length > 0) {
+            const gatewaysToTry = gateways.filter(p => !onlyOffline || !this.onlinePeers.has(p.endpointId))
+            if (gatewaysToTry.length > 0) {
+                await Promise.allSettled(gatewaysToTry.map(p => this.syncWithPeer(p.endpointId)))
+            }
+            // If at least one gateway is online, prefer it and skip connecting to other peers
+            if (gateways.some(p => this.onlinePeers.has(p.endpointId))) {
+                return
+            }
+        }
+
+        const othersToTry = regularPeers.filter(p => !onlyOffline || !this.onlinePeers.has(p.endpointId))
+        if (othersToTry.length > 0) {
+            await Promise.allSettled(othersToTry.map(p => this.syncWithPeer(p.endpointId)))
+        }
     }
 
     async syncWithPeer(peerId) {
@@ -938,6 +969,7 @@ export class SyncManager {
                 ...peer,
                 name: helloAck.deviceName || peer.name,
                 relayUrl: helloAck.relayUrl || peer.relayUrl,
+                isGateway: Boolean(helloAck.isGateway || peer.isGateway),
                 lastSeenAt: Date.now(),
             })
 
@@ -1109,8 +1141,7 @@ export class SyncManager {
         const serialized = serializeBookForSync(book)
         const peers = await getAllPeers()
 
-        for (const peer of peers) {
-            if (!this.onlinePeers.has(peer.endpointId)) continue
+        for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
                 peer.endpointId,
                 peer.relayUrl || null,
@@ -1131,8 +1162,7 @@ export class SyncManager {
         if (!this.node) return
         const localFileHashes = await this._localFileHashes()
         const peers = await getAllPeers()
-        for (const peer of peers) {
-            if (!this.onlinePeers.has(peer.endpointId)) continue
+        for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
                 peer.endpointId,
                 peer.relayUrl || null,
@@ -1167,11 +1197,14 @@ export class SyncManager {
     async downloadBookFromPeer(contentHash, { onProgress } = {}) {
         if (!this.node) throw new Error('Sync is not active')
         const candidates = await this.findPeersWithBook(contentHash)
-        // Prefer online peers known to have the book, then any online peer, then any paired peer
+        // Prefer gateways first (online with book -> online -> offline), then non-gateway peers
         const ordered = [
-            ...candidates.filter(p => p.online && p.hasBook),
-            ...candidates.filter(p => p.online && !p.hasBook),
-            ...candidates.filter(p => !p.online),
+            ...candidates.filter(p => p.isGateway && p.online && p.hasBook),
+            ...candidates.filter(p => p.isGateway && p.online && !p.hasBook),
+            ...candidates.filter(p => p.isGateway && !p.online),
+            ...candidates.filter(p => !p.isGateway && p.online && p.hasBook),
+            ...candidates.filter(p => !p.isGateway && p.online && !p.hasBook),
+            ...candidates.filter(p => !p.isGateway && !p.online),
         ]
         if (!ordered.length) {
             throw new Error('No paired devices available')
