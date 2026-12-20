@@ -423,6 +423,24 @@ html, body {
     right: 0;
 }
 
+.top-edge-zone,
+.bottom-edge-zone {
+    position: fixed;
+    left: 0;
+    right: 0;
+    z-index: 9;
+}
+
+.top-edge-zone {
+    top: 0;
+    height: 44px;
+}
+
+.bottom-edge-zone {
+    bottom: 0;
+    height: 52px;
+}
+
 foliate-view {
     display: block;
     width: 100%;
@@ -442,7 +460,8 @@ foliate-view {
     pointer-events: none;
 }
 
-.reader-toolbar.show {
+.reader-toolbar.show,
+.reader-toolbar.hover-show {
     opacity: 1;
     pointer-events: auto;
     transform: translateY(0);

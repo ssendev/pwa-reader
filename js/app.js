@@ -986,6 +986,31 @@ class FoliatePWA {
         })
 
         // Edge hover & swipe to open drawer
+        const topEdge = $('#top-edge-zone')
+        const bottomEdge = $('#bottom-edge-zone')
+        const readerHeader = $('#reader-header')
+        const readerFooter = $('#reader-footer')
+
+        topEdge.addEventListener('pointerenter', e => {
+            if (e.pointerType !== 'mouse' || !this.view) return
+            readerHeader.classList.add('hover-show')
+        })
+        readerHeader.addEventListener('pointerleave', e => {
+            if (e.pointerType !== 'mouse') return
+            readerHeader.classList.remove('hover-show')
+        })
+
+        bottomEdge.addEventListener('pointerenter', e => {
+            if (e.pointerType !== 'mouse' || !this.view) return
+            readerFooter.classList.add('hover-show')
+            if (this.settings.showProgress) readerFooter.classList.add('revealed')
+        })
+        readerFooter.addEventListener('pointerleave', e => {
+            if (e.pointerType !== 'mouse') return
+            readerFooter.classList.remove('hover-show')
+            if (!this.toolbarsVisible) readerFooter.classList.remove('revealed')
+        })
+
         const leftEdge = $('#left-edge-zone')
         leftEdge.addEventListener('mouseenter', e => {
             if (e.pointerType === 'touch') return
@@ -2196,6 +2221,8 @@ class FoliatePWA {
         this.sync?.flushPendingPushes()
         if (closingBookId) this.sync?.notifyLocalBookChanged(closingBookId, { immediate: true })
         this.closeModals()
+        $('#reader-header').classList.remove('hover-show')
+        $('#reader-footer').classList.remove('hover-show', 'revealed')
         this.view?.close?.()
         this.view = null
         this.tocView = null
