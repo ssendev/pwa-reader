@@ -1747,10 +1747,201 @@ class FoliatePWA {
         return url
     }
 
-    async renderLibrary() {
-        this.coverObjectUrls.forEach(url => URL.revokeObjectURL(url))
-        this.coverObjectUrls = []
+    createBookCard(book) {
+        const card = document.createElement('article')
+        card.className = 'book-card'
+        card.dataset.bookId = book.id
+        card._book = book
 
+        let longPressTimer = null
+        let longPressed = false
+        let pressX = 0
+        let pressY = 0
+
+        card.addEventListener('contextmenu', e => {
+            e.preventDefault()
+            this.openContextMenu(card._book, e.clientX, e.clientY)
+        })
+
+        card.addEventListener('touchstart', e => {
+            if (e.touches.length !== 1) return
+            longPressed = false
+            pressX = e.touches[0].clientX
+            pressY = e.touches[0].clientY
+            longPressTimer = setTimeout(() => {
+                longPressed = true
+                this.openContextMenu(card._book, pressX, pressY)
+            }, 550)
+        }, { passive: true })
+
+        card.addEventListener('touchmove', e => {
+            if (!longPressTimer || e.touches.length !== 1) return
+            if (Math.hypot(e.touches[0].clientX - pressX, e.touches[0].clientY - pressY) > 10) {
+                clearTimeout(longPressTimer)
+                longPressTimer = null
+            }
+        }, { passive: true })
+
+        const cancelLongPress = () => {
+            if (longPressTimer) {
+                clearTimeout(longPressTimer)
+                longPressTimer = null
+            }
+        }
+        card.addEventListener('touchend', cancelLongPress, { passive: true })
+        card.addEventListener('touchcancel', cancelLongPress, { passive: true })
+
+        card.addEventListener('click', () => {
+            if (longPressed) {
+                longPressed = false
+                return
+            }
+            const current = card._book
+            const isRemoteOnly = current.hasFile === false || !current.fileBlob
+            if (isRemoteOnly) {
+                this.openDownloadDialog(current)
+            } else {
+                this.openBook(current.id)
+            }
+        })
+
+        const coverWrap = document.createElement('div')
+        coverWrap.className = 'book-cover-wrap'
+
+        const info = document.createElement('div')
+        info.className = 'book-info'
+        info.innerHTML = `
+            <div class="book-title"></div>
+            <div class="book-meta">
+                <span class="book-author"></span>
+                <span class="book-pct"></span>
+            </div>
+        `
+
+        card.append(coverWrap, info)
+        return card
+    }
+
+    updateBookCard(card, book) {
+        card._book = book
+        const isRemoteOnly = book.hasFile === false || !book.fileBlob
+        const isGloballyDeleted = isBookGloballyDeleted(book)
+        card.classList.toggle('remote-only', isRemoteOnly)
+        card.classList.toggle('locally-deleted', Boolean(book.hiddenLocally))
+        card.classList.toggle('globally-deleted', isGloballyDeleted)
+
+        const coverWrap = card.querySelector('.book-cover-wrap')
+        const coverSrc = this.getBookCoverSrc(book)
+        const existingImg = coverWrap.querySelector('img')
+        const existingFb = coverWrap.querySelector('.book-cover-fallback')
+
+        if (coverSrc) {
+            if (!existingImg || existingImg.dataset.coverSrc !== coverSrc) {
+                existingImg?.remove()
+                existingFb?.remove()
+                const img = document.createElement('img')
+                img.dataset.coverSrc = coverSrc
+                img.src = coverSrc
+                img.alt = book.title
+                img.onerror = () => {
+                    img.remove()
+                    if (coverWrap.querySelector('.book-cover-fallback')) return
+                    const fb = document.createElement('div')
+                    fb.className = 'book-cover-fallback'
+                    fb.innerHTML = `<div class="fallback-title"></div><div class="fallback-author"></div>`
+                    fb.querySelector('.fallback-title').textContent = card._book.title
+                    fb.querySelector('.fallback-author').textContent = card._book.author
+                    coverWrap.prepend(fb)
+                }
+                coverWrap.prepend(img)
+            } else if (existingImg.alt !== book.title) {
+                existingImg.alt = book.title
+            }
+        } else {
+            existingImg?.remove()
+            let fb = existingFb
+            if (!fb) {
+                fb = document.createElement('div')
+                fb.className = 'book-cover-fallback'
+                fb.innerHTML = `
+                    <div class="fallback-title"></div>
+                    <div class="fallback-author"></div>
+                `
+                coverWrap.prepend(fb)
+            }
+            fb.querySelector('.fallback-title').textContent = book.title
+            fb.querySelector('.fallback-author').textContent = book.author
+        }
+
+        const pct = Math.round((book.progressFraction || 0) * 100)
+        let bar = coverWrap.querySelector('.book-progress-bar')
+        if (this.settings.showLibraryProgress && pct > 0) {
+            if (!bar) {
+                bar = document.createElement('div')
+                bar.className = 'book-progress-bar'
+                bar.innerHTML = `<div class="book-progress-fill"></div>`
+                coverWrap.append(bar)
+            }
+            bar.querySelector('.book-progress-fill').style.width = `${pct}%`
+        } else {
+            bar?.remove()
+        }
+
+        let completedBadge = coverWrap.querySelector('.book-completed-badge')
+        if (book.completed) {
+            if (!completedBadge) {
+                completedBadge = document.createElement('div')
+                completedBadge.className = 'book-completed-badge'
+                completedBadge.title = 'Completed'
+                completedBadge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`
+                coverWrap.append(completedBadge)
+            }
+        } else {
+            completedBadge?.remove()
+        }
+
+        let delBadge = coverWrap.querySelector('.book-deleted-badge')
+        if (isGloballyDeleted || book.hiddenLocally) {
+            if (!delBadge) {
+                delBadge = document.createElement('button')
+                delBadge.type = 'button'
+                delBadge.addEventListener('click', async e => {
+                    e.stopPropagation()
+                    await this.showDeleteStatus(card._book)
+                })
+                coverWrap.append(delBadge)
+            }
+            delBadge.className = `book-deleted-badge${isGloballyDeleted ? '' : ' local'}`
+            delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted locally'
+            delBadge.title = isGloballyDeleted
+                ? 'Click to see which devices have acked deletion · Right-click to undelete'
+                : 'Deleted locally (available on another device) · Right-click to undelete'
+        } else {
+            delBadge?.remove()
+        }
+
+        let dlBadge = coverWrap.querySelector('.book-remote-badge')
+        if (isRemoteOnly) {
+            if (!dlBadge) {
+                dlBadge = document.createElement('div')
+                dlBadge.className = 'book-remote-badge'
+                dlBadge.title = 'On another device — click to download'
+                dlBadge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>`
+                coverWrap.append(dlBadge)
+            }
+        } else {
+            dlBadge?.remove()
+        }
+
+        const info = card.querySelector('.book-info')
+        info.querySelector('.book-title').textContent = book.title
+        info.querySelector('.book-author').textContent = book.author || 'Unknown'
+        const pctEl = info.querySelector('.book-pct')
+        pctEl.textContent = this.settings.showLibraryProgress ? `${pct}%` : ''
+        pctEl.classList.toggle('hidden', !this.settings.showLibraryProgress)
+    }
+
+    async renderLibrary() {
         $('#deleted-filter-banner')?.classList.toggle('hidden', !this.showDeletedBooks)
 
         const books = this.showDeletedBooks
@@ -1762,158 +1953,37 @@ class FoliatePWA {
             : await getAllBooks()
         const grid = $('#book-grid')
         const empty = $('#empty-state')
-        grid.innerHTML = ''
 
         if (!books.length) {
+            grid.innerHTML = ''
+            this.coverObjectUrls.forEach(url => URL.revokeObjectURL(url))
+            this.coverObjectUrls = []
             empty.classList.remove('hidden')
             return
         }
         empty.classList.add('hidden')
 
-        for (const book of books) {
-            const card = document.createElement('article')
-            card.className = 'book-card'
+        const existingCards = new Map()
+        for (const el of grid.children) {
+            if (el.dataset?.bookId) existingCards.set(el.dataset.bookId, el)
+        }
 
-            let longPressTimer = null
-            let longPressed = false
-            let pressX = 0
-            let pressY = 0
-
-            card.addEventListener('contextmenu', e => {
-                e.preventDefault()
-                this.openContextMenu(book, e.clientX, e.clientY)
-            })
-
-            card.addEventListener('touchstart', e => {
-                if (e.touches.length !== 1) return
-                longPressed = false
-                pressX = e.touches[0].clientX
-                pressY = e.touches[0].clientY
-                longPressTimer = setTimeout(() => {
-                    longPressed = true
-                    this.openContextMenu(book, pressX, pressY)
-                }, 550)
-            }, { passive: true })
-
-            card.addEventListener('touchmove', e => {
-                if (!longPressTimer || e.touches.length !== 1) return
-                if (Math.hypot(e.touches[0].clientX - pressX, e.touches[0].clientY - pressY) > 10) {
-                    clearTimeout(longPressTimer)
-                    longPressTimer = null
-                }
-            }, { passive: true })
-
-            const cancelLongPress = () => {
-                if (longPressTimer) {
-                    clearTimeout(longPressTimer)
-                    longPressTimer = null
-                }
+        const nextIds = new Set(books.map(b => b.id))
+        for (const [id, el] of existingCards) {
+            if (!nextIds.has(id)) {
+                el.remove()
+                existingCards.delete(id)
             }
-            card.addEventListener('touchend', cancelLongPress, { passive: true })
-            card.addEventListener('touchcancel', cancelLongPress, { passive: true })
+        }
 
-            const isRemoteOnly = book.hasFile === false || !book.fileBlob
-            const isGloballyDeleted = isBookGloballyDeleted(book)
-            if (isRemoteOnly) card.classList.add('remote-only')
-            if (book.hiddenLocally) card.classList.add('locally-deleted')
-            if (isGloballyDeleted) card.classList.add('globally-deleted')
-
-            card.addEventListener('click', () => {
-                if (longPressed) {
-                    longPressed = false
-                    return
-                }
-                if (isRemoteOnly) {
-                    this.openDownloadDialog(book)
-                } else {
-                    this.openBook(book.id)
-                }
-            })
-
-            const coverWrap = document.createElement('div')
-            coverWrap.className = 'book-cover-wrap'
-
-            const coverSrc = this.getBookCoverSrc(book)
-
-            if (coverSrc) {
-                const img = document.createElement('img')
-                img.src = coverSrc
-                img.alt = book.title
-                img.onerror = () => {
-                    img.remove()
-                    const fb = document.createElement('div')
-                    fb.className = 'book-cover-fallback'
-                    fb.innerHTML = `<div class="fallback-title"></div><div class="fallback-author"></div>`
-                    fb.querySelector('.fallback-title').textContent = book.title
-                    fb.querySelector('.fallback-author').textContent = book.author
-                    coverWrap.prepend(fb)
-                }
-                coverWrap.append(img)
-            } else {
-                const fb = document.createElement('div')
-                fb.className = 'book-cover-fallback'
-                fb.innerHTML = `
-                    <div class="fallback-title"></div>
-                    <div class="fallback-author"></div>
-                `
-                fb.querySelector('.fallback-title').textContent = book.title
-                fb.querySelector('.fallback-author').textContent = book.author
-                coverWrap.append(fb)
+        for (let i = 0; i < books.length; i++) {
+            const book = books[i]
+            let card = existingCards.get(book.id)
+            if (!card) card = this.createBookCard(book)
+            this.updateBookCard(card, book)
+            if (grid.children[i] !== card) {
+                grid.insertBefore(card, grid.children[i] || null)
             }
-
-            const pct = Math.round((book.progressFraction || 0) * 100)
-            if (this.settings.showLibraryProgress && pct > 0) {
-                const bar = document.createElement('div')
-                bar.className = 'book-progress-bar'
-                bar.innerHTML = `<div class="book-progress-fill" style="width:${pct}%"></div>`
-                coverWrap.append(bar)
-            }
-
-            if (book.completed) {
-                const badge = document.createElement('div')
-                badge.className = 'book-completed-badge'
-                badge.title = 'Completed'
-                badge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`
-                coverWrap.append(badge)
-            }
-
-            if (isGloballyDeleted || book.hiddenLocally) {
-                const delBadge = document.createElement('button')
-                delBadge.type = 'button'
-                delBadge.className = `book-deleted-badge${isGloballyDeleted ? '' : ' local'}`
-                delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted locally'
-                delBadge.title = isGloballyDeleted
-                    ? 'Click to see which devices have acked deletion · Right-click to undelete'
-                    : 'Deleted locally (available on another device) · Right-click to undelete'
-                delBadge.addEventListener('click', async e => {
-                    e.stopPropagation()
-                    await this.showDeleteStatus(book)
-                })
-                coverWrap.append(delBadge)
-            }
-
-            if (isRemoteOnly) {
-                const dlBadge = document.createElement('div')
-                dlBadge.className = 'book-remote-badge'
-                dlBadge.title = 'On another device — click to download'
-                dlBadge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>`
-                coverWrap.append(dlBadge)
-            }
-
-            const info = document.createElement('div')
-            info.className = 'book-info'
-            info.innerHTML = `
-                <div class="book-title"></div>
-                <div class="book-meta">
-                    <span class="book-author"></span>
-                    ${this.settings.showLibraryProgress ? `<span>${pct}%</span>` : ''}
-                </div>
-            `
-            info.querySelector('.book-title').textContent = book.title
-            info.querySelector('.book-author').textContent = book.author || 'Unknown'
-
-            card.append(coverWrap, info)
-            grid.append(card)
         }
     }
 
