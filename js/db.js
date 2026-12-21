@@ -27,8 +27,11 @@ export const DEFAULT_SETTINGS = {
     darkImages: 'normal', // normal | dim | invert
     justify: true,
     hyphenate: true,
-    marginX: 7, // %
-    marginY: 6, // %
+    marginLock: false,
+    marginTop: 6, // %
+    marginBottom: 6, // %
+    marginLeft: 7, // %
+    marginRight: 7, // %
     showProgress: false,
     showLibraryProgress: false,
     showBookmarkProgress: false,

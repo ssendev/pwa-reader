@@ -328,21 +328,49 @@
                 </div>
             </div>
 
-            <div class="setting-row">
-                <label>Margin X (%)</label>
-                <div class="stepper">
-                    <button id="mx-dec" aria-label="Decrease horizontal margin">-</button>
-                    <input id="mx-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Horizontal margin">
-                    <button id="mx-inc" aria-label="Increase horizontal margin">+</button>
+            <div class="setting-group margin-setting-group">
+                <div class="setting-row" data-no-focus>
+                    <label>Lock X / Y Margins</label>
+                    <div class="segmented" id="margin-lock-picker">
+                        <button data-margin-lock="true">On</button>
+                        <button data-margin-lock="false">Off</button>
+                    </div>
                 </div>
-            </div>
 
-            <div class="setting-row">
-                <label>Margin Y (%)</label>
-                <div class="stepper">
-                    <button id="my-dec" aria-label="Decrease vertical margin">-</button>
-                    <input id="my-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Vertical margin">
-                    <button id="my-inc" aria-label="Increase vertical margin">+</button>
+                <div class="setting-row">
+                    <label>Margin Top (%)</label>
+                    <div class="stepper">
+                        <button id="mt-dec" aria-label="Decrease top margin">-</button>
+                        <input id="mt-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Top margin">
+                        <button id="mt-inc" aria-label="Increase top margin">+</button>
+                    </div>
+                </div>
+
+                <div class="setting-row">
+                    <label>Margin Bottom (%)</label>
+                    <div class="stepper">
+                        <button id="mb-dec" aria-label="Decrease bottom margin">-</button>
+                        <input id="mb-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Bottom margin">
+                        <button id="mb-inc" aria-label="Increase bottom margin">+</button>
+                    </div>
+                </div>
+
+                <div class="setting-row">
+                    <label>Margin Left (%)</label>
+                    <div class="stepper">
+                        <button id="ml-dec" aria-label="Decrease left margin">-</button>
+                        <input id="ml-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Left margin">
+                        <button id="ml-inc" aria-label="Increase left margin">+</button>
+                    </div>
+                </div>
+
+                <div class="setting-row">
+                    <label>Margin Right (%)</label>
+                    <div class="stepper">
+                        <button id="mr-dec" aria-label="Decrease right margin">-</button>
+                        <input id="mr-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Right margin">
+                        <button id="mr-inc" aria-label="Increase right margin">+</button>
+                    </div>
                 </div>
             </div>
 
@@ -382,7 +410,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>Page Animation</label>
                 <div class="segmented" id="anim-picker">
                     <button data-anim="false">Off</button>
@@ -390,7 +418,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>Menu Animation</label>
                 <div class="segmented" id="menu-anim-picker">
                     <button data-menu-anim="false">Off</button>
@@ -408,7 +436,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>Menu Side</label>
                 <div class="segmented" id="menu-side-picker">
                     <button data-menu-side="left">Left</button>
@@ -416,7 +444,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>Reader Progress</label>
                 <div class="segmented" id="progress-mode-picker">
                     <button data-show-progress="false">On Click</button>
@@ -432,7 +460,7 @@
                 </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" data-no-focus>
                 <label>Bookmark Progress</label>
                 <div class="segmented" id="bookmark-progress-picker">
                     <button data-bm-progress="false">Hide</button>

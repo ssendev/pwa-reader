@@ -946,6 +946,12 @@ foliate-view {
     gap: 10px;
 }
 
+.margin-setting-group {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
 .setting-group > label, .setting-row > label {
     font-size: 0.88rem;
     font-weight: 600;

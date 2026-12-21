@@ -758,17 +758,56 @@ class FoliatePWA {
             this.updateSettings({ darkImages: btn.dataset.darkImg })
         })
 
-        $('#mx-dec').addEventListener('click', () =>
-            this.updateSettings({ marginX: Math.max(0, (this.settings.marginX ?? DEFAULT_SETTINGS.marginX) - 1) }))
-        bindStepperInput('#mx-val', 'marginX', 0, 25)
-        $('#mx-inc').addEventListener('click', () =>
-            this.updateSettings({ marginX: Math.min(25, (this.settings.marginX ?? DEFAULT_SETTINGS.marginX) + 1) }))
+        $('#margin-lock-picker').addEventListener('click', e => {
+            const btn = e.target.closest('[data-margin-lock]')
+            if (!btn) return
+            const nextLocked = btn.dataset.marginLock === 'true'
+            const patch = { marginLock: nextLocked }
+            if (nextLocked) {
+                const m = this.getMargins()
+                patch.marginTop = m.top
+                patch.marginBottom = m.top
+                patch.marginLeft = m.left
+                patch.marginRight = m.left
+            }
+            this.updateSettings(patch)
+        })
 
-        $('#my-dec').addEventListener('click', () =>
-            this.updateSettings({ marginY: Math.max(0, (this.settings.marginY ?? DEFAULT_SETTINGS.marginY) - 1) }))
-        bindStepperInput('#my-val', 'marginY', 0, 25)
-        $('#my-inc').addEventListener('click', () =>
-            this.updateSettings({ marginY: Math.min(25, (this.settings.marginY ?? DEFAULT_SETTINGS.marginY) + 1) }))
+        for (const [prefix, key] of [
+            ['mt', 'marginTop'],
+            ['mb', 'marginBottom'],
+            ['ml', 'marginLeft'],
+            ['mr', 'marginRight'],
+        ]) {
+            const makeMarginPatch = val => {
+                if (!this.settings.marginLock) return { [key]: val }
+                if (key === 'marginTop' || key === 'marginBottom') {
+                    return { marginTop: val, marginBottom: val }
+                }
+                return { marginLeft: val, marginRight: val }
+            }
+            $(`#${prefix}-dec`).addEventListener('click', () => {
+                const cur = this.getMargins()[key.slice(6).toLowerCase()]
+                this.updateSettings(makeMarginPatch(Math.max(0, cur - 1)))
+            })
+            const input = $(`#${prefix}-val`)
+            input.addEventListener('input', () => {
+                const n = Number(input.value)
+                if (!Number.isFinite(n)) return
+                this.updateSettings(makeMarginPatch(Math.max(0, Math.min(25, Math.round(n)))))
+            })
+            input.addEventListener('blur', () => {
+                const n = Number(input.value)
+                const fallback = this.getMargins()[key.slice(6).toLowerCase()]
+                const clamped = Number.isFinite(n) ? Math.max(0, Math.min(25, Math.round(n))) : fallback
+                input.value = clamped
+                this.updateSettings(makeMarginPatch(clamped))
+            })
+            $(`#${prefix}-inc`).addEventListener('click', () => {
+                const cur = this.getMargins()[key.slice(6).toLowerCase()]
+                this.updateSettings(makeMarginPatch(Math.min(25, cur + 1)))
+            })
+        }
 
         const fontSelect = $('#font-select')
         fontSelect.addEventListener('change', e => {
@@ -1055,7 +1094,7 @@ class FoliatePWA {
         const maybeFocusSetting = target => {
             if (!settingsSheet.classList.contains('show')) return
             const area = target.closest('#settings-sheet .sheet-content > .setting-group, #settings-sheet .sheet-content > .setting-row')
-            if (!area || area.hasAttribute('data-no-focus')) return
+            if (!area || area.hasAttribute('data-no-focus') || target.closest('[data-no-focus]')) return
             this.focusSetting(area)
         }
         settingsSheet.addEventListener('click', e => {
@@ -1452,9 +1491,15 @@ class FoliatePWA {
         document.querySelectorAll('#dark-img-picker [data-dark-img]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.darkImg === (this.settings.darkImages || 'normal'))
         })
-        const my = this.settings.marginY > 25 ? DEFAULT_SETTINGS.marginY : (this.settings.marginY ?? DEFAULT_SETTINGS.marginY)
-        setStepperVal('#mx-val', this.settings.marginX ?? DEFAULT_SETTINGS.marginX, DEFAULT_SETTINGS.marginX)
-        setStepperVal('#my-val', my, DEFAULT_SETTINGS.marginY)
+        const margins = this.getMargins()
+        const marginLocked = Boolean(this.settings.marginLock)
+        document.querySelectorAll('#margin-lock-picker [data-margin-lock]').forEach(btn => {
+            btn.classList.toggle('active', (btn.dataset.marginLock === 'true') === marginLocked)
+        })
+        setStepperVal('#mt-val', margins.top, DEFAULT_SETTINGS.marginTop)
+        setStepperVal('#mb-val', margins.bottom, DEFAULT_SETTINGS.marginBottom)
+        setStepperVal('#ml-val', margins.left, DEFAULT_SETTINGS.marginLeft)
+        setStepperVal('#mr-val', margins.right, DEFAULT_SETTINGS.marginRight)
         const fontSelect = $('#font-select')
         fontSelect.innerHTML = ''
         for (const [val, label] of [['serif', 'Serif'], ['sans', 'Sans'], ['mono', 'Mono']]) {
@@ -1613,17 +1658,38 @@ class FoliatePWA {
         }
     }
 
+    getMargins() {
+        const legacyX = this.settings.marginX ?? DEFAULT_SETTINGS.marginLeft
+        const legacyY = this.settings.marginY > 25 ? DEFAULT_SETTINGS.marginTop : (this.settings.marginY ?? DEFAULT_SETTINGS.marginTop)
+        return {
+            top: this.settings.marginTop ?? legacyY,
+            bottom: this.settings.marginBottom ?? legacyY,
+            left: this.settings.marginLeft ?? legacyX,
+            right: this.settings.marginRight ?? legacyX,
+        }
+    }
+
     applyRendererLayout() {
         if (!this.view?.renderer) return
-        const mx = this.settings.marginX ?? DEFAULT_SETTINGS.marginX
-        const myPct = this.settings.marginY > 25 ? DEFAULT_SETTINGS.marginY : (this.settings.marginY ?? DEFAULT_SETTINGS.marginY)
-        const myPx = Math.round(window.innerHeight * myPct / 100)
+        const { top, bottom, left, right } = this.getMargins()
         const mw = this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth
         const mh = this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight
         const cols = this.settings.maxColumns || DEFAULT_SETTINGS.maxColumns
+        const baseGap = cols > 1 ? Math.min(left, right) : 0
+        const padLeft = Math.max(0, left - baseGap / 2)
+        const padRight = Math.max(0, right - baseGap / 2)
+
+        const container = $('#reader-container')
+        if (container) {
+            container.style.paddingTop = `${Math.round(window.innerHeight * top / 100)}px`
+            container.style.paddingBottom = `${Math.round(window.innerHeight * bottom / 100)}px`
+            container.style.paddingLeft = `${padLeft}%`
+            container.style.paddingRight = `${padRight}%`
+        }
+
         this.view.renderer.setAttribute('flow', this.settings.flow)
-        this.view.renderer.setAttribute('gap', `${mx}%`)
-        this.view.renderer.setAttribute('margin', `${myPx}px`)
+        this.view.renderer.setAttribute('gap', `${baseGap}%`)
+        this.view.renderer.setAttribute('margin', '0px')
         this.view.renderer.setAttribute('max-inline-size', `${mw}px`)
         this.view.renderer.setAttribute('max-block-size', `${mh}px`)
         this.view.renderer.setAttribute('max-column-count', `${cols}`)
@@ -1635,9 +1701,16 @@ class FoliatePWA {
         this.settings = { ...this.settings, ...patch }
         await saveSettings(this.settings)
         this.applyThemeUI()
+        const marginChanged = patch.marginTop !== undefined || patch.marginBottom !== undefined
+            || patch.marginLeft !== undefined || patch.marginRight !== undefined
+        if (marginChanged && this.currentBookId) {
+            this.setToolbarsVisible(false)
+            $('#reader-header')?.classList.remove('hover-show')
+            $('#reader-footer')?.classList.remove('hover-show', 'revealed')
+        }
         if (this.view?.renderer) {
             this.view.renderer.setStyles?.(getReaderCSS(this.settings))
-            if (patch.flow !== undefined || patch.marginX !== undefined || patch.marginY !== undefined
+            if (patch.flow !== undefined || marginChanged
                 || patch.maxWidth !== undefined || patch.maxHeight !== undefined
                 || patch.maxColumns !== undefined || patch.animated !== undefined) {
                 this.applyRendererLayout()
