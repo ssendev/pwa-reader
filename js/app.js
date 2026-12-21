@@ -982,7 +982,7 @@ class FoliatePWA {
             this.renderBookmarks()
         })
 
-        $('#fullscreen-mode-picker').addEventListener('click', async e => {
+        $('#fullscreen-mode-picker')?.addEventListener('click', async e => {
             const btn = e.target.closest('[data-fullscreen-mode]')
             if (!btn) return
             const mode = btn.dataset.fullscreenMode
@@ -993,7 +993,7 @@ class FoliatePWA {
             }
         })
 
-        $('#lock-height-picker').addEventListener('click', async e => {
+        $('#lock-height-picker')?.addEventListener('click', async e => {
             const btn = e.target.closest('[data-lock-height]')
             if (!btn) return
             await this.updateSettings({ lockReaderHeight: btn.dataset.lockHeight === 'true' })
