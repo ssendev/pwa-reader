@@ -2268,17 +2268,28 @@ class FoliatePWA {
         let touchStartY = 0
         let touchStartViewportX = 0
         let touchStartTime = 0
+        let touchMoved = false
 
         doc.addEventListener('touchstart', e => {
+            touchMoved = false
             if (e.touches.length !== 1) return
             touchStartX = e.touches[0].screenX
             touchStartY = e.touches[0].screenY
             const rect = doc.defaultView?.frameElement?.getBoundingClientRect()
             touchStartViewportX = rect ? rect.left + e.touches[0].clientX : e.touches[0].clientX
             touchStartTime = Date.now()
-        }, { passive: true })
+        }, { capture: true, passive: true })
+
+        doc.addEventListener('touchmove', () => {
+            touchMoved = true
+        }, { capture: true, passive: true })
 
         doc.addEventListener('touchend', e => {
+            if (!touchMoved && e.changedTouches.length === 1) {
+                // Pure tap: foliate-js never scrolled, so skip its touchend snap(0, 0)
+                e.stopImmediatePropagation()
+                return
+            }
             if (e.changedTouches.length !== 1) return
             const dx = e.changedTouches[0].screenX - touchStartX
             const dy = e.changedTouches[0].screenY - touchStartY
@@ -2294,7 +2305,7 @@ class FoliatePWA {
                 this.openDrawer()
                 return
             }
-        }, { passive: true })
+        }, { capture: true, passive: true })
 
         doc.addEventListener('click', e => {
             if (e.target.closest('a, button, input, video, audio')) return
