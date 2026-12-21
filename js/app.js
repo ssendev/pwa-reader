@@ -2736,25 +2736,20 @@ class FoliatePWA {
             this.lockedReaderHeight = h
         }
         const shrink = this.lockedReaderHeight - h
-        if (shrink > 0 && shrink <= 120) {
-            container.style.height = `${this.lockedReaderHeight}px`
-            container.style.minHeight = `${this.lockedReaderHeight}px`
-            container.style.bottom = 'auto'
-            container.style.transform = `translateY(-${shrink}px)`
-            return !changedLock
-        } else if (shrink > 120) {
+        if (shrink > 120) {
+            container.style.top = ''
+            container.style.bottom = ''
             container.style.height = ''
             container.style.minHeight = ''
-            container.style.bottom = ''
             container.style.transform = ''
             return false
-        } else {
-            container.style.height = `${this.lockedReaderHeight}px`
-            container.style.minHeight = `${this.lockedReaderHeight}px`
-            container.style.bottom = 'auto'
-            container.style.transform = ''
-            return !changedLock
         }
+        container.style.top = 'auto'
+        container.style.bottom = '0'
+        container.style.height = `${this.lockedReaderHeight}px`
+        container.style.minHeight = `${this.lockedReaderHeight}px`
+        container.style.transform = ''
+        return !changedLock
     }
 
     clearReaderHeightLock() {
@@ -2762,9 +2757,10 @@ class FoliatePWA {
         this.lockedReaderWidth = 0
         const container = $('#reader-container')
         if (!container) return
+        container.style.top = ''
+        container.style.bottom = ''
         container.style.height = ''
         container.style.minHeight = ''
-        container.style.bottom = ''
         container.style.transform = ''
     }
 
