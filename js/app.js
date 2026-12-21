@@ -1104,6 +1104,12 @@ class FoliatePWA {
             if (!book) return
             this.openDownloadDialog(book)
         })
+        $('#ctx-delete-status-btn').addEventListener('click', async () => {
+            const book = this.contextBook
+            this.closeContextMenu()
+            if (!book) return
+            await this.showDeleteStatus(book)
+        })
         $('#ctx-undelete-btn').addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
@@ -1200,6 +1206,7 @@ class FoliatePWA {
         const isGloballyDeleted = isBookGloballyDeleted(book)
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
         $('#ctx-download-btn').classList.toggle('hidden', !isRemoteOnly)
+        $('#ctx-delete-status-btn').classList.toggle('hidden', !isGloballyDeleted)
         $('#ctx-undelete-btn').classList.toggle('hidden', !book.hiddenLocally && !isGloballyDeleted)
         $('#ctx-remove-btn').textContent = isRemoteOnly
             ? 'Remove from library'
@@ -1859,12 +1866,17 @@ class FoliatePWA {
             }
 
             if (isGloballyDeleted || book.hiddenLocally) {
-                const delBadge = document.createElement('div')
+                const delBadge = document.createElement('button')
+                delBadge.type = 'button'
                 delBadge.className = `book-deleted-badge${isGloballyDeleted ? '' : ' local'}`
                 delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted locally'
                 delBadge.title = isGloballyDeleted
-                    ? 'Marked deleted — right-click to undelete'
-                    : 'Deleted locally (available on another device) — right-click to undelete'
+                    ? 'Click to see which devices have acked deletion · Right-click to undelete'
+                    : 'Deleted locally (available on another device) · Right-click to undelete'
+                delBadge.addEventListener('click', async e => {
+                    e.stopPropagation()
+                    await this.showDeleteStatus(book)
+                })
                 coverWrap.append(delBadge)
             }
 
@@ -1891,6 +1903,42 @@ class FoliatePWA {
             card.append(coverWrap, info)
             grid.append(card)
         }
+    }
+
+    async showDeleteStatus(book) {
+        const isGloballyDeleted = isBookGloballyDeleted(book)
+        if (!isGloballyDeleted) {
+            alert(`"${book.title}" is only deleted locally on this device.\n\nRight-click → Undelete to restore it.`)
+            return
+        }
+        const peers = await getAllPeers()
+        const proposedAt = book.deleteProposal?.proposedAt || 0
+        const proposerId = book.deleteProposal?.deviceId || ''
+        const acks = book.deleteAckedBy || {}
+        const myId = this.sync?.deviceId || ''
+        const allDevices = [
+            ...(myId ? [{ id: myId, name: `${this.sync.deviceName} (this device)` }] : []),
+            ...peers.map(p => ({ id: p.endpointId, name: p.name || 'Paired Device' })),
+        ]
+        const acked = []
+        const waiting = []
+        for (const d of allDevices) {
+            if (d.id === proposerId || (acks[d.id] || 0) >= proposedAt) {
+                acked.push(`✓ ${d.name}`)
+            } else {
+                waiting.push(`○ ${d.name}`)
+            }
+        }
+        const lines = [
+            `Delete status for "${book.title}"`,
+            '',
+            `Acked (${acked.length}/${allDevices.length}):`,
+            ...(acked.length ? acked : ['(none)']),
+        ]
+        if (waiting.length) {
+            lines.push('', `Waiting on (${waiting.length}):`, ...waiting)
+        }
+        alert(lines.join('\n'))
     }
 
     async openBook(id, { updateHash = true } = {}) {

@@ -1162,6 +1162,7 @@ export class SyncManager {
         let libraryChanged = false
         const coverHashesToFetch = []
         const newProposals = []
+        const ackedBookIds = []
 
         for (const remoteBook of remoteBooks) {
             if (!remoteBook?.contentHash) continue
@@ -1179,6 +1180,9 @@ export class SyncManager {
             if (result.changed && result.book) {
                 await saveBook(result.book)
                 libraryChanged = true
+            }
+            if (result.ackAdded && result.book?.id) {
+                ackedBookIds.push(result.book.id)
             }
             if (result.needsCover) {
                 coverHashesToFetch.push(remoteBook.contentHash)
@@ -1201,6 +1205,9 @@ export class SyncManager {
             }
         }
 
+        for (const bookId of ackedBookIds) {
+            await this._pushBookToOnlinePeers(bookId)
+        }
         if (libraryChanged) {
             await this.purgeFullyAckedDeletions()
             this.callbacks.onLibraryChanged?.()

@@ -237,10 +237,11 @@ export function canPurgeDeletedBook(book, activePeerIds, myDeviceId) {
     if (!isBookGloballyDeleted(book)) return false
     if (!book.hiddenLocally || book.hasFile) return false
     const proposedAt = book.deleteProposal.proposedAt
+    const proposerId = book.deleteProposal.deviceId
     const acks = book.deleteAckedBy || {}
     const requiredIds = myDeviceId ? [myDeviceId, ...activePeerIds] : [...activePeerIds]
     if (!requiredIds.length) return false
-    return requiredIds.every(id => (acks[id] || 0) >= proposedAt)
+    return requiredIds.every(id => id === proposerId || (acks[id] || 0) >= proposedAt)
 }
 
 export function deleteProposalKey(proposal) {
@@ -311,10 +312,19 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         : ensureBookSyncFields(localBook, { deviceId: myDeviceId, deviceName: myDeviceName })
 
     // If this is a brand-new record that already carries a deleteProposal and no one holds a live copy,
-    // keep it hidden locally so we don't resurrect deleted stubs.
+    // keep it hidden locally and immediately ack the delete so it can be purged.
     if (isNew && remoteBook.deleteProposal && remoteBook.hiddenLocally) {
         base.hiddenLocally = true
         base.deleteProposal = remoteBook.deleteProposal
+        base.deleteCancelledAt = remoteBook.deleteCancelledAt || 0
+        const acks = { ...(remoteBook.deleteAckedBy || {}) }
+        let ackAdded = false
+        const proposedAt = remoteBook.deleteProposal.proposedAt || 0
+        if (myDeviceId && proposedAt > (base.deleteCancelledAt || 0) && (acks[myDeviceId] || 0) < proposedAt) {
+            acks[myDeviceId] = proposedAt
+            ackAdded = true
+        }
+        base.deleteAckedBy = acks
         return {
             book: base,
             changed: true,
@@ -323,6 +333,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
             appliedFrom: null,
             needsCover: false,
             incomingDeleteProposal: null,
+            ackAdded,
         }
     }
 
@@ -460,6 +471,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
     base.deleteAckedBy = mergedAcks
 
     let incomingDeleteProposal = null
+    let ackAdded = false
     const rp = remoteBook.deleteProposal
     if (rp && rp.deviceId && rp.proposedAt) {
         if (!base.deleteProposal || rp.proposedAt > (base.deleteProposal.proposedAt || 0)) {
@@ -471,6 +483,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         const activeProposal = rp.proposedAt > (base.deleteCancelledAt || 0)
         if (base.hiddenLocally && activeProposal && myDeviceId && (base.deleteAckedBy[myDeviceId] || 0) < rp.proposedAt) {
             base.deleteAckedBy[myDeviceId] = rp.proposedAt
+            ackAdded = true
             changed = true
         }
         if (!isNew && !base.hiddenLocally && activeProposal && rp.deviceId !== myDeviceId && !alreadyHandled) {
@@ -494,6 +507,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         appliedFrom,
         needsCover,
         incomingDeleteProposal,
+        ackAdded,
     }
 }
 

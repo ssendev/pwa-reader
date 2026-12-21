@@ -720,11 +720,12 @@ pub fn can_purge_deleted_book(
         return false;
     }
     let my_ack = book.delete_acked_by.get(my_device_id).copied().unwrap_or(0);
-    if my_ack < rp.proposed_at {
+    if my_device_id != rp.device_id && my_ack < rp.proposed_at {
         return false;
     }
     active_peer_ids.iter().all(|id| {
-        book.delete_acked_by.get(id).copied().unwrap_or(0) >= rp.proposed_at
+        id == &rp.device_id
+            || book.delete_acked_by.get(id).copied().unwrap_or(0) >= rp.proposed_at
     })
 }
 
