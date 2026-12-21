@@ -2686,6 +2686,13 @@ class FoliatePWA {
             this.renderSyncPeers()
         })
 
+        $('#sync-remove-self-btn').addEventListener('click', async () => {
+            if (!confirm('Remove this device from the sync group? It will unpair from all other devices.')) return
+            await this.sync.removeSelf()
+            this.renderSyncPeers()
+            this.showToast('Removed this device from sync')
+        })
+
         // Download book dialog
         const dlDialog = $('#download-book-dialog')
         $('#download-book-cancel-btn').addEventListener('click', () => {
@@ -2869,6 +2876,7 @@ class FoliatePWA {
         const list = $('#sync-peers-list')
         const peers = await getAllPeers()
         $('#sync-now-all-btn').classList.toggle('hidden', peers.length === 0 || !this.sync.isEnabled)
+        $('#sync-remove-self-btn').classList.toggle('hidden', peers.length === 0)
         list.innerHTML = ''
         if (!peers.length) {
             list.innerHTML = '<div class="sync-empty">No devices paired yet.</div>'

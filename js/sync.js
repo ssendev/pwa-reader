@@ -686,6 +686,49 @@ export class SyncManager {
         await this.purgeFullyAckedDeletions()
     }
 
+    async removeSelf() {
+        const peers = await getAllPeers()
+        const now = Date.now()
+        if (this.node && this.endpointId && peers.length > 0) {
+            const selfTombstone = [{
+                endpointId: this.endpointId,
+                name: this.deviceName,
+                relayUrl: this.relayUrl || '',
+                isGateway: false,
+                addedAt: 0,
+                removedAt: now,
+            }]
+            await Promise.allSettled(
+                peers.map(peer => this.node.send_rpc(
+                    peer.endpointId,
+                    peer.relayUrl || null,
+                    JSON.stringify({
+                        type: 'PEER_ROSTER_UPDATE',
+                        deviceName: this.deviceName,
+                        peers: selfTombstone,
+                    }),
+                    null,
+                )),
+            )
+        }
+        for (const peer of peers) {
+            await savePeer({
+                endpointId: peer.endpointId,
+                name: peer.name || 'Removed Device',
+                relayUrl: peer.relayUrl || '',
+                isGateway: Boolean(peer.isGateway),
+                addedAt: peer.addedAt || 0,
+                removedAt: Math.max(now, (peer.addedAt || 0) + 1),
+                lastSeenAt: peer.lastSeenAt || 0,
+            })
+            this.onlinePeers.delete(peer.endpointId)
+            this.peerAvailableFiles.delete(peer.endpointId)
+            this.node?.disconnect_peer(peer.endpointId)
+        }
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        await this.purgeFullyAckedDeletions()
+    }
+
     // -------------------------------------------------------------------------
     // Incoming Stream Dispatch
     // -------------------------------------------------------------------------
