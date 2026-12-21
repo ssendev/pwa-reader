@@ -363,7 +363,7 @@ export function mergeRemoteBookState(localBook, remoteBook, {
     if (remoteBook.coverHash && !base.hiddenLocally) {
         const localMissingCover = !base.coverDataUrl
         const remoteNewerCover = remoteBook.coverHash !== base.coverHash
-            && (remoteBook.coverUpdatedAt || 0) >= (base.coverUpdatedAt || 0)
+            && (remoteBook.coverUpdatedAt || 0) > (base.coverUpdatedAt || 0)
         if (localMissingCover || remoteNewerCover) {
             needsCover = true
         }
@@ -562,7 +562,7 @@ export function peerNeedsBookDelta(localBook, peerDigest) {
     if ((localBook.metaUpdatedAt || 0) > (peerDigest.metaUpdatedAt || 0)) return true
     if ((localBook.completedUpdatedAt || 0) > (peerDigest.completedUpdatedAt || 0)) return true
     if (localBook.coverHash && localBook.coverHash !== peerDigest.coverHash
-        && (localBook.coverUpdatedAt || 0) >= (peerDigest.coverUpdatedAt || 0)) return true
+        && (localBook.coverUpdatedAt || 0) > (peerDigest.coverUpdatedAt || 0)) return true
     if ((localBook.deleteProposal?.proposedAt || 0) > (peerDigest.deleteProposedAt || 0)) return true
     if ((localBook.deleteCancelledAt || 0) > (peerDigest.deleteCancelledAt || 0)) return true
     const localDelTs = localBook.deleteProposal?.proposedAt || 0

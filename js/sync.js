@@ -969,7 +969,7 @@ export class SyncManager {
             ok: true,
             contentHash: book.contentHash,
             mimeType: compressed.mimeType,
-            coverHash: compressed.hash,
+            coverHash: book.coverHash || compressed.hash,
             coverUpdatedAt: book.coverUpdatedAt || book.addedAt || Date.now(),
         }), compressed.bytes)
     }
