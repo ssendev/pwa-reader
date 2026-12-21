@@ -980,6 +980,17 @@ class FoliatePWA {
             this.renderBookmarks()
         })
 
+        $('#fullscreen-mode-picker').addEventListener('click', async e => {
+            const btn = e.target.closest('[data-fullscreen-mode]')
+            if (!btn) return
+            const mode = btn.dataset.fullscreenMode
+            await this.updateSettings({ fullscreenMode: mode })
+            if (this.currentBookId) {
+                if (this.shouldUseReaderFullscreen()) this.requestReaderFullscreen()
+                else this.exitReaderFullscreen()
+            }
+        })
+
         $('#storage-prompt-picker').addEventListener('click', async e => {
             const btn = e.target.closest('[data-storage-prompt]')
             if (!btn) return
@@ -1557,6 +1568,10 @@ class FoliatePWA {
         })
         document.querySelectorAll('#bookmark-progress-picker [data-bm-progress]').forEach(btn => {
             btn.classList.toggle('active', (btn.dataset.bmProgress === 'true') === Boolean(this.settings.showBookmarkProgress))
+        })
+        const fsMode = this.settings.fullscreenMode || 'off'
+        document.querySelectorAll('#fullscreen-mode-picker [data-fullscreen-mode]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.fullscreenMode === fsMode)
         })
         const askStorage = this.settings.askPersistentStorage !== false
         document.querySelectorAll('#storage-prompt-picker [data-storage-prompt]').forEach(btn => {
@@ -2649,8 +2664,10 @@ class FoliatePWA {
     }
 
     shouldUseReaderFullscreen() {
-        return window.matchMedia('(pointer: coarse)').matches
-            || window.matchMedia('(display-mode: fullscreen)').matches
+        const mode = this.settings?.fullscreenMode || 'off'
+        if (mode === 'on') return true
+        if (mode === 'touch') return window.matchMedia('(pointer: coarse)').matches
+        return false
     }
 
     async requestReaderFullscreen() {

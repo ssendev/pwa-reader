@@ -38,6 +38,7 @@ export const DEFAULT_SETTINGS = {
     askPersistentStorage: true,
     maxPositionHistory: 10, // null = unlimited
     menuSide: 'left', // left | right
+    fullscreenMode: 'off', // off | touch | on
 }
 
 export const DEFAULT_SYNC_SETTINGS = {
