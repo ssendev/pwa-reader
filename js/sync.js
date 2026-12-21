@@ -70,6 +70,14 @@ function constantTimeEqual(a, b) {
     return diff === 0
 }
 
+export function isOnMobileData() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+    if (!conn) return false
+    if (conn.type === 'cellular') return true
+    if (conn.saveData) return true
+    return false
+}
+
 export function guessDefaultDeviceName() {
     const ua = navigator.userAgent || ''
     let os = 'Device'
@@ -204,6 +212,12 @@ export class SyncManager {
     peerAvailableFiles = new Map() // endpointId -> Set<contentHash>
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
+    activeDownloads = 0
+    activeUploads = 0
+    activeTransfers = new Map() // id -> { id, direction, title, peerName, received, total }
+    partialDownloads = new Map() // contentHash -> Uint8Array
+    _transferSeq = 0
+    _lastTransferEmit = 0
     pushTimers = new Map() // bookId -> timeoutId
     reconnectTimer = null
     callbacks = {}
@@ -226,13 +240,26 @@ export class SyncManager {
             this.settings.secretKey = Array.from(bytes)
             dirty = true
         }
+        if (!this.settings.syncMode) {
+            this.settings.syncMode = this.settings.enabled ? 'on' : 'off'
+            dirty = true
+        }
+        if (!this.settings.uploadMode) {
+            this.settings.uploadMode = 'on'
+            dirty = true
+        }
         if (dirty) await saveSyncSettings(this.settings)
 
+        const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+        conn?.addEventListener?.('change', () => {
+            this._applyNetworkPolicy().catch(() => {})
+        })
+
         window.addEventListener('online', () => {
-            if (this.settings?.enabled) this.syncAllPeers()
+            if (this.canSyncNow()) this.syncAllPeers()
         })
         document.addEventListener('visibilitychange', () => {
-            if (!this.settings?.enabled) return
+            if (!this.canSyncNow()) return
             if (document.visibilityState === 'visible') {
                 this.syncAllPeers()
             } else {
@@ -240,11 +267,7 @@ export class SyncManager {
             }
         })
 
-        if (this.settings.enabled) {
-            await this.start()
-        } else {
-            this._setStatus('disabled')
-        }
+        await this._applyNetworkPolicy()
     }
 
     get deviceId() {
@@ -255,8 +278,46 @@ export class SyncManager {
         return this.settings?.deviceName || 'This device'
     }
 
+    get syncMode() {
+        return this.settings?.syncMode || (this.settings?.enabled ? 'on' : 'off')
+    }
+
+    get uploadMode() {
+        return this.settings?.uploadMode || 'on'
+    }
+
     get isEnabled() {
-        return Boolean(this.settings?.enabled)
+        return this.syncMode !== 'off'
+    }
+
+    canSyncNow() {
+        if (this.syncMode === 'off') return false
+        if (this.syncMode === 'wifi' && isOnMobileData()) return false
+        return true
+    }
+
+    canUploadNow() {
+        if (this.uploadMode === 'off') return false
+        if (this.uploadMode === 'wifi' && isOnMobileData()) return false
+        return true
+    }
+
+    async _applyNetworkPolicy() {
+        if (this.syncMode === 'off') {
+            if (this.node) await this.stop()
+            else this._setStatus('disabled')
+            return
+        }
+        if (!this.canSyncNow()) {
+            if (this.node) await this.stop()
+            this._setStatus('paused-mobile')
+            return
+        }
+        if (!this.node) {
+            await this.start()
+        } else {
+            this.broadcastAvailableFiles().catch(() => {})
+        }
     }
 
     _setStatus(status, error = '') {
@@ -265,9 +326,22 @@ export class SyncManager {
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
     }
 
+    getActiveTransfers() {
+        return Array.from(this.activeTransfers.values())
+    }
+
+    _emitTransfers(force = false) {
+        const now = Date.now()
+        if (!force && now - this._lastTransferEmit < 120) return
+        this._lastTransferEmit = now
+        this.callbacks.onTransfersChange?.(this.getActiveTransfers())
+    }
+
     getStatusSnapshot() {
         return {
             enabled: this.isEnabled,
+            syncMode: this.syncMode,
+            uploadMode: this.uploadMode,
             status: this.status,
             error: this.lastError,
             endpointId: this.endpointId,
@@ -275,16 +349,29 @@ export class SyncManager {
             deviceName: this.deviceName,
             onlineCount: this.onlinePeers.size,
             syncing: this.syncingPeers.size > 0,
+            downloading: this.activeDownloads > 0,
+            uploading: this.activeUploads > 0,
         }
     }
 
     async setEnabled(enabled) {
-        this.settings = { ...this.settings, enabled: Boolean(enabled) }
+        await this.setSyncMode(enabled ? 'on' : 'off')
+    }
+
+    async setSyncMode(mode) {
+        const normalized = (mode === 'wifi' || mode === 'on') ? mode : 'off'
+        this.settings = { ...this.settings, syncMode: normalized, enabled: normalized !== 'off' }
         await saveSyncSettings(this.settings)
-        if (enabled) {
-            await this.start()
-        } else {
-            await this.stop()
+        await this._applyNetworkPolicy()
+    }
+
+    async setUploadMode(mode) {
+        const normalized = (mode === 'off' || mode === 'wifi') ? mode : 'on'
+        this.settings = { ...this.settings, uploadMode: normalized }
+        await saveSyncSettings(this.settings)
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        if (this.node) {
+            this.broadcastAvailableFiles().catch(() => {})
         }
     }
 
@@ -648,7 +735,7 @@ export class SyncManager {
                 await this._handleGetCover(msg, responder)
                 break
             case 'GET_BOOK':
-                await this._handleGetBook(msg, responder)
+                await this._handleGetBook(peerId, msg, responder)
                 break
             default:
                 await responder.reply(JSON.stringify({ ok: false, error: `Unknown message type: ${msg.type}` }), null)
@@ -711,6 +798,7 @@ export class SyncManager {
     }
 
     async _localFileHashes() {
+        if (!this.canUploadNow()) return []
         const books = await getAllBookRecords()
         return books.filter(b => b.contentHash && b.hasFile && !b.hiddenLocally).map(b => b.contentHash)
     }
@@ -883,21 +971,62 @@ export class SyncManager {
         }), compressed.bytes)
     }
 
-    async _handleGetBook(msg, responder) {
+    async _handleGetBook(peerId, msg, responder) {
+        if (!this.canUploadNow()) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Uploads disabled on this device' }), null)
+            return
+        }
         const book = await getBookByContentHash(msg.contentHash)
         if (!book || !book.hasFile || !book.fileBlob) {
             await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
             return
         }
-        const buf = await book.fileBlob.arrayBuffer()
-        const bytes = new Uint8Array(buf)
-        await responder.reply(JSON.stringify({
-            ok: true,
-            contentHash: book.contentHash,
-            fileName: book.fileName || 'book.epub',
-            fileSize: bytes.byteLength,
-            mimeType: book.mimeType || book.fileBlob.type || '',
-        }), bytes)
+        const peer = await getPeer(peerId)
+        const transferId = ++this._transferSeq
+        this.activeUploads++
+        this.activeTransfers.set(transferId, {
+            id: transferId,
+            direction: 'upload',
+            title: book.title || book.fileName || 'Book',
+            peerName: peer?.name || 'Peer',
+            received: 0,
+            total: book.fileSize || book.fileBlob.size || 0,
+        })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        this._emitTransfers(true)
+        try {
+            const buf = await book.fileBlob.arrayBuffer()
+            const bytes = new Uint8Array(buf)
+            const reqOffset = Number(msg.offset) || 0
+            const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
+            const slice = offset > 0 ? bytes.subarray(offset) : bytes
+            const curInit = this.activeTransfers.get(transferId)
+            if (curInit) {
+                curInit.received = offset
+                curInit.total = bytes.byteLength
+                this._emitTransfers(true)
+            }
+            await responder.reply(JSON.stringify({
+                ok: true,
+                contentHash: book.contentHash,
+                fileName: book.fileName || 'book.epub',
+                fileSize: bytes.byteLength,
+                offset,
+                mimeType: book.mimeType || book.fileBlob.type || '',
+            }), slice, (sent, _total) => {
+                const cur = this.activeTransfers.get(transferId)
+                if (cur) {
+                    cur.received = offset + sent
+                    cur.total = bytes.byteLength
+                    this._emitTransfers(false)
+                }
+            })
+        } finally {
+            this.activeTransfers.delete(transferId)
+            this.activeUploads = Math.max(0, this.activeUploads - 1)
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            this._emitTransfers(true)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1179,6 +1308,34 @@ export class SyncManager {
     }
 
     /**
+     * Check if any paired peer currently advertises having the raw file for `contentHash`.
+     */
+    isBookAvailableOnAnyPeer(contentHash) {
+        if (!contentHash) return false
+        for (const hashes of this.peerAvailableFiles.values()) {
+            if (hashes.has(contentHash)) return true
+        }
+        return false
+    }
+
+    /**
+     * Undelete a book locally and cancel any active global delete proposal.
+     */
+    async undeleteBook(book) {
+        if (!book?.id) return
+        const updates = {
+            hiddenLocally: false,
+        }
+        const proposedAt = book.deleteProposal?.proposedAt || 0
+        if (proposedAt > (book.deleteCancelledAt || 0)) {
+            updates.deleteCancelledAt = Math.max(Date.now(), proposedAt + 1)
+        }
+        await updateBookProgress(book.id, updates)
+        this.notifyLocalBookChanged(book.id, { immediate: true })
+        this.broadcastAvailableFiles().catch(() => {})
+    }
+
+    /**
      * Find paired peers that have the raw file for `contentHash`.
      */
     async findPeersWithBook(contentHash) {
@@ -1212,44 +1369,102 @@ export class SyncManager {
 
         let lastErr = null
         let reachedAnyPeer = false
-        for (const peer of ordered) {
-            try {
-                const resp = await this.node.download_blob(
-                    peer.endpointId,
-                    peer.relayUrl || null,
-                    JSON.stringify({ type: 'GET_BOOK', contentHash }),
-                    onProgress || null,
-                )
-                reachedAnyPeer = true
-                const header = JSON.parse(resp.headerJson)
-                if (!header.ok) {
-                    lastErr = new Error(`${peer.name} doesn't have this book downloaded`)
-                    continue
+        const localBook = await getBookByContentHash(contentHash)
+        const transferId = ++this._transferSeq
+        this.activeDownloads++
+        this.activeTransfers.set(transferId, {
+            id: transferId,
+            direction: 'download',
+            title: localBook?.title || localBook?.fileName || 'Book',
+            peerName: ordered[0]?.name || 'Peer',
+            received: 0,
+            total: localBook?.fileSize || 0,
+        })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        this._emitTransfers(true)
+        try {
+            for (const peer of ordered) {
+                const existing = this.partialDownloads.get(contentHash) || null
+                const reqOffset = existing ? existing.byteLength : 0
+                const entry = this.activeTransfers.get(transferId)
+                if (entry) {
+                    entry.peerName = peer.name || 'Peer'
+                    entry.received = reqOffset
+                    this._emitTransfers(true)
                 }
-                const bytes = resp.body
-                const actualHash = await sha256Hex(bytes)
-                if (actualHash !== contentHash) {
-                    throw new Error('Integrity check failed (SHA-256 mismatch)')
+                try {
+                    const resp = await this.node.download_blob(
+                        peer.endpointId,
+                        peer.relayUrl || null,
+                        JSON.stringify({ type: 'GET_BOOK', contentHash, offset: reqOffset }),
+                        (received, total) => {
+                            const cur = this.activeTransfers.get(transferId)
+                            const absReceived = reqOffset + received
+                            const absTotal = total > 0 ? reqOffset + total : (cur?.total || 0)
+                            if (cur) {
+                                cur.received = absReceived
+                                if (absTotal > 0) cur.total = absTotal
+                                this._emitTransfers(false)
+                            }
+                            onProgress?.(absReceived, absTotal)
+                        },
+                    )
+                    reachedAnyPeer = true
+                    const header = JSON.parse(resp.headerJson)
+                    if (!header.ok) {
+                        lastErr = new Error(`${peer.name} doesn't have this book downloaded`)
+                        continue
+                    }
+                    const respOffset = Number(header.offset) || 0
+                    const chunk = resp.body
+                    let combined
+                    if (existing && respOffset > 0 && respOffset === existing.byteLength) {
+                        combined = new Uint8Array(existing.byteLength + chunk.byteLength)
+                        combined.set(existing, 0)
+                        combined.set(chunk, existing.byteLength)
+                    } else {
+                        combined = chunk
+                    }
+
+                    if (resp.complete === false) {
+                        if (combined.byteLength > 0) {
+                            this.partialDownloads.set(contentHash, combined)
+                        }
+                        lastErr = new Error(resp.error || 'Download interrupted (partial progress saved)')
+                        continue
+                    }
+
+                    const actualHash = await sha256Hex(combined)
+                    if (actualHash !== contentHash) {
+                        this.partialDownloads.delete(contentHash)
+                        throw new Error('Integrity check failed (SHA-256 mismatch)')
+                    }
+                    this.partialDownloads.delete(contentHash)
+                    const file = new File([combined], header.fileName || 'book.epub', {
+                        type: header.mimeType || 'application/octet-stream',
+                    })
+                    const book = await getBookByContentHash(contentHash)
+                    if (!book) throw new Error('Book record disappeared')
+                    await updateBookProgress(book.id, {
+                        fileBlob: file,
+                        fileName: header.fileName || book.fileName,
+                        fileSize: combined.byteLength,
+                        mimeType: file.type,
+                        hasFile: true,
+                        hiddenLocally: false,
+                    })
+                    this.callbacks.onLibraryChanged?.()
+                    this.broadcastAvailableFiles().catch(() => {})
+                    return book.id
+                } catch (err) {
+                    lastErr = err
                 }
-                const file = new File([bytes], header.fileName || 'book.epub', {
-                    type: header.mimeType || 'application/octet-stream',
-                })
-                const book = await getBookByContentHash(contentHash)
-                if (!book) throw new Error('Book record disappeared')
-                await updateBookProgress(book.id, {
-                    fileBlob: file,
-                    fileName: header.fileName || book.fileName,
-                    fileSize: bytes.byteLength,
-                    mimeType: file.type,
-                    hasFile: true,
-                    hiddenLocally: false,
-                })
-                this.callbacks.onLibraryChanged?.()
-                this.broadcastAvailableFiles().catch(() => {})
-                return book.id
-            } catch (err) {
-                lastErr = err
             }
+        } finally {
+            this.activeTransfers.delete(transferId)
+            this.activeDownloads = Math.max(0, this.activeDownloads - 1)
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            this._emitTransfers(true)
         }
         if (reachedAnyPeer) {
             throw new Error('None of your currently online devices have this book file downloaded. Open the app on a device that has the book and try again.')

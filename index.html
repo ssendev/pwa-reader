@@ -87,6 +87,10 @@
         </script>
 
         <main id="library-main">
+            <div id="deleted-filter-banner" class="deleted-filter-banner hidden">
+                <span>Showing deleted books</span>
+                <button id="hide-deleted-btn" class="btn-small btn-secondary">Hide deleted</button>
+            </div>
             <div id="empty-state" class="empty-state hidden">
                 <svg class="icon empty-icon" width="64" height="64" viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/>
@@ -516,6 +520,7 @@
     <div id="book-context-menu" class="context-menu" role="menu" aria-hidden="true">
         <button id="ctx-completed-btn" class="context-menu-item" role="menuitem">Mark as completed</button>
         <button id="ctx-download-btn" class="context-menu-item hidden" role="menuitem">Download book</button>
+        <button id="ctx-undelete-btn" class="context-menu-item hidden" role="menuitem">Undelete</button>
         <button id="ctx-remove-btn" class="context-menu-item danger" role="menuitem">Remove from library</button>
     </div>
 
@@ -531,10 +536,19 @@
 
         <div class="sync-section">
             <div class="setting-row">
-                <label>Enable P2P Sync</label>
+                <label>P2P Sync</label>
                 <div class="segmented" id="sync-enable-picker">
-                    <button data-sync-enabled="false">Off</button>
-                    <button data-sync-enabled="true">On</button>
+                    <button data-sync-mode="off">Off</button>
+                    <button data-sync-mode="wifi">Wi-Fi</button>
+                    <button data-sync-mode="on">On</button>
+                </div>
+            </div>
+            <div class="setting-row">
+                <label>Allow Uploads</label>
+                <div class="segmented" id="sync-upload-picker">
+                    <button data-upload-mode="off">Off</button>
+                    <button data-upload-mode="wifi">Wi-Fi</button>
+                    <button data-upload-mode="on">On</button>
                 </div>
             </div>
             <div class="sync-name-row">
@@ -580,6 +594,11 @@
             </div>
         </div>
 
+        <div id="sync-transfers-section" class="sync-section hidden">
+            <h3>Active Transfers</h3>
+            <div id="sync-transfers-list" class="sync-transfers-list"></div>
+        </div>
+
         <div class="sync-section">
             <div class="sync-peers-header">
                 <h3>Paired Devices</h3>
@@ -588,6 +607,10 @@
             <div id="sync-peers-list" class="sync-peers-list">
                 <div class="sync-empty">No devices paired yet.</div>
             </div>
+        </div>
+
+        <div class="sync-section">
+            <button id="sync-show-deleted-btn" class="btn-small btn-secondary">Show deleted books</button>
         </div>
 
         <details class="sync-advanced">

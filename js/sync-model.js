@@ -227,6 +227,12 @@ function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) 
     return list.slice(0, Math.max(0, Math.floor(maxHistory)))
 }
 
+export function isBookGloballyDeleted(book) {
+    const proposedAt = book?.deleteProposal?.proposedAt || 0
+    const cancelledAt = book?.deleteCancelledAt || 0
+    return proposedAt > 0 && proposedAt > cancelledAt
+}
+
 export function deleteProposalKey(proposal) {
     if (!proposal) return ''
     return `${proposal.deviceId}:${proposal.proposedAt}`
@@ -427,7 +433,12 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         }
     }
 
-    // 7. Delete proposal handling (NEVER silently delete; prompt user with checkbox dialog)
+    // 7. Delete cancellation & delete proposal handling
+    if ((remoteBook.deleteCancelledAt || 0) > (base.deleteCancelledAt || 0)) {
+        base.deleteCancelledAt = remoteBook.deleteCancelledAt
+        changed = true
+    }
+
     let incomingDeleteProposal = null
     const rp = remoteBook.deleteProposal
     if (rp && rp.deviceId && rp.proposedAt) {
@@ -437,7 +448,8 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         }
         const key = deleteProposalKey(rp)
         const alreadyHandled = Boolean(base.dismissedDeleteProposals?.[key])
-        if (!isNew && !base.hiddenLocally && rp.deviceId !== myDeviceId && !alreadyHandled) {
+        const activeProposal = rp.proposedAt > (base.deleteCancelledAt || 0)
+        if (!isNew && !base.hiddenLocally && activeProposal && rp.deviceId !== myDeviceId && !alreadyHandled) {
             incomingDeleteProposal = {
                 contentHash: base.contentHash,
                 bookId: base.id,
@@ -488,6 +500,7 @@ export function buildBookDigest(book) {
         tombstoneCount: Object.keys(book.bookmarkTombstones || {}).length,
         maxBmTs,
         deleteProposedAt: book.deleteProposal?.proposedAt || 0,
+        deleteCancelledAt: book.deleteCancelledAt || 0,
         hiddenLocally: Boolean(book.hiddenLocally),
     }
 }
@@ -508,6 +521,7 @@ export function peerNeedsBookDelta(localBook, peerDigest) {
     if (localBook.coverHash && localBook.coverHash !== peerDigest.coverHash
         && (localBook.coverUpdatedAt || 0) >= (peerDigest.coverUpdatedAt || 0)) return true
     if ((localBook.deleteProposal?.proposedAt || 0) > (peerDigest.deleteProposedAt || 0)) return true
+    if ((localBook.deleteCancelledAt || 0) > (peerDigest.deleteCancelledAt || 0)) return true
 
     for (const [devId, st] of Object.entries(localBook.deviceStates || {})) {
         const pd = peerDigest.deviceSeqs?.[devId]
@@ -550,6 +564,7 @@ export function serializeBookForSync(book) {
         bookmarks: book.bookmarks || [],
         bookmarkTombstones: book.bookmarkTombstones || {},
         deleteProposal: book.deleteProposal || null,
+        deleteCancelledAt: book.deleteCancelledAt || 0,
         hiddenLocally: Boolean(book.hiddenLocally),
     }
 }

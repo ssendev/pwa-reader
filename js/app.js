@@ -3,6 +3,7 @@ import { createTOCView } from '../foliate-js/ui/tree.js'
 import {
     DEFAULT_SETTINGS,
     getAllBooks,
+    getAllBookRecords,
     getBook,
     getBookByContentHash,
     saveBook,
@@ -16,6 +17,7 @@ import {
     recordLocalNavigation,
     restoreBookPosition,
     ensureBookSyncFields,
+    isBookGloballyDeleted,
 } from './sync-model.js'
 import {
     SyncManager,
@@ -321,6 +323,9 @@ class FoliatePWA {
         this.storagePersisted = await this.checkStoragePersisted()
         this.sync = new SyncManager({
             onStatusChange: status => this.onSyncStatusChange(status),
+            onTransfersChange: () => {
+                if ($('#sync-dialog')?.open) this.renderSyncTransfers()
+            },
             onLibraryChanged: () => this.onSyncLibraryChanged(),
             onBookPositionSynced: info => this.onBookPositionSynced(info),
             onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
@@ -1099,6 +1104,14 @@ class FoliatePWA {
             if (!book) return
             this.openDownloadDialog(book)
         })
+        $('#ctx-undelete-btn').addEventListener('click', async () => {
+            const book = this.contextBook
+            this.closeContextMenu()
+            if (!book) return
+            await this.sync.undeleteBook(book)
+            await this.renderLibrary()
+            this.showToast(`Restored "${book.title}"`)
+        })
         $('#ctx-remove-btn').addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
@@ -1107,6 +1120,16 @@ class FoliatePWA {
         })
         document.addEventListener('click', e => {
             if (!e.target.closest('#book-context-menu')) this.closeContextMenu()
+        })
+        $('#sync-show-deleted-btn').addEventListener('click', async () => {
+            this.showDeletedBooks = true
+            this.closeSyncDialog()
+            if (this.currentBookId) this.closeReader()
+            await this.renderLibrary()
+        })
+        $('#hide-deleted-btn').addEventListener('click', async () => {
+            this.showDeletedBooks = false
+            await this.renderLibrary()
         })
         $('#library-main').addEventListener('scroll', () => this.closeContextMenu(), { passive: true })
 
@@ -1174,8 +1197,10 @@ class FoliatePWA {
     openContextMenu(book, x, y) {
         this.contextBook = book
         const isRemoteOnly = book.hasFile === false || !book.fileBlob
+        const isGloballyDeleted = isBookGloballyDeleted(book)
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
         $('#ctx-download-btn').classList.toggle('hidden', !isRemoteOnly)
+        $('#ctx-undelete-btn').classList.toggle('hidden', !book.hiddenLocally && !isGloballyDeleted)
         $('#ctx-remove-btn').textContent = isRemoteOnly
             ? 'Remove from library'
             : (this.sync?.isEnabled ? 'Remove local copy' : 'Remove from library')
@@ -1705,7 +1730,15 @@ class FoliatePWA {
         this.coverObjectUrls.forEach(url => URL.revokeObjectURL(url))
         this.coverObjectUrls = []
 
-        const books = await getAllBooks()
+        $('#deleted-filter-banner')?.classList.toggle('hidden', !this.showDeletedBooks)
+
+        const books = this.showDeletedBooks
+            ? (await getAllBookRecords()).filter(b =>
+                !b.hiddenLocally
+                || isBookGloballyDeleted(b)
+                || this.sync?.isBookAvailableOnAnyPeer(b.contentHash)
+            )
+            : await getAllBooks()
         const grid = $('#book-grid')
         const empty = $('#empty-state')
         grid.innerHTML = ''
@@ -1759,7 +1792,10 @@ class FoliatePWA {
             card.addEventListener('touchcancel', cancelLongPress, { passive: true })
 
             const isRemoteOnly = book.hasFile === false || !book.fileBlob
+            const isGloballyDeleted = isBookGloballyDeleted(book)
             if (isRemoteOnly) card.classList.add('remote-only')
+            if (book.hiddenLocally) card.classList.add('locally-deleted')
+            if (isGloballyDeleted) card.classList.add('globally-deleted')
 
             card.addEventListener('click', () => {
                 if (longPressed) {
@@ -1820,6 +1856,16 @@ class FoliatePWA {
                 badge.title = 'Completed'
                 badge.innerHTML = `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`
                 coverWrap.append(badge)
+            }
+
+            if (isGloballyDeleted || book.hiddenLocally) {
+                const delBadge = document.createElement('div')
+                delBadge.className = `book-deleted-badge${isGloballyDeleted ? '' : ' local'}`
+                delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted locally'
+                delBadge.title = isGloballyDeleted
+                    ? 'Marked deleted — right-click to undelete'
+                    : 'Deleted locally (available on another device) — right-click to undelete'
+                coverWrap.append(delBadge)
             }
 
             if (isRemoteOnly) {
@@ -2364,10 +2410,16 @@ class FoliatePWA {
         syncDialog.addEventListener('close', () => this.cleanupSyncModal())
 
         $('#sync-enable-picker').addEventListener('click', async e => {
-            const btn = e.target.closest('[data-sync-enabled]')
+            const btn = e.target.closest('[data-sync-mode]')
             if (!btn) return
-            const enable = btn.dataset.syncEnabled === 'true'
-            await this.sync.setEnabled(enable)
+            await this.sync.setSyncMode(btn.dataset.syncMode)
+            this.renderSyncDialog()
+        })
+
+        $('#sync-upload-picker').addEventListener('click', async e => {
+            const btn = e.target.closest('[data-upload-mode]')
+            if (!btn) return
+            await this.sync.setUploadMode(btn.dataset.uploadMode)
             this.renderSyncDialog()
         })
 
@@ -2499,6 +2551,13 @@ class FoliatePWA {
             dot.classList.toggle('connected', status.status === 'online' && status.onlineCount > 0)
             dot.classList.toggle('error', status.status === 'error')
         }
+        const spinDownload = Boolean(status.downloading)
+        const spinUpload = !spinDownload && Boolean(status.uploading)
+        for (const btn of [$('#library-sync-btn'), $('#reader-sync-btn')]) {
+            if (!btn) continue
+            btn.classList.toggle('sync-spin-download', spinDownload)
+            btn.classList.toggle('sync-spin-upload', spinUpload)
+        }
         this.updateSyncHeaderVisibility(status)
 
         const summary = $('#settings-sync-summary')
@@ -2521,13 +2580,17 @@ class FoliatePWA {
 
     async renderSyncDialog() {
         const st = this.sync.getStatusSnapshot()
-        document.querySelectorAll('#sync-enable-picker [data-sync-enabled]').forEach(btn => {
-            btn.classList.toggle('active', (btn.dataset.syncEnabled === 'true') === st.enabled)
+        document.querySelectorAll('#sync-enable-picker [data-sync-mode]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.syncMode === st.syncMode)
+        })
+        document.querySelectorAll('#sync-upload-picker [data-upload-mode]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.uploadMode === st.uploadMode)
         })
 
         const badge = $('#sync-status-badge')
         badge.className = 'sync-badge'
         if (!st.enabled) badge.textContent = 'Off'
+        else if (st.status === 'paused-mobile') badge.textContent = 'Paused (Mobile)'
         else if (st.syncing) { badge.textContent = 'Syncing…'; badge.classList.add('online') }
         else if (st.status === 'online') { badge.textContent = 'Online'; badge.classList.add('online') }
         else if (st.status === 'starting') badge.textContent = 'Starting…'
@@ -2546,7 +2609,56 @@ class FoliatePWA {
             ? `Endpoint ID: ${st.endpointId}${st.relayUrl ? `\nRelay: ${st.relayUrl}` : ''}`
             : (st.error ? `Error: ${st.error}` : 'Enable sync to initialize Iroh endpoint.')
 
+        this.renderSyncTransfers()
         await this.renderSyncPeers()
+    }
+
+    renderSyncTransfers() {
+        const section = $('#sync-transfers-section')
+        const list = $('#sync-transfers-list')
+        if (!section || !list) return
+        const transfers = this.sync?.getActiveTransfers?.() || []
+        section.classList.toggle('hidden', transfers.length === 0)
+        list.innerHTML = ''
+        for (const t of transfers) {
+            const row = document.createElement('div')
+            row.className = 'sync-transfer-row'
+
+            const header = document.createElement('div')
+            header.className = 'sync-transfer-header'
+            const titleEl = document.createElement('span')
+            titleEl.className = 'sync-transfer-title'
+            titleEl.textContent = `${t.direction === 'upload' ? '↑' : '↓'} ${t.title}`
+
+            const metaEl = document.createElement('span')
+            metaEl.className = 'sync-transfer-meta'
+            const isUpload = t.direction === 'upload'
+            if (t.total > 0) {
+                const pct = Math.min(100, Math.round((t.received / t.total) * 100))
+                metaEl.textContent = isUpload
+                    ? `To ${t.peerName} · ${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)`
+                    : `${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)`
+            } else {
+                metaEl.textContent = isUpload
+                    ? `Uploading to ${t.peerName}…`
+                    : `${formatBytes(t.received)}…`
+            }
+            header.append(titleEl, metaEl)
+
+            const bar = document.createElement('div')
+            bar.className = 'sync-transfer-bar'
+            const fill = document.createElement('div')
+            fill.className = 'sync-transfer-fill'
+            if (!t.total) {
+                fill.classList.add('indeterminate')
+            } else {
+                fill.style.width = `${Math.min(100, Math.round((t.received / t.total) * 100))}%`
+            }
+            bar.append(fill)
+
+            row.append(header, bar)
+            list.append(row)
+        }
     }
 
     async renderSyncPeers() {
@@ -2971,6 +3083,7 @@ class FoliatePWA {
         confirmBtn.disabled = !this.sync.isEnabled || peers.length === 0
         confirmBtn.textContent = 'Download'
         $('#download-book-cancel-btn').disabled = false
+        $('#download-book-cancel-btn').textContent = 'Cancel'
 
         if (!dialog.open) dialog.showModal()
     }
@@ -2986,14 +3099,22 @@ class FoliatePWA {
         const progText = $('#download-progress-text')
 
         confirmBtn.disabled = true
-        cancelBtn.disabled = true
+        cancelBtn.disabled = false
+        cancelBtn.textContent = 'Background'
         progWrap.classList.remove('hidden')
         progFill.style.width = '0%'
         progText.textContent = 'Requesting book from peer…'
 
+        const dialog = $('#download-book-dialog')
+        const onBackdropClick = e => {
+            if (e.target === dialog) dialog.close()
+        }
+        dialog.addEventListener('click', onBackdropClick)
+
         try {
             const bookId = await this.sync.downloadBookFromPeer(book.contentHash, {
                 onProgress: (received, total) => {
+                    if (this.downloadBookTarget?.contentHash !== book.contentHash) return
                     const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
                     progFill.style.width = `${pct}%`
                     progText.textContent = total > 0
@@ -3002,16 +3123,20 @@ class FoliatePWA {
                 },
             })
             this.isDownloadingBook = false
-            $('#download-book-dialog').close()
+            const wasOpenForBook = dialog.open && this.downloadBookTarget?.contentHash === book.contentHash
+            if (wasOpenForBook) dialog.close()
             this.showToast(`Downloaded "${book.title}"`)
             await this.renderLibrary()
-            await this.openBook(bookId)
+            if (wasOpenForBook) await this.openBook(bookId)
         } catch (err) {
             console.error(err)
             this.isDownloadingBook = false
             confirmBtn.disabled = false
             cancelBtn.disabled = false
+            cancelBtn.textContent = 'Cancel'
             progText.textContent = `Download failed: ${err?.message || err}`
+        } finally {
+            dialog.removeEventListener('click', onBackdropClick)
         }
     }
 

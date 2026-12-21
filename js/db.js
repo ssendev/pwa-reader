@@ -39,6 +39,8 @@ export const DEFAULT_SETTINGS = {
 
 export const DEFAULT_SYNC_SETTINGS = {
     enabled: false,
+    syncMode: 'off', // 'off' | 'wifi' | 'on'
+    uploadMode: 'on', // 'off' | 'wifi' | 'on'
     deviceName: '',
     secretKey: null, // Array<number>(32) persisted safely in IndexedDB
     relayUrl: '',

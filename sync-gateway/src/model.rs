@@ -155,6 +155,8 @@ pub struct BookRecord {
     #[serde(default)]
     pub delete_proposal: Option<DeleteProposal>,
     #[serde(default)]
+    pub delete_cancelled_at: u64,
+    #[serde(default)]
     pub dismissed_delete_proposals: HashMap<String, u64>,
 }
 
@@ -204,6 +206,8 @@ pub struct WireBook {
     #[serde(default)]
     pub delete_proposal: Option<DeleteProposal>,
     #[serde(default)]
+    pub delete_cancelled_at: u64,
+    #[serde(default)]
     pub hidden_locally: bool,
 }
 
@@ -227,6 +231,7 @@ impl From<&BookRecord> for WireBook {
             bookmarks: b.bookmarks.clone(),
             bookmark_tombstones: b.bookmark_tombstones.clone(),
             delete_proposal: b.delete_proposal.clone(),
+            delete_cancelled_at: b.delete_cancelled_at,
             hidden_locally: b.hidden_locally,
         }
     }
@@ -267,6 +272,8 @@ pub struct BookDigest {
     pub max_bm_ts: u64,
     #[serde(default)]
     pub delete_proposed_at: u64,
+    #[serde(default)]
+    pub delete_cancelled_at: u64,
     #[serde(default)]
     pub hidden_locally: bool,
 }
@@ -310,6 +317,7 @@ pub fn build_book_digest(book: &BookRecord) -> BookDigest {
             .as_ref()
             .map(|p| p.proposed_at)
             .unwrap_or(0),
+        delete_cancelled_at: book.delete_cancelled_at,
         hidden_locally: book.hidden_locally,
     }
 }
@@ -343,6 +351,9 @@ pub fn peer_needs_book_delta(local: &BookRecord, peer_digest: Option<&BookDigest
         .map(|p| p.proposed_at)
         .unwrap_or(0);
     if local_del_ts > pd.delete_proposed_at {
+        return true;
+    }
+    if local.delete_cancelled_at > pd.delete_cancelled_at {
         return true;
     }
 
@@ -479,6 +490,7 @@ pub fn merge_remote_book_state(
             bookmarks: Vec::new(),
             bookmark_tombstones: HashMap::new(),
             delete_proposal: None,
+            delete_cancelled_at: 0,
             dismissed_delete_proposals: HashMap::new(),
         },
     };
@@ -566,7 +578,12 @@ pub fn merge_remote_book_state(
         }
     }
 
-    // 5. Delete proposal handling: gateway automatically honors delete requests
+    // 5. Delete cancellation & delete proposal handling
+    if remote.delete_cancelled_at > base.delete_cancelled_at {
+        base.delete_cancelled_at = remote.delete_cancelled_at;
+        changed = true;
+    }
+
     let mut should_delete = false;
     if let Some(ref rp) = remote.delete_proposal {
         if !rp.device_id.is_empty() && rp.proposed_at > 0 {
@@ -581,7 +598,8 @@ pub fn merge_remote_book_state(
             }
             let key = rp.key();
             let already_handled = base.dismissed_delete_proposals.contains_key(&key);
-            if !base.hidden_locally && rp.device_id != my_device_id && !already_handled {
+            let active_proposal = rp.proposed_at > base.delete_cancelled_at;
+            if !base.hidden_locally && active_proposal && rp.device_id != my_device_id && !already_handled {
                 base.hidden_locally = true;
                 base.has_file = false;
                 base.cover_hash = None;
@@ -590,6 +608,18 @@ pub fn merge_remote_book_state(
                 should_delete = true;
                 changed = true;
             }
+        }
+    }
+    // If a previously deleted book was undeleted globally, unhide it on the gateway so it re-downloads
+    if base.hidden_locally && base.delete_cancelled_at > 0 {
+        let prop_ts = base
+            .delete_proposal
+            .as_ref()
+            .map(|p| p.proposed_at)
+            .unwrap_or(0);
+        if base.delete_cancelled_at > prop_ts {
+            base.hidden_locally = false;
+            changed = true;
         }
     }
 

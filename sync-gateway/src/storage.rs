@@ -139,6 +139,11 @@ impl Store {
         Ok(self.data_dir.join("books").join(content_hash))
     }
 
+    pub fn book_part_path(&self, content_hash: &str) -> Result<PathBuf> {
+        validate_hash(content_hash)?;
+        Ok(self.data_dir.join("books").join(format!("{content_hash}.part")))
+    }
+
     pub fn cover_path(&self, content_hash: &str) -> Result<PathBuf> {
         validate_hash(content_hash)?;
         Ok(self.data_dir.join("covers").join(content_hash))

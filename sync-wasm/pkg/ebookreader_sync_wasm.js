@@ -130,12 +130,13 @@ export class StreamResponder {
      * Reply to an incoming stream with a JSON header and optional binary payload.
      * @param {string} header_json
      * @param {Uint8Array | null} [body]
+     * @param {Function | null} [on_progress]
      * @returns {Promise<void>}
      */
-    reply(header_json, body) {
+    reply(header_json, body, on_progress) {
         const ptr0 = passStringToWasm0(header_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.streamresponder_reply(this.__wbg_ptr, ptr0, len0, isLikeNone(body) ? 0 : addToExternrefTable0(body));
+        const ret = wasm.streamresponder_reply(this.__wbg_ptr, ptr0, len0, isLikeNone(body) ? 0 : addToExternrefTable0(body), isLikeNone(on_progress) ? 0 : addToExternrefTable0(on_progress));
         return ret;
     }
 }

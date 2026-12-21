@@ -23,7 +23,12 @@ fn js_err(msg: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&msg.to_string())
 }
 
-async fn write_frame(send: &mut SendStream, header_json: &str, body: &[u8]) -> Result<(), String> {
+async fn write_frame(
+    send: &mut SendStream,
+    header_json: &str,
+    body: &[u8],
+    on_progress: Option<&Function>,
+) -> Result<(), String> {
     let header_bytes = header_json.as_bytes();
     let header_len = u32::try_from(header_bytes.len())
         .map_err(|_| "header too large".to_string())?;
@@ -41,12 +46,23 @@ async fn write_frame(send: &mut SendStream, header_json: &str, body: &[u8]) -> R
         .map_err(|e| format!("write body len failed: {e}"))?;
 
     let mut offset = 0;
+    let mut last_reported = 0usize;
     while offset < body.len() {
         let end = (offset + CHUNK_SIZE).min(body.len());
         send.write_all(&body[offset..end])
             .await
             .map_err(|e| format!("write body chunk failed: {e}"))?;
         offset = end;
+        if let Some(cb) = on_progress {
+            if offset == body.len() || offset - last_reported >= 64 * 1024 {
+                last_reported = offset;
+                let _ = cb.call2(
+                    &JsValue::NULL,
+                    &JsValue::from_f64(offset as f64),
+                    &JsValue::from_f64(body.len() as f64),
+                );
+            }
+        }
     }
 
     send.finish()
@@ -125,6 +141,55 @@ async fn read_body_exact(
     Ok(out)
 }
 
+async fn read_body_partial(
+    recv: &mut RecvStream,
+    body_len: usize,
+    max_bytes: usize,
+    on_progress: Option<&Function>,
+) -> Result<(Vec<u8>, bool, Option<String>), String> {
+    if body_len > max_bytes {
+        return Err(format!("body too large: {body_len} > {max_bytes}"));
+    }
+    let mut out = vec![0u8; body_len];
+    let mut read_total = 0usize;
+    let mut last_reported = 0usize;
+
+    while read_total < body_len {
+        let end = (read_total + CHUNK_SIZE).min(body_len);
+        match recv.read(&mut out[read_total..end]).await {
+            Ok(Some(0)) => continue,
+            Ok(Some(n)) => {
+                read_total += n;
+                if let Some(cb) = on_progress {
+                    if read_total == body_len || read_total - last_reported >= 64 * 1024 {
+                        last_reported = read_total;
+                        let _ = cb.call2(
+                            &JsValue::NULL,
+                            &JsValue::from_f64(read_total as f64),
+                            &JsValue::from_f64(body_len as f64),
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                out.truncate(read_total);
+                return Ok((
+                    out,
+                    false,
+                    Some(format!(
+                        "unexpected EOF after {read_total} of {body_len} bytes"
+                    )),
+                ));
+            }
+            Err(e) => {
+                out.truncate(read_total);
+                return Ok((out, false, Some(format!("read body failed: {e}"))));
+            }
+        }
+    }
+    Ok((out, true, None))
+}
+
 #[wasm_bindgen]
 pub struct StreamResponder {
     send: Rc<RefCell<Option<SendStream>>>,
@@ -137,6 +202,7 @@ impl StreamResponder {
         &self,
         header_json: String,
         body: Option<Uint8Array>,
+        on_progress: Option<Function>,
     ) -> Result<(), JsValue> {
         let mut send = self
             .send
@@ -144,7 +210,7 @@ impl StreamResponder {
             .take()
             .ok_or_else(|| js_err("stream already replied to"))?;
         let body_vec = body.map(|b| b.to_vec()).unwrap_or_default();
-        write_frame(&mut send, &header_json, &body_vec)
+        write_frame(&mut send, &header_json, &body_vec, on_progress.as_ref())
             .await
             .map_err(js_err)?;
         // Let QUIC flush the FIN frame gracefully.
@@ -380,7 +446,7 @@ impl SyncNode {
             .map_err(|e| js_err(format!("open_bi failed: {e}")))?;
 
         let body_vec = body.map(|b| b.to_vec()).unwrap_or_default();
-        write_frame(&mut send, &header_json, &body_vec)
+        write_frame(&mut send, &header_json, &body_vec, None)
             .await
             .map_err(js_err)?;
 
@@ -413,12 +479,12 @@ impl SyncNode {
             .await
             .map_err(|e| js_err(format!("open_bi failed: {e}")))?;
 
-        write_frame(&mut send, &header_json, &[])
+        write_frame(&mut send, &header_json, &[], None)
             .await
             .map_err(js_err)?;
 
         let (resp_header, resp_len) = read_header_and_len(&mut recv).await.map_err(js_err)?;
-        let resp_body = read_body_exact(
+        let (resp_body, complete, error) = read_body_partial(
             &mut recv,
             resp_len,
             MAX_BLOB_BYTES,
@@ -430,6 +496,10 @@ impl SyncNode {
         let obj = Object::new();
         Reflect::set(&obj, &"headerJson".into(), &JsValue::from_str(&resp_header))?;
         Reflect::set(&obj, &"body".into(), &Uint8Array::from(resp_body.as_slice()).into())?;
+        Reflect::set(&obj, &"complete".into(), &JsValue::from_bool(complete))?;
+        if let Some(err_str) = error {
+            Reflect::set(&obj, &"error".into(), &JsValue::from_str(&err_str))?;
+        }
         Ok(obj.into())
     }
 

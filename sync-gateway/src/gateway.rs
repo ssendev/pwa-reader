@@ -27,6 +27,18 @@ use crate::wire::{
 
 const PAIRING_TTL_MS: u64 = 10 * 60 * 1000; // 10 minutes
 
+fn fmt_bytes(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 struct PairingSession {
     secret: String,
     expires_at: u64,
@@ -412,7 +424,7 @@ impl Gateway {
         match msg_type {
             "HELLO" => self.handle_hello(peer_id, &msg, send).await,
             "PEER_ROSTER_UPDATE" => self.handle_peer_roster_update(&msg, send).await,
-            "STATE_SUMMARY" => self.handle_state_summary(&msg, send).await,
+            "STATE_SUMMARY" => self.handle_state_summary(peer_id, &msg, send).await,
             "STATE_DELTA" => self.handle_state_delta(peer_id, &msg, send).await,
             "PROGRESS_PUSH" => {
                 let books = msg
@@ -572,7 +584,7 @@ impl Gateway {
             }
         }
 
-        let (device_name, local_file_hashes, peers, missing_known) = {
+        let (device_name, local_file_hashes, peers, missing_known, has_unknown) = {
             let store = self.store.lock().await;
             let hashes = store.local_file_hashes();
             let roster: Vec<WirePeer> = store.state().peers.values().map(WirePeer::from).collect();
@@ -587,7 +599,10 @@ impl Gateway {
                 })
                 .cloned()
                 .collect();
-            (store.device_name().to_string(), hashes, roster, missing)
+            let unknown = peer_hashes
+                .iter()
+                .any(|h| !store.state().books.contains_key(h));
+            (store.device_name().to_string(), hashes, roster, missing, unknown)
         };
 
         Self::reply(
@@ -613,6 +628,15 @@ impl Gateway {
                 gw.download_book_if_needed(Some(&pid), &hash).await;
             });
         }
+
+        // If the peer has book files we don't even have metadata for, pull state from it
+        if has_unknown {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.sync_with_peer(&pid).await;
+            });
+        }
     }
 
     async fn handle_peer_roster_update(self: &Arc<Self>, msg: &Value, send: SendStream) {
@@ -624,26 +648,34 @@ impl Gateway {
         }
     }
 
-    async fn handle_state_summary(&self, msg: &Value, send: SendStream) {
+    async fn handle_state_summary(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
         let peer_digests: HashMap<String, BookDigest> = msg
             .get("digests")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        let (our_digests, deltas) = {
+        let (our_digests, deltas, missing_files) = {
             let store = self.store.lock().await;
             let mut digests = HashMap::new();
             let mut deltas_for_peer = Vec::new();
+            let mut missing = Vec::new();
             for book in store.state().books.values() {
                 if book.content_hash.is_empty() {
                     continue;
                 }
                 digests.insert(book.content_hash.clone(), build_book_digest(book));
-                if peer_needs_book_delta(book, peer_digests.get(&book.content_hash)) {
+                let pd = peer_digests.get(&book.content_hash);
+                if peer_needs_book_delta(book, pd) {
                     deltas_for_peer.push(WireBook::from(book));
                 }
+                if !book.has_file
+                    && !book.hidden_locally
+                    && pd.is_some_and(|d| d.has_file)
+                {
+                    missing.push(book.content_hash.clone());
+                }
             }
-            (digests, deltas_for_peer)
+            (digests, deltas_for_peer, missing)
         };
 
         Self::reply(
@@ -657,6 +689,14 @@ impl Gateway {
             &[],
         )
         .await;
+
+        for hash in missing_files {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.download_book_if_needed(Some(&pid), &hash).await;
+            });
+        }
     }
 
     async fn handle_state_delta(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
@@ -696,7 +736,8 @@ impl Gateway {
 
     async fn handle_get_book(&self, msg: &Value, send: SendStream) {
         let content_hash = msg.get("contentHash").and_then(|v| v.as_str()).unwrap_or("");
-        let (meta, bytes) = {
+        let req_offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let (meta, slice_bytes) = {
             let store = self.store.lock().await;
             let Some(book) = store.state().books.get(content_hash) else {
                 drop(store);
@@ -728,16 +769,18 @@ impl Gateway {
                 .await;
                 return;
             };
+            let offset = if req_offset <= bytes.len() { req_offset } else { 0 };
             let meta = json!({
                 "ok": true,
                 "contentHash": book.content_hash,
                 "fileName": book.file_name,
                 "fileSize": bytes.len(),
+                "offset": offset,
                 "mimeType": book.mime_type,
             });
-            (meta, bytes)
+            (meta, bytes[offset..].to_vec())
         };
-        Self::reply(send, &meta, &bytes).await;
+        Self::reply(send, &meta, &slice_bytes).await;
     }
 
     // -------------------------------------------------------------------------
@@ -1379,23 +1422,42 @@ impl Gateway {
             }
         }
 
+        let part_path = {
+            let store = self.store.lock().await;
+            let Ok(p) = store.book_part_path(content_hash) else {
+                return false;
+            };
+            p
+        };
+
         for peer in ordered {
             let relay = if peer.relay_url.is_empty() {
                 None
             } else {
                 Some(peer.relay_url.as_str())
             };
-            let res = self
-                .send_rpc(
-                    &peer.endpoint_id,
-                    relay,
-                    &json!({ "type": "GET_BOOK", "contentHash": content_hash }).to_string(),
-                    &[],
-                    MAX_BLOB_BYTES,
-                )
-                .await;
 
-            let Ok((resp_header, bytes)) = res else {
+            let existing_len = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
+
+            let Ok(conn) = self.get_or_connect(&peer.endpoint_id, relay).await else {
+                continue;
+            };
+            let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                continue;
+            };
+            let req_header = json!({
+                "type": "GET_BOOK",
+                "contentHash": content_hash,
+                "offset": existing_len,
+            })
+            .to_string();
+            if write_frame(&mut send, &req_header, &[]).await.is_err() {
+                continue;
+            }
+            let Ok((resp_header, resp_len)) = read_header_and_len(&mut recv).await else {
                 continue;
             };
             let Ok(header) = serde_json::from_str::<Value>(&resp_header) else {
@@ -1404,27 +1466,92 @@ impl Gateway {
             if !header.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
+            if resp_len > MAX_BLOB_BYTES {
+                continue;
+            }
 
-            let actual_hash = sha256_hex(&bytes);
-            if actual_hash != content_hash {
-                warn!(
-                    "SHA-256 mismatch for book {content_hash} from {} (got {actual_hash})",
+            let resp_offset = header.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let append = resp_offset > 0 && resp_offset == existing_len;
+
+            let mut file = match tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(append)
+                .truncate(!append)
+                .open(&part_path)
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!("Failed to open part file {}: {e}", part_path.display());
+                    return false;
+                }
+            };
+
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut read_total = 0usize;
+            let mut stream_ok = true;
+            while read_total < resp_len {
+                let to_read = (resp_len - read_total).min(buf.len());
+                match recv.read(&mut buf[..to_read]).await {
+                    Ok(Some(0)) => continue,
+                    Ok(Some(n)) => {
+                        if tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            stream_ok = false;
+                            break;
+                        }
+                        read_total += n;
+                    }
+                    _ => {
+                        stream_ok = false;
+                        break;
+                    }
+                }
+            }
+            let _ = tokio::io::AsyncWriteExt::flush(&mut file).await;
+            drop(file);
+
+            if !stream_ok {
+                info!(
+                    "Partial download saved for {content_hash} ({} bytes so far) from {}",
+                    fmt_bytes(resp_offset + read_total),
                     peer.name
                 );
                 continue;
             }
 
+            let Ok(bytes) = tokio::fs::read(&part_path).await else {
+                continue;
+            };
+            let actual_hash = sha256_hex(&bytes);
+            if actual_hash != content_hash {
+                warn!(
+                    "SHA-256 mismatch for book {content_hash} from {} (got {actual_hash}); discarding partial file",
+                    peer.name
+                );
+                let _ = tokio::fs::remove_file(&part_path).await;
+                continue;
+            }
+
             let mut store = self.store.lock().await;
-            // Re-check that the book wasn't deleted while we were downloading
             let Some(book) = store.state().books.get(content_hash) else {
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return false;
             };
             if book.hidden_locally {
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return false;
             }
 
-            if let Err(e) = store.write_book_file(content_hash, &bytes) {
-                warn!("Failed to write book file {content_hash}: {e}");
+            let final_path = match store.book_path(content_hash) {
+                Ok(p) => p,
+                Err(_) => return false,
+            };
+            if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                warn!("Failed to finalize book file {content_hash}: {e}");
                 return false;
             }
 
@@ -1444,7 +1571,7 @@ impl Gateway {
                 info!(
                     "Downloaded book \"{}\" ({} bytes) from {}",
                     book.title,
-                    bytes.len(),
+                    fmt_bytes(bytes.len()),
                     peer.name
                 );
             }
