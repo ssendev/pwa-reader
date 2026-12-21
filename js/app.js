@@ -317,6 +317,7 @@ class FoliatePWA {
     storagePromptedThisSession = false
     wakeLock = null
     wakeLockRequesting = false
+    fullscreenRequested = false
 
     async init() {
         this.settings = await getSettings()
@@ -2113,6 +2114,7 @@ class FoliatePWA {
 
         this.currentBookId = id
         this.requestWakeLock()
+        this.requestReaderFullscreen()
         this.currentCfi = record.lastCfi || null
         this.lastSavedCfi = record.lastCfi || null
         this.isRestoringLocation = true
@@ -2276,6 +2278,7 @@ class FoliatePWA {
     }
 
     handleReaderClick(viewportX, viewportY) {
+        this.requestReaderFullscreen()
         const ratioY = viewportY / window.innerHeight
         if (ratioY < 0.15 || ratioY > 0.85) {
             this.setToolbarsVisible(!this.toolbarsVisible)
@@ -2595,6 +2598,7 @@ class FoliatePWA {
         this.tocView = null
         this.currentBookId = null
         this.releaseWakeLock()
+        this.exitReaderFullscreen()
         this.lastSavedCfi = null
         this.isRestoringLocation = false
         this.isProgrammaticNavigation = false
@@ -2641,6 +2645,34 @@ class FoliatePWA {
             await sentinel.release()
         } catch (err) {
             console.warn('Wake lock release failed:', err)
+        }
+    }
+
+    shouldUseReaderFullscreen() {
+        return window.matchMedia('(pointer: coarse)').matches
+            || window.matchMedia('(display-mode: fullscreen)').matches
+    }
+
+    async requestReaderFullscreen() {
+        if (!this.currentBookId || !this.shouldUseReaderFullscreen()) return
+        const el = document.documentElement
+        if (!el.requestFullscreen || document.fullscreenElement) return
+        try {
+            await el.requestFullscreen({ navigationUI: 'hide' })
+            this.fullscreenRequested = true
+        } catch {
+            // Requires user gesture or unsupported; will retry on next tap
+        }
+    }
+
+    async exitReaderFullscreen() {
+        if (!this.fullscreenRequested) return
+        this.fullscreenRequested = false
+        if (!document.fullscreenElement || !document.exitFullscreen) return
+        try {
+            await document.exitFullscreen()
+        } catch {
+            // Ignore exit errors
         }
     }
 
