@@ -1,5 +1,6 @@
-const CACHE_NAME = 'foliate-pwa-v181'
+const CACHE_NAME = 'foliate-pwa-v183'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
+const DB_NAME = 'foliate-pwa-db'
 
 const PRECACHE_URLS = [
     './',
@@ -52,6 +53,84 @@ self.addEventListener('activate', event => {
     )
 })
 
+function readBookFromDB(bookId) {
+    return new Promise(resolve => {
+        let req
+        try {
+            req = indexedDB.open(DB_NAME)
+        } catch {
+            return resolve(null)
+        }
+        req.onerror = () => resolve(null)
+        req.onsuccess = () => {
+            const db = req.result
+            if (!db.objectStoreNames.contains('books')) {
+                db.close()
+                return resolve(null)
+            }
+            try {
+                const tx = db.transaction('books', 'readonly')
+                const getReq = tx.objectStore('books').get(bookId)
+                getReq.onsuccess = () => {
+                    db.close()
+                    resolve(getReq.result || null)
+                }
+                getReq.onerror = () => {
+                    db.close()
+                    resolve(null)
+                }
+            } catch {
+                db.close()
+                resolve(null)
+            }
+        }
+    })
+}
+
+function dataUrlToResponse(dataUrl) {
+    const commaIdx = dataUrl.indexOf(',')
+    if (commaIdx === -1) return null
+    const header = dataUrl.slice(5, commaIdx)
+    const isBase64 = header.endsWith(';base64')
+    const mimeType = (isBase64 ? header.slice(0, -7) : header) || 'image/jpeg'
+    const data = dataUrl.slice(commaIdx + 1)
+    let bytes
+    try {
+        if (isBase64) {
+            const binary = atob(data)
+            bytes = new Uint8Array(binary.length)
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        } else {
+            bytes = new TextEncoder().encode(decodeURIComponent(data))
+        }
+    } catch {
+        return null
+    }
+    return new Response(bytes, {
+        headers: {
+            'Content-Type': mimeType,
+            'Cache-Control': 'public, max-age=31536000, immutable',
+        },
+    })
+}
+
+async function serveBookCover(bookId) {
+    const book = await readBookFromDB(bookId)
+    let response = null
+    if (book?.coverDataUrl?.startsWith('data:image/')) {
+        response = dataUrlToResponse(book.coverDataUrl)
+    } else if (book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/')) {
+        response = new Response(book.coverBlob, {
+            headers: {
+                'Content-Type': book.coverBlob.type,
+                'Cache-Control': 'public, max-age=31536000, immutable',
+            },
+        })
+    }
+
+    return response || new Response(null, { status: 404 })
+}
+
 self.addEventListener('fetch', event => {
     if (event.request.method !== 'GET') return
     const url = new URL(event.request.url)
@@ -65,6 +144,13 @@ self.addEventListener('fetch', event => {
                     headers: { 'Content-Type': 'text/css; charset=utf-8' },
                 }))
         )
+        return
+    }
+
+    const coverMatch = url.pathname.match(/\/covers\/([^/]+)$/)
+    if (coverMatch) {
+        const bookId = decodeURIComponent(coverMatch[1])
+        event.respondWith(serveBookCover(bookId))
         return
     }
 

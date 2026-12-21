@@ -1733,6 +1733,20 @@ class FoliatePWA {
         }
     }
 
+    getBookCoverSrc(book) {
+        const hasDataUrl = book?.coverDataUrl?.startsWith('data:image/')
+        const hasBlob = Boolean(book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/'))
+        if (!hasDataUrl && !hasBlob) return null
+        if (navigator.serviceWorker?.controller && book.id) {
+            const ver = book.coverHash || book.coverUpdatedAt || '1'
+            return `./covers/${encodeURIComponent(book.id)}?v=${encodeURIComponent(ver)}`
+        }
+        if (hasDataUrl) return book.coverDataUrl
+        const url = URL.createObjectURL(book.coverBlob)
+        this.coverObjectUrls.push(url)
+        return url
+    }
+
     async renderLibrary() {
         this.coverObjectUrls.forEach(url => URL.revokeObjectURL(url))
         this.coverObjectUrls = []
@@ -1819,11 +1833,9 @@ class FoliatePWA {
             const coverWrap = document.createElement('div')
             coverWrap.className = 'book-cover-wrap'
 
-            const coverSrc = (book.coverDataUrl?.startsWith('data:image/') ? book.coverDataUrl : null)
-                || (book.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/') ? URL.createObjectURL(book.coverBlob) : null)
+            const coverSrc = this.getBookCoverSrc(book)
 
             if (coverSrc) {
-                if (coverSrc.startsWith('blob:')) this.coverObjectUrls.push(coverSrc)
                 const img = document.createElement('img')
                 img.src = coverSrc
                 img.alt = book.title
@@ -2025,17 +2037,18 @@ class FoliatePWA {
         requestAnimationFrame(() => this.updateAppBarLayout())
 
         const drawerCover = $('#drawer-cover')
-        let coverSrc = (record.coverDataUrl?.startsWith('data:image/') ? record.coverDataUrl : null)
-            || (record.coverBlob && record.coverBlob.size > 0 && record.coverBlob.type?.startsWith('image/') ? URL.createObjectURL(record.coverBlob) : null)
+        const coverSrc = this.getBookCoverSrc(record)
         if (!coverSrc && (record.importVersion || 0) < IMPORT_VERSION) {
             extractCoverBlob(book).then(async blob => {
                 const dataUrl = blob ? await blobToDataURL(blob) : null
-                await updateBookProgress(id, { coverDataUrl: dataUrl, importVersion: IMPORT_VERSION })
-                if (dataUrl && this.currentBookId === id) drawerCover.src = dataUrl
+                const coverUpdatedAt = Date.now()
+                const updated = await updateBookProgress(id, { coverDataUrl: dataUrl, coverUpdatedAt, importVersion: IMPORT_VERSION })
+                if (dataUrl && this.currentBookId === id) {
+                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverUpdatedAt })
+                }
             }).catch(() => {})
         }
         if (coverSrc) {
-            if (coverSrc.startsWith('blob:')) this.coverObjectUrls.push(coverSrc)
             drawerCover.src = coverSrc
         } else {
             drawerCover.removeAttribute('src')
@@ -3104,8 +3117,9 @@ class FoliatePWA {
         $('#download-book-size').textContent = book.fileSize ? `Size: ${formatBytes(book.fileSize)}` : ''
 
         const coverImg = $('#download-book-cover')
-        if (book.coverDataUrl?.startsWith('data:image/')) {
-            coverImg.src = book.coverDataUrl
+        const coverSrc = this.getBookCoverSrc(book)
+        if (coverSrc) {
+            coverImg.src = coverSrc
             coverImg.classList.remove('hidden')
         } else {
             coverImg.classList.add('hidden')
