@@ -3161,9 +3161,18 @@ class FoliatePWA {
             return
         }
 
+        // Already hidden/deleted locally (e.g. in "Show deleted" mode): permanently purge local record
+        if (book.hiddenLocally) {
+            if (!confirm(`Permanently delete "${book.title}" from this device?`)) return
+            await deleteBook(book.id)
+            await this.renderLibrary()
+            this.showToast(`Permanently deleted "${book.title}"`)
+            return
+        }
+
         // Not downloaded locally (synced stub): ask whether to propose deleting on all devices
         if (!confirm(`Remove "${book.title}" from your library?`)) return
-        if (hasPeers) {
+        if (hasPeers && !isBookGloballyDeleted(book)) {
             const onAll = confirm(
                 `Also ask your other synced devices to delete "${book.title}"?\n\nOK = Ask all devices to delete\nCancel = Remove on this device only`
             )

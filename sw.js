@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v175'
+const CACHE_NAME = 'foliate-pwa-v177'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 
 const PRECACHE_URLS = [

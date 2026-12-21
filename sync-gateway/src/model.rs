@@ -157,6 +157,8 @@ pub struct BookRecord {
     #[serde(default)]
     pub delete_cancelled_at: u64,
     #[serde(default)]
+    pub delete_acked_by: HashMap<String, u64>,
+    #[serde(default)]
     pub dismissed_delete_proposals: HashMap<String, u64>,
 }
 
@@ -208,6 +210,8 @@ pub struct WireBook {
     #[serde(default)]
     pub delete_cancelled_at: u64,
     #[serde(default)]
+    pub delete_acked_by: HashMap<String, u64>,
+    #[serde(default)]
     pub hidden_locally: bool,
 }
 
@@ -232,6 +236,7 @@ impl From<&BookRecord> for WireBook {
             bookmark_tombstones: b.bookmark_tombstones.clone(),
             delete_proposal: b.delete_proposal.clone(),
             delete_cancelled_at: b.delete_cancelled_at,
+            delete_acked_by: b.delete_acked_by.clone(),
             hidden_locally: b.hidden_locally,
         }
     }
@@ -275,6 +280,8 @@ pub struct BookDigest {
     #[serde(default)]
     pub delete_cancelled_at: u64,
     #[serde(default)]
+    pub delete_ack_count: usize,
+    #[serde(default)]
     pub hidden_locally: bool,
 }
 
@@ -301,6 +308,19 @@ pub fn build_book_digest(book: &BookRecord) -> BookDigest {
             max_bm_ts = ts;
         }
     }
+    let delete_proposed_at = book
+        .delete_proposal
+        .as_ref()
+        .map(|p| p.proposed_at)
+        .unwrap_or(0);
+    let delete_ack_count = if delete_proposed_at > 0 {
+        book.delete_acked_by
+            .values()
+            .filter(|&&ts| ts >= delete_proposed_at)
+            .count()
+    } else {
+        0
+    };
     BookDigest {
         content_hash: book.content_hash.clone(),
         meta_updated_at: book.meta_updated_at,
@@ -312,12 +332,9 @@ pub fn build_book_digest(book: &BookRecord) -> BookDigest {
         bm_count: book.bookmarks.len(),
         tombstone_count: book.bookmark_tombstones.len(),
         max_bm_ts,
-        delete_proposed_at: book
-            .delete_proposal
-            .as_ref()
-            .map(|p| p.proposed_at)
-            .unwrap_or(0),
+        delete_proposed_at,
         delete_cancelled_at: book.delete_cancelled_at,
+        delete_ack_count,
         hidden_locally: book.hidden_locally,
     }
 }
@@ -355,6 +372,16 @@ pub fn peer_needs_book_delta(local: &BookRecord, peer_digest: Option<&BookDigest
     }
     if local.delete_cancelled_at > pd.delete_cancelled_at {
         return true;
+    }
+    if local_del_ts > 0 {
+        let local_ack_count = local
+            .delete_acked_by
+            .values()
+            .filter(|&&ts| ts >= local_del_ts)
+            .count();
+        if local_ack_count > pd.delete_ack_count {
+            return true;
+        }
     }
 
     for (dev_id, st) in &local.device_states {
@@ -491,16 +518,26 @@ pub fn merge_remote_book_state(
             bookmark_tombstones: HashMap::new(),
             delete_proposal: None,
             delete_cancelled_at: 0,
+            delete_acked_by: HashMap::new(),
             dismissed_delete_proposals: HashMap::new(),
         },
     };
 
-    // Brand-new record that already carries a deleteProposal and is hidden -> stay hidden
+    // Brand-new record that already carries a deleteProposal and is hidden -> stay hidden & ack
     if is_new && remote.delete_proposal.is_some() && remote.hidden_locally {
         base.hidden_locally = true;
+        base.delete_acked_by = remote.delete_acked_by.clone();
         if let Some(ref rp) = remote.delete_proposal {
             let key = rp.key();
             base.dismissed_delete_proposals.insert(key, now);
+            base.delete_acked_by
+                .entry(my_device_id.to_string())
+                .and_modify(|ts| {
+                    if rp.proposed_at > *ts {
+                        *ts = rp.proposed_at;
+                    }
+                })
+                .or_insert(rp.proposed_at);
             base.delete_proposal = Some(rp.clone());
         }
         return MergeOutcome {
@@ -578,10 +615,21 @@ pub fn merge_remote_book_state(
         }
     }
 
-    // 5. Delete cancellation & delete proposal handling
+    // 5. Delete cancellation, acks & delete proposal handling
     if remote.delete_cancelled_at > base.delete_cancelled_at {
         base.delete_cancelled_at = remote.delete_cancelled_at;
         changed = true;
+    }
+
+    for (dev_id, &ts) in &remote.delete_acked_by {
+        if dev_id.is_empty() || ts == 0 {
+            continue;
+        }
+        let cur = base.delete_acked_by.get(dev_id).copied().unwrap_or(0);
+        if ts > cur {
+            base.delete_acked_by.insert(dev_id.clone(), ts);
+            changed = true;
+        }
     }
 
     let mut should_delete = false;
@@ -607,6 +655,14 @@ pub fn merge_remote_book_state(
                 base.dismissed_delete_proposals.insert(key, now);
                 should_delete = true;
                 changed = true;
+            }
+            if base.hidden_locally && active_proposal {
+                let my_ack = base.delete_acked_by.get(my_device_id).copied().unwrap_or(0);
+                if rp.proposed_at > my_ack {
+                    base.delete_acked_by
+                        .insert(my_device_id.to_string(), rp.proposed_at);
+                    changed = true;
+                }
             }
         }
     }
@@ -647,6 +703,29 @@ pub fn merge_remote_book_state(
         needs_file,
         should_delete,
     }
+}
+
+pub fn can_purge_deleted_book(
+    book: &BookRecord,
+    active_peer_ids: &[String],
+    my_device_id: &str,
+) -> bool {
+    let Some(ref rp) = book.delete_proposal else {
+        return false;
+    };
+    if rp.proposed_at == 0 || rp.proposed_at <= book.delete_cancelled_at {
+        return false;
+    }
+    if !book.hidden_locally || book.has_file {
+        return false;
+    }
+    let my_ack = book.delete_acked_by.get(my_device_id).copied().unwrap_or(0);
+    if my_ack < rp.proposed_at {
+        return false;
+    }
+    active_peer_ids.iter().all(|id| {
+        book.delete_acked_by.get(id).copied().unwrap_or(0) >= rp.proposed_at
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

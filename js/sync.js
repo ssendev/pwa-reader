@@ -21,6 +21,7 @@ import {
     peerNeedsBookDelta,
     serializeBookForSync,
     deleteProposalKey,
+    canPurgeDeletedBook,
 } from './sync-model.js'
 
 const PAIRING_PREFIX = 'reader-pair:v1:'
@@ -680,6 +681,7 @@ export class SyncManager {
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         // Propagate removal to all other online devices
         this._broadcastPeerRoster().catch(() => {})
+        await this.purgeFullyAckedDeletions()
     }
 
     // -------------------------------------------------------------------------
@@ -867,6 +869,7 @@ export class SyncManager {
 
         if (changed) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            await this.purgeFullyAckedDeletions()
             const allPeers = await getAllPeers()
             const hasOnlineGateway = allPeers.some(p => p.isGateway && this.onlinePeers.has(p.endpointId))
             for (const item of newlyAdded) {
@@ -1199,6 +1202,7 @@ export class SyncManager {
         }
 
         if (libraryChanged) {
+            await this.purgeFullyAckedDeletions()
             this.callbacks.onLibraryChanged?.()
         }
         if (newProposals.length > 0) {
@@ -1486,14 +1490,18 @@ export class SyncManager {
             if (!book) continue
             const dismissed = { ...(book.dismissedDeleteProposals || {}), [p.key]: Date.now() }
             if (selected.has(p.key)) {
-                // User confirmed: also delete here!
+                // User confirmed: also delete here and ack!
+                const acks = { ...(book.deleteAckedBy || {}) }
+                if (this.endpointId) acks[this.endpointId] = p.proposedAt
                 await updateBookProgress(book.id, {
                     fileBlob: null,
                     hasFile: false,
                     coverDataUrl: null,
                     hiddenLocally: true,
+                    deleteAckedBy: acks,
                     dismissedDeleteProposals: dismissed,
                 })
+                await this._pushBookToOnlinePeers(book.id)
             } else {
                 // User chose to keep it on this device
                 await updateBookProgress(book.id, {
@@ -1501,8 +1509,23 @@ export class SyncManager {
                 })
             }
         }
+        await this.purgeFullyAckedDeletions()
         this.callbacks.onLibraryChanged?.()
         this.broadcastAvailableFiles().catch(() => {})
+    }
+
+    async purgeFullyAckedDeletions() {
+        const peers = await getAllPeers()
+        const activePeerIds = peers.map(p => p.endpointId)
+        const books = await getAllBookRecords()
+        let purged = false
+        for (const book of books) {
+            if (canPurgeDeletedBook(book, activePeerIds, this.endpointId)) {
+                await deleteBook(book.id)
+                purged = true
+            }
+        }
+        if (purged) this.callbacks.onLibraryChanged?.()
     }
 
     /**
@@ -1516,12 +1539,15 @@ export class SyncManager {
             proposedAt: Date.now(),
         }
         const key = deleteProposalKey(proposal)
+        const acks = { ...(book.deleteAckedBy || {}) }
+        if (this.endpointId) acks[this.endpointId] = proposal.proposedAt
         await updateBookProgress(book.id, {
             fileBlob: null,
             hasFile: false,
             coverDataUrl: null,
             hiddenLocally: true,
             deleteProposal: proposal,
+            deleteAckedBy: acks,
             dismissedDeleteProposals: { ...(book.dismissedDeleteProposals || {}), [key]: Date.now() },
         })
         this.notifyLocalBookChanged(book.id, { immediate: true })

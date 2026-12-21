@@ -16,8 +16,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::model::{
-    BookDigest, PeerRecord, WireBook, WirePeer, build_book_digest, constant_time_eq,
-    encode_pairing_code, merge_remote_book_state, now_ms, parse_pairing_code,
+    BookDigest, PeerRecord, WireBook, WirePeer, build_book_digest, can_purge_deleted_book,
+    constant_time_eq, encode_pairing_code, merge_remote_book_state, now_ms, parse_pairing_code,
     peer_needs_book_delta, sha256_hex,
 };
 use crate::storage::Store;
@@ -855,6 +855,8 @@ impl Gateway {
             info!("Removed peer from roster: {peer_id}");
         }
 
+        self.purge_fully_acked_deletions().await;
+
         for peer_id in newly_added {
             info!("Discovered new peer via roster: {peer_id}");
             let gw = Arc::clone(self);
@@ -1206,6 +1208,8 @@ impl Gateway {
                 .await;
         }
 
+        self.purge_fully_acked_deletions().await;
+
         // Auto-fetch missing/updated covers
         for content_hash in covers_to_fetch {
             let gw = Arc::clone(self);
@@ -1223,6 +1227,37 @@ impl Gateway {
                 gw.download_book_if_needed(Some(&pid), &content_hash).await;
             });
         }
+    }
+
+    async fn purge_fully_acked_deletions(&self) {
+        let mut store = self.store.lock().await;
+        let active_peer_ids: Vec<String> = store
+            .state()
+            .peers
+            .values()
+            .filter(|p| p.is_active())
+            .map(|p| p.endpoint_id.clone())
+            .collect();
+
+        let to_purge: Vec<(String, String)> = store
+            .state()
+            .books
+            .values()
+            .filter(|b| can_purge_deleted_book(b, &active_peer_ids, &self.endpoint_id))
+            .map(|b| (b.content_hash.clone(), b.title.clone()))
+            .collect();
+
+        if to_purge.is_empty() {
+            return;
+        }
+
+        for (hash, title) in &to_purge {
+            let _ = store.delete_book_file(hash);
+            let _ = store.delete_cover_file(hash);
+            store.state_mut().books.remove(hash);
+            info!("Purged fully-acked deleted book \"{title}\" ({hash})");
+        }
+        let _ = store.save_state();
     }
 
     async fn forward_deltas_to_other_peers(

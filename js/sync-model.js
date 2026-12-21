@@ -233,6 +233,16 @@ export function isBookGloballyDeleted(book) {
     return proposedAt > 0 && proposedAt > cancelledAt
 }
 
+export function canPurgeDeletedBook(book, activePeerIds, myDeviceId) {
+    if (!isBookGloballyDeleted(book)) return false
+    if (!book.hiddenLocally || book.hasFile) return false
+    const proposedAt = book.deleteProposal.proposedAt
+    const acks = book.deleteAckedBy || {}
+    const requiredIds = myDeviceId ? [myDeviceId, ...activePeerIds] : [...activePeerIds]
+    if (!requiredIds.length) return false
+    return requiredIds.every(id => (acks[id] || 0) >= proposedAt)
+}
+
 export function deleteProposalKey(proposal) {
     if (!proposal) return ''
     return `${proposal.deviceId}:${proposal.proposedAt}`
@@ -433,11 +443,21 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         }
     }
 
-    // 7. Delete cancellation & delete proposal handling
+    // 7. Delete cancellation, acks & delete proposal handling
     if ((remoteBook.deleteCancelledAt || 0) > (base.deleteCancelledAt || 0)) {
         base.deleteCancelledAt = remoteBook.deleteCancelledAt
         changed = true
     }
+
+    const mergedAcks = { ...(base.deleteAckedBy || {}) }
+    for (const [devId, ts] of Object.entries(remoteBook.deleteAckedBy || {})) {
+        if (!devId || !ts) continue
+        if ((mergedAcks[devId] || 0) < ts) {
+            mergedAcks[devId] = ts
+            changed = true
+        }
+    }
+    base.deleteAckedBy = mergedAcks
 
     let incomingDeleteProposal = null
     const rp = remoteBook.deleteProposal
@@ -449,6 +469,10 @@ export function mergeRemoteBookState(localBook, remoteBook, {
         const key = deleteProposalKey(rp)
         const alreadyHandled = Boolean(base.dismissedDeleteProposals?.[key])
         const activeProposal = rp.proposedAt > (base.deleteCancelledAt || 0)
+        if (base.hiddenLocally && activeProposal && myDeviceId && (base.deleteAckedBy[myDeviceId] || 0) < rp.proposedAt) {
+            base.deleteAckedBy[myDeviceId] = rp.proposedAt
+            changed = true
+        }
         if (!isNew && !base.hiddenLocally && activeProposal && rp.deviceId !== myDeviceId && !alreadyHandled) {
             incomingDeleteProposal = {
                 contentHash: base.contentHash,
@@ -488,6 +512,10 @@ export function buildBookDigest(book) {
     for (const ts of Object.values(book.bookmarkTombstones || {})) {
         if ((ts || 0) > maxBmTs) maxBmTs = ts
     }
+    const deleteProposedAt = book.deleteProposal?.proposedAt || 0
+    const deleteAckCount = deleteProposedAt > 0
+        ? Object.values(book.deleteAckedBy || {}).filter(ts => ts >= deleteProposedAt).length
+        : 0
     return {
         contentHash: book.contentHash,
         metaUpdatedAt: book.metaUpdatedAt || 0,
@@ -499,8 +527,9 @@ export function buildBookDigest(book) {
         bmCount: (book.bookmarks || []).length,
         tombstoneCount: Object.keys(book.bookmarkTombstones || {}).length,
         maxBmTs,
-        deleteProposedAt: book.deleteProposal?.proposedAt || 0,
+        deleteProposedAt,
         deleteCancelledAt: book.deleteCancelledAt || 0,
+        deleteAckCount,
         hiddenLocally: Boolean(book.hiddenLocally),
     }
 }
@@ -522,6 +551,11 @@ export function peerNeedsBookDelta(localBook, peerDigest) {
         && (localBook.coverUpdatedAt || 0) >= (peerDigest.coverUpdatedAt || 0)) return true
     if ((localBook.deleteProposal?.proposedAt || 0) > (peerDigest.deleteProposedAt || 0)) return true
     if ((localBook.deleteCancelledAt || 0) > (peerDigest.deleteCancelledAt || 0)) return true
+    const localDelTs = localBook.deleteProposal?.proposedAt || 0
+    if (localDelTs > 0) {
+        const localAckCount = Object.values(localBook.deleteAckedBy || {}).filter(ts => ts >= localDelTs).length
+        if (localAckCount > (peerDigest.deleteAckCount || 0)) return true
+    }
 
     for (const [devId, st] of Object.entries(localBook.deviceStates || {})) {
         const pd = peerDigest.deviceSeqs?.[devId]
@@ -565,6 +599,7 @@ export function serializeBookForSync(book) {
         bookmarkTombstones: book.bookmarkTombstones || {},
         deleteProposal: book.deleteProposal || null,
         deleteCancelledAt: book.deleteCancelledAt || 0,
+        deleteAckedBy: book.deleteAckedBy || {},
         hiddenLocally: Boolean(book.hiddenLocally),
     }
 }
