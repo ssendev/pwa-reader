@@ -2294,12 +2294,6 @@ class FoliatePWA {
                 this.openDrawer()
                 return
             }
-
-            // Horizontal swipe in paginated mode
-            if (this.settings.flow === 'paginated' && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3 && dt < 500) {
-                if (dx < 0) this.view.goRight()
-                else this.view.goLeft()
-            }
         }, { passive: true })
 
         doc.addEventListener('click', e => {
