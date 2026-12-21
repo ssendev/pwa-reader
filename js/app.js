@@ -1210,8 +1210,11 @@ class FoliatePWA {
         window.addEventListener('hashchange', () => this.syncFromHash())
         window.addEventListener('resize', () => {
             this.updateAppBarLayout()
+            const absorbed = this.updateReaderHeightLock()
+            if (!absorbed) this.applyRendererLayout()
+        })
+        window.visualViewport?.addEventListener('resize', () => {
             this.updateReaderHeightLock()
-            this.applyRendererLayout()
         })
 
         // Show native tooltip only when text is actually truncated with ellipsis
@@ -1717,8 +1720,11 @@ class FoliatePWA {
 
         const container = $('#reader-container')
         if (container) {
-            container.style.paddingTop = `${Math.round(window.innerHeight * top / 100)}px`
-            container.style.paddingBottom = `${Math.round(window.innerHeight * bottom / 100)}px`
+            const refHeight = (this.settings?.lockReaderHeight && this.lockedReaderHeight)
+                ? this.lockedReaderHeight
+                : window.innerHeight
+            container.style.paddingTop = `${Math.round(refHeight * top / 100)}px`
+            container.style.paddingBottom = `${Math.round(refHeight * bottom / 100)}px`
             container.style.paddingLeft = `${padLeft}%`
             container.style.paddingRight = `${padRight}%`
         }
@@ -2712,14 +2718,15 @@ class FoliatePWA {
 
     updateReaderHeightLock() {
         const container = $('#reader-container')
-        if (!container) return
+        if (!container) return false
         if (!this.currentBookId || !this.settings?.lockReaderHeight) {
             this.clearReaderHeightLock()
-            return
+            return false
         }
         const w = window.innerWidth
         const h = window.innerHeight
-        if (!this.lockedReaderHeight || this.lockedReaderWidth !== w || h > this.lockedReaderHeight) {
+        const changedLock = !this.lockedReaderHeight || this.lockedReaderWidth !== w || h > this.lockedReaderHeight
+        if (changedLock) {
             this.lockedReaderWidth = w
             this.lockedReaderHeight = h
         }
@@ -2729,16 +2736,19 @@ class FoliatePWA {
             container.style.minHeight = `${this.lockedReaderHeight}px`
             container.style.bottom = 'auto'
             container.style.transform = `translateY(-${shrink}px)`
+            return !changedLock
         } else if (shrink > 120) {
             container.style.height = ''
             container.style.minHeight = ''
             container.style.bottom = ''
             container.style.transform = ''
+            return false
         } else {
             container.style.height = `${this.lockedReaderHeight}px`
             container.style.minHeight = `${this.lockedReaderHeight}px`
             container.style.bottom = 'auto'
             container.style.transform = ''
+            return !changedLock
         }
     }
 
