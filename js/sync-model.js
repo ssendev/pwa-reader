@@ -73,7 +73,29 @@ export function ensureBookSyncFields(book, { deviceId, deviceName }) {
     let activeHlc = book.activeHlc || null
     let activeSource = book.activeSource || null
 
-    if (deviceId && book.lastCfi && !deviceStates[deviceId]) {
+    if (deviceId && deviceId !== 'local' && deviceStates.local && !deviceStates[deviceId]) {
+        const prevLocal = deviceStates.local
+        delete deviceStates.local
+        deviceStates[deviceId] = {
+            ...prevLocal,
+            deviceId,
+            deviceName: deviceName || prevLocal.deviceName || 'This device',
+            hlc: prevLocal.hlc ? { ...prevLocal.hlc, node: deviceId } : prevLocal.hlc,
+        }
+        if (activeSource?.type === 'local' && activeSource.deviceId === 'local') {
+            activeSource = { ...activeSource, deviceId, deviceName: deviceStates[deviceId].deviceName }
+        }
+    }
+
+    const isLegacyLocalPosition = Boolean(
+        deviceId
+        && book.lastCfi
+        && !deviceStates[deviceId]
+        && book.activeSource?.type !== 'synced'
+        && Object.keys(deviceStates).length === 0
+    )
+
+    if (isLegacyLocalPosition) {
         const ts = book.lastOpenedAt || book.addedAt || Date.now()
         const hlc = { wall: ts, counter: 0, node: deviceId }
         deviceStates[deviceId] = {

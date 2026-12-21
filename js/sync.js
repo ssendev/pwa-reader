@@ -510,7 +510,9 @@ export class SyncManager {
                 }
             }
 
-            if (this.endpointId && book.lastCfi && !book.deviceStates?.[this.endpointId]) {
+            const hasOnlyLegacyLocalState = book.activeSource?.type !== 'synced'
+                && (Object.keys(book.deviceStates || {}).length === 0 || Boolean(book.deviceStates?.local))
+            if (this.endpointId && book.lastCfi && !book.deviceStates?.[this.endpointId] && hasOnlyLegacyLocalState) {
                 const seeded = ensureBookSyncFields({ ...book, ...updates }, {
                     deviceId: this.endpointId,
                     deviceName: this.deviceName,
