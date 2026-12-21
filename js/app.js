@@ -318,6 +318,8 @@ class FoliatePWA {
     wakeLock = null
     wakeLockRequesting = false
     fullscreenRequested = false
+    lockedReaderHeight = 0
+    lockedReaderWidth = 0
 
     async init() {
         this.settings = await getSettings()
@@ -991,6 +993,13 @@ class FoliatePWA {
             }
         })
 
+        $('#lock-height-picker').addEventListener('click', async e => {
+            const btn = e.target.closest('[data-lock-height]')
+            if (!btn) return
+            await this.updateSettings({ lockReaderHeight: btn.dataset.lockHeight === 'true' })
+            this.updateReaderHeightLock()
+        })
+
         $('#storage-prompt-picker').addEventListener('click', async e => {
             const btn = e.target.closest('[data-storage-prompt]')
             if (!btn) return
@@ -1201,6 +1210,7 @@ class FoliatePWA {
         window.addEventListener('hashchange', () => this.syncFromHash())
         window.addEventListener('resize', () => {
             this.updateAppBarLayout()
+            this.updateReaderHeightLock()
             this.applyRendererLayout()
         })
 
@@ -1572,6 +1582,9 @@ class FoliatePWA {
         const fsMode = this.settings.fullscreenMode || 'off'
         document.querySelectorAll('#fullscreen-mode-picker [data-fullscreen-mode]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.fullscreenMode === fsMode)
+        })
+        document.querySelectorAll('#lock-height-picker [data-lock-height]').forEach(btn => {
+            btn.classList.toggle('active', (btn.dataset.lockHeight === 'true') === Boolean(this.settings.lockReaderHeight))
         })
         const askStorage = this.settings.askPersistentStorage !== false
         document.querySelectorAll('#storage-prompt-picker [data-storage-prompt]').forEach(btn => {
@@ -2130,6 +2143,9 @@ class FoliatePWA {
         this.currentBookId = id
         this.requestWakeLock()
         this.requestReaderFullscreen()
+        this.lockedReaderHeight = 0
+        this.lockedReaderWidth = 0
+        this.updateReaderHeightLock()
         this.currentCfi = record.lastCfi || null
         this.lastSavedCfi = record.lastCfi || null
         this.isRestoringLocation = true
@@ -2614,6 +2630,7 @@ class FoliatePWA {
         this.currentBookId = null
         this.releaseWakeLock()
         this.exitReaderFullscreen()
+        this.clearReaderHeightLock()
         this.lastSavedCfi = null
         this.isRestoringLocation = false
         this.isProgrammaticNavigation = false
@@ -2691,6 +2708,49 @@ class FoliatePWA {
         } catch {
             // Ignore exit errors
         }
+    }
+
+    updateReaderHeightLock() {
+        const container = $('#reader-container')
+        if (!container) return
+        if (!this.currentBookId || !this.settings?.lockReaderHeight) {
+            this.clearReaderHeightLock()
+            return
+        }
+        const w = window.innerWidth
+        const h = window.innerHeight
+        if (!this.lockedReaderHeight || this.lockedReaderWidth !== w || h > this.lockedReaderHeight) {
+            this.lockedReaderWidth = w
+            this.lockedReaderHeight = h
+        }
+        const shrink = this.lockedReaderHeight - h
+        if (shrink > 0 && shrink <= 120) {
+            container.style.height = `${this.lockedReaderHeight}px`
+            container.style.minHeight = `${this.lockedReaderHeight}px`
+            container.style.bottom = 'auto'
+            container.style.transform = `translateY(-${shrink}px)`
+        } else if (shrink > 120) {
+            container.style.height = ''
+            container.style.minHeight = ''
+            container.style.bottom = ''
+            container.style.transform = ''
+        } else {
+            container.style.height = `${this.lockedReaderHeight}px`
+            container.style.minHeight = `${this.lockedReaderHeight}px`
+            container.style.bottom = 'auto'
+            container.style.transform = ''
+        }
+    }
+
+    clearReaderHeightLock() {
+        this.lockedReaderHeight = 0
+        this.lockedReaderWidth = 0
+        const container = $('#reader-container')
+        if (!container) return
+        container.style.height = ''
+        container.style.minHeight = ''
+        container.style.bottom = ''
+        container.style.transform = ''
     }
 
     // -------------------------------------------------------------------------

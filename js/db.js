@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS = {
     maxPositionHistory: 10, // null = unlimited
     menuSide: 'left', // left | right
     fullscreenMode: 'off', // off | touch | on
+    lockReaderHeight: false,
 }
 
 export const DEFAULT_SYNC_SETTINGS = {
