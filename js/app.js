@@ -1104,13 +1104,13 @@ class FoliatePWA {
             if (!book) return
             this.openDownloadDialog(book)
         })
-        $('#ctx-delete-status-btn').addEventListener('click', async () => {
+        $('#ctx-delete-status-btn')?.addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
             if (!book) return
             await this.showDeleteStatus(book)
         })
-        $('#ctx-undelete-btn').addEventListener('click', async () => {
+        $('#ctx-undelete-btn')?.addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
             if (!book) return
@@ -1127,13 +1127,13 @@ class FoliatePWA {
         document.addEventListener('click', e => {
             if (!e.target.closest('#book-context-menu')) this.closeContextMenu()
         })
-        $('#sync-show-deleted-btn').addEventListener('click', async () => {
+        $('#sync-show-deleted-btn')?.addEventListener('click', async () => {
             this.showDeletedBooks = true
             this.closeSyncDialog()
             if (this.currentBookId) this.closeReader()
             await this.renderLibrary()
         })
-        $('#hide-deleted-btn').addEventListener('click', async () => {
+        $('#hide-deleted-btn')?.addEventListener('click', async () => {
             this.showDeletedBooks = false
             await this.renderLibrary()
         })
@@ -1205,9 +1205,9 @@ class FoliatePWA {
         const isRemoteOnly = book.hasFile === false || !book.fileBlob
         const isGloballyDeleted = isBookGloballyDeleted(book)
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
-        $('#ctx-download-btn').classList.toggle('hidden', !isRemoteOnly)
-        $('#ctx-delete-status-btn').classList.toggle('hidden', !isGloballyDeleted)
-        $('#ctx-undelete-btn').classList.toggle('hidden', !book.hiddenLocally && !isGloballyDeleted)
+        $('#ctx-download-btn')?.classList.toggle('hidden', !isRemoteOnly)
+        $('#ctx-delete-status-btn')?.classList.toggle('hidden', !isGloballyDeleted)
+        $('#ctx-undelete-btn')?.classList.toggle('hidden', !book.hiddenLocally && !isGloballyDeleted)
         $('#ctx-remove-btn').textContent = isRemoteOnly
             ? 'Remove from library'
             : (this.sync?.isEnabled ? 'Remove local copy' : 'Remove from library')
