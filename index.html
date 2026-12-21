@@ -2,6 +2,7 @@
 <html lang="en" data-theme="sepia">
 <head>
     <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#2e7d32">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -10,29 +11,7 @@
     <link rel="manifest" href="./manifest.webmanifest">
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="./icons/icon-192.png">
-    <script>
-        try {
-            var b = JSON.parse(localStorage.getItem('foliate-ui-boot') || 'null');
-            if (b) {
-                var r = document.documentElement;
-                if (b.theme) r.dataset.theme = b.theme;
-                if (b.vars) {
-                    for (var k in b.vars) r.style.setProperty(k, b.vars[k]);
-                }
-                if (b.uiFontSize) r.style.fontSize = b.uiFontSize + 'px';
-                if (b.hasCustomFont) {
-                    var l = document.createElement('link');
-                    l.rel = 'stylesheet';
-                    l.href = './custom-font.css';
-                    document.head.appendChild(l);
-                }
-                if (b.themeColor) {
-                    var m = document.querySelector('meta[name="theme-color"]');
-                    if (m) m.setAttribute('content', b.themeColor);
-                }
-            }
-        } catch (e) {}
-    </script>
+    <script src="./js/boot.js"></script>
     <link rel="stylesheet" href="./css/style.css">
 </head>
 <body>
@@ -68,23 +47,7 @@
                 </button>
             </div>
         </header>
-        <script>
-            try {
-                var b = JSON.parse(localStorage.getItem('foliate-ui-boot') || 'null');
-                if (b && b.showSync) {
-                    var sb = document.getElementById('library-sync-btn');
-                    if (sb) sb.classList.remove('hidden');
-                }
-                var ab = document.querySelector('.app-bar');
-                if (ab && ab.clientWidth) {
-                    if (ab.scrollWidth > ab.clientWidth) ab.classList.add('compact-add');
-                    if (ab.scrollWidth > ab.clientWidth) {
-                        ab.classList.add('compact-brand');
-                        if (ab.scrollWidth > ab.clientWidth) ab.classList.remove('compact-brand');
-                    }
-                }
-            } catch (e) {}
-        </script>
+        <script src="./js/boot-header.js"></script>
 
         <main id="library-main">
             <div id="deleted-filter-banner" class="deleted-filter-banner hidden">

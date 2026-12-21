@@ -1,12 +1,15 @@
-const CACHE_NAME = 'foliate-pwa-v185'
+const CACHE_NAME = 'foliate-pwa-v187'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 const DB_NAME = 'foliate-pwa-db'
+const CSP_HEADER = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"
 
 const PRECACHE_URLS = [
     './',
     './index.html',
     './manifest.webmanifest',
     './css/style.css',
+    './js/boot.js',
+    './js/boot-header.js',
     './js/db.js',
     './js/app.js',
     './js/sync.js',
@@ -131,6 +134,20 @@ async function serveBookCover(bookId) {
     return response || new Response(null, { status: 404 })
 }
 
+function withSecurityHeaders(request, response) {
+    if (!response || response.type === 'opaque') return response
+    const isHtml = request.mode === 'navigate'
+        || (response.headers.get('content-type') || '').includes('text/html')
+    if (!isHtml) return response
+    const headers = new Headers(response.headers)
+    headers.set('Content-Security-Policy', CSP_HEADER)
+    return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+    })
+}
+
 self.addEventListener('fetch', event => {
     if (event.request.method !== 'GET') return
     const url = new URL(event.request.url)
@@ -156,13 +173,13 @@ self.addEventListener('fetch', event => {
 
     event.respondWith(
         caches.match(event.request).then(cached => {
-            if (cached) return cached
+            if (cached) return withSecurityHeaders(event.request, cached)
             return fetch(event.request).then(response => {
                 if (response && response.status === 200 && response.type === 'basic') {
                     const copy = response.clone()
                     caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy))
                 }
-                return response
+                return withSecurityHeaders(event.request, response)
             })
         })
     )
