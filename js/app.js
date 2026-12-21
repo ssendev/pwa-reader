@@ -315,6 +315,8 @@ class FoliatePWA {
     isDownloadingBook = false
     storagePersisted = false
     storagePromptedThisSession = false
+    wakeLock = null
+    wakeLockRequesting = false
 
     async init() {
         this.settings = await getSettings()
@@ -1179,6 +1181,11 @@ class FoliatePWA {
         $('#library-main').addEventListener('scroll', () => this.closeContextMenu(), { passive: true })
 
         document.addEventListener('keydown', e => this.handleKeydown(e))
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && this.currentBookId) {
+                this.requestWakeLock()
+            }
+        })
         window.addEventListener('hashchange', () => this.syncFromHash())
         window.addEventListener('resize', () => {
             this.updateAppBarLayout()
@@ -2105,6 +2112,7 @@ class FoliatePWA {
         }
 
         this.currentBookId = id
+        this.requestWakeLock()
         this.currentCfi = record.lastCfi || null
         this.lastSavedCfi = record.lastCfi || null
         this.isRestoringLocation = true
@@ -2586,6 +2594,7 @@ class FoliatePWA {
         this.view = null
         this.tocView = null
         this.currentBookId = null
+        this.releaseWakeLock()
         this.lastSavedCfi = null
         this.isRestoringLocation = false
         this.isProgrammaticNavigation = false
@@ -2599,6 +2608,40 @@ class FoliatePWA {
             history.pushState(null, '', location.pathname + location.search)
         }
         await this.renderLibrary()
+    }
+
+    async requestWakeLock() {
+        if (!('wakeLock' in navigator)) return
+        if (!this.currentBookId || document.visibilityState !== 'visible') return
+        if (this.wakeLock && !this.wakeLock.released) return
+        if (this.wakeLockRequesting) return
+        this.wakeLockRequesting = true
+        try {
+            const sentinel = await navigator.wakeLock.request('screen')
+            if (!this.currentBookId || document.visibilityState !== 'visible') {
+                await sentinel.release().catch(() => {})
+                return
+            }
+            this.wakeLock = sentinel
+            sentinel.addEventListener('release', () => {
+                if (this.wakeLock === sentinel) this.wakeLock = null
+            })
+        } catch (err) {
+            console.warn('Wake lock request failed:', err)
+        } finally {
+            this.wakeLockRequesting = false
+        }
+    }
+
+    async releaseWakeLock() {
+        const sentinel = this.wakeLock
+        this.wakeLock = null
+        if (!sentinel || sentinel.released) return
+        try {
+            await sentinel.release()
+        } catch (err) {
+            console.warn('Wake lock release failed:', err)
+        }
     }
 
     // -------------------------------------------------------------------------
