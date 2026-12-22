@@ -44,17 +44,71 @@ function formatSyncPercent(fraction, locationLabel = '') {
     return syncPercentFormatters[digits].format(fraction || 0)
 }
 
-function formatRelativePositionDelta(targetFraction, baseFraction, locationLabel = '') {
-    const diff = (targetFraction || 0) - (baseFraction || 0)
-    if (Math.abs(diff) < 0.0005) return 'Same spot'
+function buildRelativeDeltaLabels(entries, baseFraction, locationLabel = '') {
     const match = typeof locationLabel === 'string' && locationLabel.match(/\/\s*(\d+)/)
     const total = match ? parseInt(match[1], 10) : 0
-    if (total > 0) {
-        const delta = Math.round(Math.abs(diff) * total)
-        if (delta === 0) return diff > 0 ? 'Just ahead' : 'Just behind'
-        return diff > 0 ? `+${delta} ahead` : `−${delta} behind`
+    const EPS = 1e-7
+    const result = new Map()
+
+    if (total <= 0) {
+        for (const e of entries) {
+            const diff = (e.fraction || 0) - (baseFraction || 0)
+            if (Math.abs(diff) < EPS) result.set(e.key, 'Same spot')
+            else result.set(e.key, diff > 0 ? 'Ahead' : 'Behind')
+        }
+        return result
     }
-    return diff > 0 ? 'Ahead' : 'Behind'
+
+    const items = [
+        { key: '__cur__', fraction: baseFraction || 0, raw: 0, digits: 0, isCur: true },
+        ...entries.map(e => ({
+            key: e.key,
+            fraction: e.fraction || 0,
+            raw: ((e.fraction || 0) - (baseFraction || 0)) * total,
+            digits: 0,
+            isCur: false,
+        })),
+    ]
+
+    const formatKey = (raw, digits) => {
+        const s = raw.toFixed(digits)
+        return Number(s) === 0 ? '0' : s
+    }
+
+    for (let d = 0; d < 4; d++) {
+        const groups = new Map()
+        for (const it of items) {
+            const k = formatKey(it.raw, it.isCur ? d : it.digits)
+            if (!groups.has(k)) groups.set(k, [])
+            groups.get(k).push(it)
+        }
+        let bumped = false
+        for (const group of groups.values()) {
+            if (group.length < 2) continue
+            const base = group[0].fraction
+            const hasDistinct = group.some(it => Math.abs(it.fraction - base) >= EPS)
+            if (hasDistinct) {
+                for (const it of group) {
+                    if (!it.isCur && it.digits <= d) {
+                        it.digits = d + 1
+                        bumped = true
+                    }
+                }
+            }
+        }
+        if (!bumped) break
+    }
+
+    for (const it of items) {
+        if (it.isCur) continue
+        if (Math.abs(it.fraction - (baseFraction || 0)) < EPS) {
+            result.set(it.key, 'Same spot')
+        } else {
+            const val = Math.abs(it.raw).toFixed(it.digits)
+            result.set(it.key, it.raw > 0 ? `+${val} ahead` : `−${val} behind`)
+        }
+    }
+    return result
 }
 const IMPORT_VERSION = 3
 
@@ -3743,6 +3797,12 @@ class FoliatePWA {
             devSec.innerHTML += '<div class="drawer-empty">No device history yet.</div>'
         } else {
             const colorMap = getDeviceColorMap(book.deviceStates)
+            const devLocLabel = states.find(s => s.locationLabel)?.locationLabel || locLabel
+            const deltaMap = buildRelativeDeltaLabels(
+                states.map(s => ({ key: s.deviceId, fraction: s.fraction || 0 })),
+                curFrac,
+                devLocLabel,
+            )
 
             // Relative-only mini timeline spanning earliest -> furthest device
             if (states.length >= 2) {
@@ -3750,7 +3810,7 @@ class FoliatePWA {
                 const minFrac = Math.min(...fracs)
                 const maxFrac = Math.max(...fracs)
                 const span = maxFrac - minFrac
-                if (span > 0.0005) {
+                if (span > 1e-7) {
                     const timeline = document.createElement('div')
                     timeline.className = 'positions-timeline'
                     timeline.innerHTML = `
@@ -3765,9 +3825,7 @@ class FoliatePWA {
                         const pct = ((st.fraction || 0) - minFrac) / span * 100
                         const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                         const isMe = st.deviceId === myId
-                        const delta = isMe
-                            ? 'Here'
-                            : formatRelativePositionDelta(st.fraction, curFrac, st.locationLabel || locLabel)
+                        const delta = isMe ? 'Here' : (deltaMap.get(st.deviceId) || 'Same spot')
                         const dot = document.createElement('span')
                         dot.className = `positions-timeline-dot${isMe ? ' is-me' : ''}`
                         dot.style.left = `${pct}%`
@@ -3785,9 +3843,7 @@ class FoliatePWA {
                 card.className = 'position-card clickable'
                 const isMe = st.deviceId === myId
                 const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
-                const delta = isMe
-                    ? 'Here'
-                    : formatRelativePositionDelta(st.fraction, curFrac, st.locationLabel || locLabel)
+                const delta = isMe ? 'Here' : (deltaMap.get(st.deviceId) || 'Same spot')
                 const sub = [st.chapter || '', formatRelativeTime(st.updatedAt)]
                     .filter(Boolean).join(' · ')
                 const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
@@ -3804,8 +3860,8 @@ class FoliatePWA {
                 badge.textContent = delta
                 if (!isMe) {
                     const diff = (st.fraction || 0) - curFrac
-                    if (diff > 0.0005) badge.classList.add('ahead')
-                    else if (diff < -0.0005) badge.classList.add('behind')
+                    if (diff > 1e-7) badge.classList.add('ahead')
+                    else if (diff < -1e-7) badge.classList.add('behind')
                 }
                 card.querySelector('.position-card-sub').textContent = sub
                 card.addEventListener('click', async () => {
@@ -3839,10 +3895,17 @@ class FoliatePWA {
             headingRow.append(heading, clearBtn)
             histSec.append(headingRow)
 
+            const histLocLabel = history.find(s => s.locationLabel)?.locationLabel || locLabel
+            const histDeltaMap = buildRelativeDeltaLabels(
+                history.map((snap, idx) => ({ key: idx, fraction: snap.fraction || 0 })),
+                curFrac,
+                histLocLabel,
+            )
+
             history.forEach((snap, idx) => {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
-                const delta = formatRelativePositionDelta(snap.fraction, curFrac, snap.locationLabel || locLabel)
+                const delta = histDeltaMap.get(idx) || 'Same spot'
                 const byDev = snap.replacedBy?.deviceName || 'another device'
                 card.innerHTML = `
                     <div class="position-card-top">
