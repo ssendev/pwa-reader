@@ -146,6 +146,7 @@
 
     <!-- Dimming overlay for drawer/sheet -->
     <div id="overlay" class="overlay" aria-hidden="true"></div>
+    <div id="middle-zone-preview" class="middle-zone-preview" aria-hidden="true"></div>
 
     <!-- TOC Sidebar Drawer -->
     <aside id="toc-drawer" class="drawer" aria-label="Table of contents">
@@ -389,6 +390,15 @@
                     <button id="mh-dec" aria-label="Decrease max height">-</button>
                     <input id="mh-val" class="stepper-input" type="number" min="200" max="8000" step="40" placeholder="1440" aria-label="Max height">
                     <button id="mh-inc" aria-label="Increase max height">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row" id="middle-zone-setting">
+                <label for="middle-zone-val">Middle Zone Max Width (em)</label>
+                <div class="stepper">
+                    <button id="middle-zone-dec" aria-label="Decrease middle touch zone max width">-</button>
+                    <input id="middle-zone-val" class="stepper-input" type="number" min="0" max="100" step="1" placeholder="10" aria-label="Middle touch zone max width">
+                    <button id="middle-zone-inc" aria-label="Increase middle touch zone max width">+</button>
                 </div>
             </div>
 

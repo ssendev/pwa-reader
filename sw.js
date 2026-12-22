@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v206'
+const CACHE_NAME = 'foliate-pwa-v214'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 const DB_NAME = 'foliate-pwa-db'
 const CSP_HEADER = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"
@@ -41,7 +41,11 @@ const PRECACHE_URLS = [
 self.addEventListener('install', event => {
     event.waitUntil(
         caches.open(CACHE_NAME)
-            .then(cache => cache.addAll(PRECACHE_URLS))
+            .then(cache => Promise.all(
+                PRECACHE_URLS.map(url =>
+                    fetch(url, { cache: 'reload' }).then(res => cache.put(url, res))
+                )
+            ))
             .then(() => self.skipWaiting())
     )
 })

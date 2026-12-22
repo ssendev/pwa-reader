@@ -739,6 +739,12 @@ class FoliatePWA {
         $('#mh-inc').addEventListener('click', () =>
             this.updateSettings({ maxHeight: Math.min(8000, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) + 40) }))
 
+        $('#middle-zone-dec').addEventListener('click', () =>
+            this.updateSettings({ middleZoneMaxWidth: Math.max(0, (this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) - 1) }))
+        bindStepperInput('#middle-zone-val', 'middleZoneMaxWidth', 0, 100)
+        $('#middle-zone-inc').addEventListener('click', () =>
+            this.updateSettings({ middleZoneMaxWidth: Math.min(100, (this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) + 1) }))
+
         $('#columns-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-columns]')
             if (!btn) return
@@ -1509,6 +1515,10 @@ class FoliatePWA {
         setStepperVal('#ps-val', this.settings.paragraphSpacing ?? DEFAULT_SETTINGS.paragraphSpacing, DEFAULT_SETTINGS.paragraphSpacing)
         setStepperVal('#mw-val', this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth, DEFAULT_SETTINGS.maxWidth)
         setStepperVal('#mh-val', this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight, DEFAULT_SETTINGS.maxHeight)
+        setStepperVal('#middle-zone-val', this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth, DEFAULT_SETTINGS.middleZoneMaxWidth)
+        if (this.focusedSettingEl?.id === 'middle-zone-setting') {
+            this.updateMiddleZonePreview(true)
+        }
         document.querySelectorAll('#columns-picker [data-columns]').forEach(btn => {
             btn.classList.toggle('active', parseInt(btn.dataset.columns, 10) === (this.settings.maxColumns || 2))
         })
@@ -1745,7 +1755,7 @@ class FoliatePWA {
         this.applyThemeUI()
         const marginChanged = patch.marginTop !== undefined || patch.marginBottom !== undefined
             || patch.marginLeft !== undefined || patch.marginRight !== undefined
-        if (marginChanged && this.currentBookId) {
+        if ((marginChanged || patch.maxWidth !== undefined || patch.maxHeight !== undefined) && this.currentBookId) {
             this.setToolbarsVisible(false)
             $('#reader-header')?.classList.remove('hover-show')
             $('#reader-footer')?.classList.remove('hover-show', 'revealed')
@@ -2319,6 +2329,24 @@ class FoliatePWA {
         })
     }
 
+    getMiddleZoneWidth() {
+        const fontSize = this.settings.fontSize || DEFAULT_SETTINGS.fontSize
+        const maxMiddleEm = this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth
+        return Math.min(window.innerWidth * 0.5, maxMiddleEm * fontSize)
+    }
+
+    updateMiddleZonePreview(visible) {
+        const el = $('#middle-zone-preview')
+        if (!el) return
+        const width = visible ? this.getMiddleZoneWidth() : 0
+        if (visible && width > 0) {
+            el.style.width = `${width}px`
+            el.classList.add('show')
+        } else {
+            el.classList.remove('show')
+        }
+    }
+
     handleReaderClick(viewportX, viewportY) {
         this.requestReaderFullscreen()
         const ratioY = viewportY / window.innerHeight
@@ -2326,10 +2354,11 @@ class FoliatePWA {
             this.setToolbarsVisible(!this.toolbarsVisible)
             return
         }
-        const ratioX = viewportX / window.innerWidth
-        if (ratioX < 0.25) {
+        const halfMiddle = this.getMiddleZoneWidth() / 2
+        const centerX = window.innerWidth / 2
+        if (viewportX < centerX - halfMiddle) {
             this.view.goLeft()
-        } else if (ratioX > 0.75) {
+        } else if (viewportX > centerX + halfMiddle) {
             this.view.goRight()
         } else {
             this.setToolbarsVisible(!this.toolbarsVisible)
@@ -2588,6 +2617,9 @@ class FoliatePWA {
         this.focusedSettingEl = area
         area.classList.add('setting-focused')
         sheet.classList.add('sheet-focused')
+        if (area.id === 'middle-zone-setting') {
+            this.updateMiddleZonePreview(true)
+        }
         this._onFocusedSettingLeave = () => {
             const active = document.activeElement
             if (active && area.contains(active) && active.matches('select, input[type="color"]')) return
@@ -2605,6 +2637,7 @@ class FoliatePWA {
         this._onFocusedSettingLeave = null
         sheet.classList.remove('sheet-focused')
         sheet.querySelectorAll('.setting-focused').forEach(el => el.classList.remove('setting-focused'))
+        this.updateMiddleZonePreview(false)
     }
 
     openSheet() {

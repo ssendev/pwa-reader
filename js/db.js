@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS = {
     menuSide: 'left', // left | right
     fullscreenMode: 'off', // off | touch | on
     lockReaderHeight: false,
+    middleZoneMaxWidth: 10, // em (relative to fontSize)
 }
 
 export const DEFAULT_SYNC_SETTINGS = {

@@ -621,6 +621,24 @@ foliate-view {
     background: transparent;
 }
 
+.middle-zone-preview {
+    position: fixed;
+    top: 15vh;
+    height: 70vh;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--accent, #2e7d32) 20%, transparent);
+    border: 2px dashed var(--accent, #2e7d32);
+    border-radius: 6px;
+    display: none;
+}
+
+.middle-zone-preview.show {
+    display: block;
+}
+
 .drawer {
     position: fixed;
     top: 0;
