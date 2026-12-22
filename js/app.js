@@ -2745,10 +2745,12 @@ class FoliatePWA {
         if (!book || this.currentBookId !== book.id || !this.view) return
 
         const myId = this.sync?.deviceId || 'local'
+        const peers = await getAllPeers()
+        const pairedIds = new Set(peers.map(p => p.endpointId))
         const colorMap = getDeviceColorMap(book.deviceStates)
         const desired = new Map()
         for (const st of Object.values(book.deviceStates || {})) {
-            if (!st?.topLineCfi || st.deviceId === myId) continue
+            if (!st?.topLineCfi || st.deviceId === myId || !pairedIds.has(st.deviceId)) continue
             desired.set(st.deviceId, {
                 value: st.topLineCfi,
                 color: colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0],
@@ -3678,9 +3680,12 @@ class FoliatePWA {
         }
     }
 
-    renderPositions(book) {
+    async renderPositions(book) {
         const container = $('#positions-view')
         if (!container || !book) return
+        const peers = await getAllPeers()
+        const pairedIds = new Set(peers.map(p => p.endpointId))
+        if (this.currentBookId && this.currentBookId !== book.id) return
         container.innerHTML = ''
         const myId = this.sync?.deviceId || 'local'
         const curFrac = this.currentBookId === book.id && typeof this.currentFraction === 'number'
@@ -3726,9 +3731,9 @@ class FoliatePWA {
         curSec.append(curCard)
         container.append(curSec)
 
-        // 2. Per-device last read positions
+        // 2. Per-device last read positions (this device + currently paired peers only)
         const states = Object.values(book.deviceStates || {})
-            .filter(s => s?.cfi)
+            .filter(s => s?.cfi && (s.deviceId === myId || pairedIds.has(s.deviceId)))
             .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
 
         const devSec = document.createElement('div')
