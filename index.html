@@ -146,7 +146,9 @@
 
     <!-- Dimming overlay for drawer/sheet -->
     <div id="overlay" class="overlay" aria-hidden="true"></div>
-    <div id="middle-zone-preview" class="middle-zone-preview" aria-hidden="true"></div>
+    <div id="middle-zone-preview" class="zone-preview middle-zone-preview" aria-hidden="true"></div>
+    <div id="top-zone-preview" class="zone-preview top-zone-preview" aria-hidden="true"></div>
+    <div id="bottom-zone-preview" class="zone-preview bottom-zone-preview" aria-hidden="true"></div>
 
     <!-- TOC Sidebar Drawer -->
     <aside id="toc-drawer" class="drawer" aria-label="Table of contents">
@@ -399,6 +401,24 @@
                     <button id="middle-zone-dec" aria-label="Decrease middle touch zone max width">-</button>
                     <input id="middle-zone-val" class="stepper-input" type="number" min="0" max="100" step="1" placeholder="10" aria-label="Middle touch zone max width">
                     <button id="middle-zone-inc" aria-label="Increase middle touch zone max width">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row" id="top-zone-setting">
+                <label for="top-zone-val">Top Zone (px)</label>
+                <div class="stepper">
+                    <button id="top-zone-dec" aria-label="Decrease top touch zone height">-</button>
+                    <input id="top-zone-val" class="stepper-input" type="number" min="0" max="300" step="5" placeholder="60" aria-label="Top touch zone height in px">
+                    <button id="top-zone-inc" aria-label="Increase top touch zone height">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row" id="bottom-zone-setting">
+                <label for="bottom-zone-val">Bottom Zone (px)</label>
+                <div class="stepper">
+                    <button id="bottom-zone-dec" aria-label="Decrease bottom touch zone height">-</button>
+                    <input id="bottom-zone-val" class="stepper-input" type="number" min="0" max="300" step="5" placeholder="60" aria-label="Bottom touch zone height in px">
+                    <button id="bottom-zone-inc" aria-label="Increase bottom touch zone height">+</button>
                 </div>
             </div>
 

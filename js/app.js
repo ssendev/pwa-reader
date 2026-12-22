@@ -745,6 +745,18 @@ class FoliatePWA {
         $('#middle-zone-inc').addEventListener('click', () =>
             this.updateSettings({ middleZoneMaxWidth: Math.min(100, (this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) + 1) }))
 
+        $('#top-zone-dec').addEventListener('click', () =>
+            this.updateSettings({ topZoneHeight: Math.max(0, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) - 5) }))
+        bindStepperInput('#top-zone-val', 'topZoneHeight', 0, 300)
+        $('#top-zone-inc').addEventListener('click', () =>
+            this.updateSettings({ topZoneHeight: Math.min(300, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) + 5) }))
+
+        $('#bottom-zone-dec').addEventListener('click', () =>
+            this.updateSettings({ bottomZoneHeight: Math.max(0, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) - 5) }))
+        bindStepperInput('#bottom-zone-val', 'bottomZoneHeight', 0, 300)
+        $('#bottom-zone-inc').addEventListener('click', () =>
+            this.updateSettings({ bottomZoneHeight: Math.min(300, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) + 5) }))
+
         $('#columns-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-columns]')
             if (!btn) return
@@ -1516,9 +1528,9 @@ class FoliatePWA {
         setStepperVal('#mw-val', this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth, DEFAULT_SETTINGS.maxWidth)
         setStepperVal('#mh-val', this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight, DEFAULT_SETTINGS.maxHeight)
         setStepperVal('#middle-zone-val', this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth, DEFAULT_SETTINGS.middleZoneMaxWidth)
-        if (this.focusedSettingEl?.id === 'middle-zone-setting') {
-            this.updateMiddleZonePreview(true)
-        }
+        setStepperVal('#top-zone-val', this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight, DEFAULT_SETTINGS.topZoneHeight)
+        setStepperVal('#bottom-zone-val', this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight, DEFAULT_SETTINGS.bottomZoneHeight)
+        this.updateZonePreviews(this.focusedSettingEl?.id || null)
         document.querySelectorAll('#columns-picker [data-columns]').forEach(btn => {
             btn.classList.toggle('active', parseInt(btn.dataset.columns, 10) === (this.settings.maxColumns || 2))
         })
@@ -2335,22 +2347,55 @@ class FoliatePWA {
         return Math.min(window.innerWidth * 0.5, maxMiddleEm * fontSize)
     }
 
-    updateMiddleZonePreview(visible) {
-        const el = $('#middle-zone-preview')
-        if (!el) return
-        const width = visible ? this.getMiddleZoneWidth() : 0
-        if (visible && width > 0) {
-            el.style.width = `${width}px`
-            el.classList.add('show')
-        } else {
-            el.classList.remove('show')
+    updateZonePreviews(focusedId) {
+        const show = focusedId === 'middle-zone-setting'
+            || focusedId === 'top-zone-setting'
+            || focusedId === 'bottom-zone-setting'
+        const topZone = this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight
+        const bottomZone = this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight
+
+        const midEl = $('#middle-zone-preview')
+        if (midEl) {
+            const width = show ? this.getMiddleZoneWidth() : 0
+            if (width > 0) {
+                midEl.style.width = `${width}px`
+                midEl.style.top = `${topZone}px`
+                midEl.style.bottom = `${bottomZone}px`
+                midEl.classList.add('show')
+            } else {
+                midEl.classList.remove('show')
+            }
+        }
+
+        const topEl = $('#top-zone-preview')
+        if (topEl) {
+            if (show && topZone > 0) {
+                topEl.style.height = `${topZone}px`
+                topEl.classList.add('show')
+            } else {
+                topEl.classList.remove('show')
+            }
+        }
+
+        const bottomEl = $('#bottom-zone-preview')
+        if (bottomEl) {
+            if (show && bottomZone > 0) {
+                bottomEl.style.height = `${bottomZone}px`
+                bottomEl.classList.add('show')
+            } else {
+                bottomEl.classList.remove('show')
+            }
         }
     }
 
     handleReaderClick(viewportX, viewportY) {
+        const bottomZone = this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight
+        if (bottomZone > 0 && viewportY > window.innerHeight - bottomZone) {
+            return
+        }
         this.requestReaderFullscreen()
-        const ratioY = viewportY / window.innerHeight
-        if (ratioY < 0.15 || ratioY > 0.85) {
+        const topZone = this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight
+        if (topZone > 0 && viewportY < topZone) {
             this.setToolbarsVisible(!this.toolbarsVisible)
             return
         }
@@ -2617,9 +2662,7 @@ class FoliatePWA {
         this.focusedSettingEl = area
         area.classList.add('setting-focused')
         sheet.classList.add('sheet-focused')
-        if (area.id === 'middle-zone-setting') {
-            this.updateMiddleZonePreview(true)
-        }
+        this.updateZonePreviews(area.id)
         this._onFocusedSettingLeave = () => {
             const active = document.activeElement
             if (active && area.contains(active) && active.matches('select, input[type="color"]')) return
@@ -2637,7 +2680,7 @@ class FoliatePWA {
         this._onFocusedSettingLeave = null
         sheet.classList.remove('sheet-focused')
         sheet.querySelectorAll('.setting-focused').forEach(el => el.classList.remove('setting-focused'))
-        this.updateMiddleZonePreview(false)
+        this.updateZonePreviews(null)
     }
 
     openSheet() {

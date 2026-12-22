@@ -621,12 +621,8 @@ foliate-view {
     background: transparent;
 }
 
-.middle-zone-preview {
+.zone-preview {
     position: fixed;
-    top: 15vh;
-    height: 70vh;
-    left: 50%;
-    transform: translateX(-50%);
     z-index: 25;
     pointer-events: none;
     background: color-mix(in srgb, var(--accent, #2e7d32) 20%, transparent);
@@ -635,8 +631,36 @@ foliate-view {
     display: none;
 }
 
-.middle-zone-preview.show {
+.zone-preview.show {
     display: block;
+}
+
+.middle-zone-preview {
+    left: 50%;
+    transform: translateX(-50%);
+    border-top: none;
+    border-bottom: none;
+    border-radius: 0;
+}
+
+.top-zone-preview {
+    top: 0;
+    left: 0;
+    right: 0;
+    border-top: none;
+    border-left: none;
+    border-right: none;
+    border-radius: 0;
+}
+
+.bottom-zone-preview {
+    bottom: 0;
+    left: 0;
+    right: 0;
+    border-bottom: none;
+    border-left: none;
+    border-right: none;
+    border-radius: 0;
 }
 
 .drawer {

@@ -41,6 +41,8 @@ export const DEFAULT_SETTINGS = {
     fullscreenMode: 'off', // off | touch | on
     lockReaderHeight: false,
     middleZoneMaxWidth: 10, // em (relative to fontSize)
+    topZoneHeight: 60, // px
+    bottomZoneHeight: 60, // px
 }
 
 export const DEFAULT_SYNC_SETTINGS = {
