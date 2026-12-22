@@ -43,6 +43,19 @@ function formatSyncPercent(fraction, locationLabel = '') {
     const digits = total > 0 ? (total <= 100 ? 0 : total <= 1000 ? 1 : 2) : 1
     return syncPercentFormatters[digits].format(fraction || 0)
 }
+
+function formatRelativePositionDelta(targetFraction, baseFraction, locationLabel = '') {
+    const diff = (targetFraction || 0) - (baseFraction || 0)
+    if (Math.abs(diff) < 0.0005) return 'Same spot'
+    const match = typeof locationLabel === 'string' && locationLabel.match(/\/\s*(\d+)/)
+    const total = match ? parseInt(match[1], 10) : 0
+    if (total > 0) {
+        const delta = Math.round(Math.abs(diff) * total)
+        if (delta === 0) return diff > 0 ? 'Just ahead' : 'Just behind'
+        return diff > 0 ? `+${delta} ahead` : `−${delta} behind`
+    }
+    return diff > 0 ? 'Ahead' : 'Behind'
+}
 const IMPORT_VERSION = 3
 
 const DEVICE_POSITION_COLORS = [
@@ -3670,14 +3683,31 @@ class FoliatePWA {
         if (!container || !book) return
         container.innerHTML = ''
         const myId = this.sync?.deviceId || 'local'
+        const curFrac = this.currentBookId === book.id && typeof this.currentFraction === 'number'
+            ? this.currentFraction
+            : (book.progressFraction || 0)
+        const locLabel = book.locationLabel || ''
 
-        // 1. Current position & provenance
+        // 0. Button to open Device Sync settings dialog
+        const actionsWrap = document.createElement('div')
+        actionsWrap.className = 'positions-section'
+        const manageBtn = document.createElement('button')
+        manageBtn.className = 'btn-small btn-secondary'
+        manageBtn.style.width = '100%'
+        manageBtn.textContent = 'Manage Sync Devices'
+        manageBtn.addEventListener('click', () => {
+            this.closeModals()
+            this.openSyncDialog()
+        })
+        actionsWrap.append(manageBtn)
+        container.append(actionsWrap)
+
+        // 1. Current position & provenance (spoiler-free: no % or total)
         const curSec = document.createElement('div')
         curSec.className = 'positions-section'
         curSec.innerHTML = '<div class="positions-heading">Current Position</div>'
         const curCard = document.createElement('div')
         curCard.className = 'position-card current'
-        const curPct = formatSyncPercent(book.progressFraction, book.locationLabel)
         const src = book.activeSource
         let provenance = 'Read on this device'
         if (src?.type === 'synced') {
@@ -3687,12 +3717,11 @@ class FoliatePWA {
         }
         curCard.innerHTML = `
             <div class="position-card-top">
-                <span></span>
-                <span>${curPct}</span>
+                <span class="device-label"></span>
             </div>
             <div class="position-card-sub"></div>
         `
-        curCard.querySelector('.position-card-top span').textContent = book.lastChapter || book.locationLabel || 'Current spot'
+        curCard.querySelector('.device-label').textContent = book.lastChapter || 'Current spot'
         curCard.querySelector('.position-card-sub').textContent = provenance
         curSec.append(curCard)
         container.append(curSec)
@@ -3709,23 +3738,70 @@ class FoliatePWA {
             devSec.innerHTML += '<div class="drawer-empty">No device history yet.</div>'
         } else {
             const colorMap = getDeviceColorMap(book.deviceStates)
+
+            // Relative-only mini timeline spanning earliest -> furthest device
+            if (states.length >= 2) {
+                const fracs = states.map(s => s.fraction || 0)
+                const minFrac = Math.min(...fracs)
+                const maxFrac = Math.max(...fracs)
+                const span = maxFrac - minFrac
+                if (span > 0.0005) {
+                    const timeline = document.createElement('div')
+                    timeline.className = 'positions-timeline'
+                    timeline.innerHTML = `
+                        <div class="positions-timeline-labels">
+                            <span>Earlier</span>
+                            <span>Further</span>
+                        </div>
+                        <div class="positions-timeline-track"></div>
+                    `
+                    const track = timeline.querySelector('.positions-timeline-track')
+                    for (const st of states) {
+                        const pct = ((st.fraction || 0) - minFrac) / span * 100
+                        const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
+                        const isMe = st.deviceId === myId
+                        const delta = isMe
+                            ? 'Here'
+                            : formatRelativePositionDelta(st.fraction, curFrac, st.locationLabel || locLabel)
+                        const dot = document.createElement('span')
+                        dot.className = `positions-timeline-dot${isMe ? ' is-me' : ''}`
+                        dot.style.left = `${pct}%`
+                        dot.style.backgroundColor = color
+                        dot.style.color = color
+                        dot.title = `${st.deviceName || 'Device'} (${delta})`
+                        track.append(dot)
+                    }
+                    devSec.append(timeline)
+                }
+            }
+
             for (const st of states) {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
                 const isMe = st.deviceId === myId
                 const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
-                const pct = formatSyncPercent(st.fraction, st.locationLabel || book.locationLabel)
-                const sub = [st.chapter || st.locationLabel || '', pct, formatRelativeTime(st.updatedAt)]
+                const delta = isMe
+                    ? 'Here'
+                    : formatRelativePositionDelta(st.fraction, curFrac, st.locationLabel || locLabel)
+                const sub = [st.chapter || '', formatRelativeTime(st.updatedAt)]
                     .filter(Boolean).join(' · ')
                 const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                 card.innerHTML = `
                     <div class="position-card-top">
                         <span class="device-name-row"><span class="device-color-dot"></span><span class="device-label"></span></span>
+                        <span class="position-delta-badge"></span>
                     </div>
                     <div class="position-card-sub"></div>
                 `
                 card.querySelector('.device-color-dot').style.backgroundColor = color
                 card.querySelector('.device-label').textContent = label
+                const badge = card.querySelector('.position-delta-badge')
+                badge.textContent = delta
+                if (!isMe) {
+                    const diff = (st.fraction || 0) - curFrac
+                    if (diff > 0.0005) badge.classList.add('ahead')
+                    else if (diff < -0.0005) badge.classList.add('behind')
+                }
                 card.querySelector('.position-card-sub').textContent = sub
                 card.addEventListener('click', async () => {
                     await this.restoreToPosition(book.id, st)
@@ -3761,12 +3837,11 @@ class FoliatePWA {
             history.forEach((snap, idx) => {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
-                const wasPct = formatSyncPercent(snap.fraction, snap.locationLabel || book.locationLabel)
+                const delta = formatRelativePositionDelta(snap.fraction, curFrac, snap.locationLabel || locLabel)
                 const byDev = snap.replacedBy?.deviceName || 'another device'
-                const byPct = formatSyncPercent(snap.replacedBy?.fraction, snap.replacedBy?.locationLabel || book.locationLabel)
                 card.innerHTML = `
                     <div class="position-card-top">
-                        <span></span>
+                        <span class="device-label"></span>
                         <div class="position-card-actions">
                             <button class="icon-btn position-del-btn" aria-label="Delete previous position" title="Delete">
                                 <svg class="icon" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
@@ -3775,10 +3850,9 @@ class FoliatePWA {
                     </div>
                     <div class="position-card-sub"></div>
                 `
-                const spot = snap.chapter || snap.locationLabel
-                card.querySelector('.position-card-top span').textContent = spot ? `${spot} · ${wasPct}` : wasPct
+                card.querySelector('.device-label').textContent = `${snap.chapter || 'Previous spot'} · ${delta}`
                 card.querySelector('.position-card-sub').textContent =
-                    `${byDev} (${byPct}) · ${formatRelativeTime(snap.savedAt)}`
+                    `Before syncing from ${byDev} · ${formatRelativeTime(snap.savedAt)}`
                 card.querySelector('.position-del-btn').addEventListener('click', async e => {
                     e.stopPropagation()
                     if (!confirm('Delete this previous position?')) return
@@ -3797,20 +3871,6 @@ class FoliatePWA {
             })
             container.append(histSec)
         }
-
-        // 4. Button to open Device Sync settings dialog
-        const actionsWrap = document.createElement('div')
-        actionsWrap.className = 'positions-section'
-        const manageBtn = document.createElement('button')
-        manageBtn.className = 'btn-small btn-secondary'
-        manageBtn.style.width = '100%'
-        manageBtn.textContent = 'Manage Sync Devices'
-        manageBtn.addEventListener('click', () => {
-            this.closeModals()
-            this.openSyncDialog()
-        })
-        actionsWrap.append(manageBtn)
-        container.append(actionsWrap)
     }
 
     async openDownloadDialog(book) {

@@ -2016,6 +2016,68 @@ foliate-view {
     padding: 0;
 }
 
+.position-card-top .position-delta-badge {
+    display: inline;
+    padding: 0;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.position-card-top .position-delta-badge.ahead {
+    color: var(--accent);
+}
+
+.positions-timeline {
+    padding: 6px 10px 12px;
+    margin-bottom: 8px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.positions-timeline-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+}
+
+.positions-timeline-labels span {
+    display: inline;
+    padding: 0;
+    font-size: inherit;
+    color: inherit;
+}
+
+.positions-timeline-track {
+    position: relative;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border);
+    margin: 0 6px;
+}
+
+.positions-timeline-track .positions-timeline-dot {
+    position: absolute;
+    top: 50%;
+    width: 11px;
+    height: 11px;
+    padding: 0;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    box-shadow: 0 0 0 2px var(--surface);
+}
+
+.positions-timeline-track .positions-timeline-dot.is-me {
+    width: 13px;
+    height: 13px;
+    box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px currentColor;
+    z-index: 2;
+}
+
 .sync-color-input {
     width: 34px;
     height: 34px;
