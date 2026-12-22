@@ -1,4 +1,5 @@
 import { makeBook } from '../foliate-js/view.js'
+import { Overlayer } from '../foliate-js/overlayer.js'
 import { createTOCView } from '../foliate-js/ui/tree.js'
 import {
     DEFAULT_SETTINGS,
@@ -43,6 +44,175 @@ function formatSyncPercent(fraction, locationLabel = '') {
     return syncPercentFormatters[digits].format(fraction || 0)
 }
 const IMPORT_VERSION = 3
+
+const DEVICE_POSITION_COLORS = [
+    '#3b82f6', // Blue
+    '#10b981', // Emerald
+    '#f59e0b', // Amber
+    '#8b5cf6', // Violet
+    '#ec4899', // Pink
+    '#06b6d4', // Cyan
+    '#ef4444', // Red
+    '#84cc16', // Lime
+]
+
+function hashDeviceId(deviceId) {
+    let h = 2166136261
+    const str = String(deviceId || '')
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i)
+        h = Math.imul(h, 16777619)
+    }
+    return h >>> 0
+}
+
+function getDeviceColorMap(deviceStates) {
+    const map = new Map()
+    const ids = Object.keys(deviceStates || {}).sort()
+    const used = new Set()
+    for (const id of ids) {
+        let idx = hashDeviceId(id) % DEVICE_POSITION_COLORS.length
+        for (let step = 0; step < DEVICE_POSITION_COLORS.length; step++) {
+            const candidate = (idx + step) % DEVICE_POSITION_COLORS.length
+            if (!used.has(candidate)) {
+                idx = candidate
+                break
+            }
+        }
+        used.add(idx)
+        map.set(id, DEVICE_POSITION_COLORS[idx])
+    }
+    return map
+}
+
+function extractFirstVisibleLineRange(pageRange) {
+    if (!pageRange) return null
+    const doc = pageRange.commonAncestorContainer?.ownerDocument || pageRange.commonAncestorContainer
+    if (!doc?.createRange || !doc?.createTreeWalker) return null
+
+    const root = pageRange.commonAncestorContainer.nodeType === Node.TEXT_NODE
+        ? pageRange.commonAncestorContainer.parentNode
+        : pageRange.commonAncestorContainer
+    if (!root) return null
+
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    const segments = []
+    let node
+    while ((node = walker.nextNode())) {
+        if (!pageRange.intersectsNode(node)) {
+            if (segments.length > 0) break
+            continue
+        }
+        const text = node.nodeValue || ''
+        if (!text) continue
+        const start = node === pageRange.startContainer ? pageRange.startOffset : 0
+        const end = node === pageRange.endContainer ? pageRange.endOffset : text.length
+        if (start >= end) continue
+        segments.push({ node, start, end, text })
+    }
+    if (!segments.length) return null
+
+    let firstSegIdx = -1
+    let firstOffset = -1
+    for (let i = 0; i < segments.length; i++) {
+        const { start, end, text } = segments[i]
+        for (let pos = start; pos < end; pos++) {
+            if (!/\s/.test(text[pos])) {
+                firstSegIdx = i
+                firstOffset = pos
+                break
+            }
+        }
+        if (firstSegIdx !== -1) break
+    }
+    if (firstSegIdx === -1) return null
+
+    const probe = doc.createRange()
+    const getCharRect = (n, offset) => {
+        probe.setStart(n, offset)
+        probe.setEnd(n, Math.min(offset + 1, n.nodeValue.length))
+        const rects = probe.getClientRects()
+        for (const r of rects) {
+            if (r.width > 0 || r.height > 0) return r
+        }
+        return null
+    }
+
+    const firstSeg = segments[firstSegIdx]
+    const firstRect = getCharRect(firstSeg.node, firstOffset)
+    if (!firstRect) return null
+
+    const win = doc.defaultView
+    const writingMode = win?.getComputedStyle?.(firstSeg.node.parentElement || doc.body)?.writingMode || ''
+    const isVertical = writingMode.startsWith('vertical')
+
+    const isSameLine = rect => {
+        if (!rect) return true
+        if (isVertical) {
+            const mid = (rect.left + rect.right) / 2
+            const tol = Math.max(2, firstRect.width * 0.35)
+            return mid >= firstRect.left - tol && mid <= firstRect.right + tol
+        }
+        const mid = (rect.top + rect.bottom) / 2
+        const tol = Math.max(2, firstRect.height * 0.35)
+        return mid >= firstRect.top - tol && mid <= firstRect.bottom + tol
+    }
+
+    let endNode = firstSeg.node
+    let endOffset = firstOffset + 1
+
+    for (let i = firstSegIdx; i < segments.length; i++) {
+        const seg = segments[i]
+        const segStart = i === firstSegIdx ? firstOffset : seg.start
+        const segEnd = seg.end
+        if (segStart >= segEnd) continue
+
+        if (i > firstSegIdx) {
+            let checkPos = segStart
+            while (checkPos < segEnd && /\s/.test(seg.text[checkPos])) checkPos++
+            if (checkPos < segEnd) {
+                const r = getCharRect(seg.node, checkPos)
+                if (r && !isSameLine(r)) break
+            }
+        }
+
+        let lastNonWs = segEnd - 1
+        while (lastNonWs >= segStart && /\s/.test(seg.text[lastNonWs])) lastNonWs--
+        if (lastNonWs < segStart) continue
+
+        const lastRect = getCharRect(seg.node, lastNonWs)
+        if (!lastRect || isSameLine(lastRect)) {
+            endNode = seg.node
+            endOffset = lastNonWs + 1
+            continue
+        }
+
+        let lo = segStart
+        let hi = lastNonWs
+        let best = i === firstSegIdx ? firstOffset : -1
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1
+            const r = getCharRect(seg.node, mid)
+            if (!r || isSameLine(r)) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if (best >= segStart) {
+            while (best > segStart && /\s/.test(seg.text[best])) best--
+            endNode = seg.node
+            endOffset = best + 1
+        }
+        break
+    }
+
+    const lineRange = doc.createRange()
+    lineRange.setStart(firstSeg.node, firstOffset)
+    lineRange.setEnd(endNode, endOffset)
+    return lineRange
+}
 
 const THEMES = {
     light: { bg: '#ffffff', fg: '#1a1a1a', menuBg: '#f5f5f5', accent: '#2e7d32', accentText: '#ffffff', link: '#1a73e8', scheme: 'light' },
@@ -305,6 +475,7 @@ class FoliatePWA {
     drawerOpenedByHover = false
     drawerOpenedAt = 0
     sync = null
+    activeDeviceAnnotations = new Map()
     lastSavedCfi = null
     isRestoringLocation = false
     isProgrammaticNavigation = false
@@ -2256,8 +2427,16 @@ class FoliatePWA {
 
         await view.open(file)
 
+        this.activeDeviceAnnotations.clear()
         view.addEventListener('load', e => this.onSectionLoad(e))
         view.addEventListener('relocate', e => this.onRelocate(e))
+        view.addEventListener('draw-annotation', e => {
+            const { draw, annotation } = e.detail
+            draw(Overlayer.highlight, { color: annotation.color || DEVICE_POSITION_COLORS[0] })
+        })
+        view.addEventListener('create-overlay', () => {
+            this.refreshDevicePositionHighlights()
+        })
 
         this.applyRendererLayout()
         view.renderer.setStyles?.(getReaderCSS(this.settings))
@@ -2270,6 +2449,7 @@ class FoliatePWA {
         }
         this.isRestoringLocation = false
         this.suppressRelocateUntil = Date.now() + 500
+        this.refreshDevicePositionHighlights(record)
 
         // If the book was synced from another device while closed, offer a quick Undo toast
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
@@ -2493,12 +2673,14 @@ class FoliatePWA {
 
             if (cfi && cfi !== this.lastSavedCfi) {
                 this.lastSavedCfi = cfi
+                const topLineCfi = this.getTopLineCfi(detail)
                 const deviceId = this.sync?.deviceId || 'local'
                 const deviceName = this.sync?.deviceName || 'This device'
                 updateBookProgress(bookId, existing => recordLocalNavigation(existing, {
                     deviceId,
                     deviceName,
                     cfi,
+                    topLineCfi,
                     fraction: fraction || 0,
                     chapter: tocItem?.label || '',
                     locationLabel: loc,
@@ -2511,6 +2693,56 @@ class FoliatePWA {
                     }
                 })
             }
+        }
+    }
+
+    getTopLineCfi(detail) {
+        if (!this.view || !detail?.range) return null
+        try {
+            const lineRange = extractFirstVisibleLineRange(detail.range)
+            if (!lineRange) return null
+            const doc = detail.range.commonAncestorContainer?.ownerDocument || detail.range.commonAncestorContainer
+            const content = this.view.renderer?.getContents?.()?.find(x => x.doc === doc)
+            const index = content?.index ?? detail.section?.current
+            if (index == null) return null
+            return this.view.getCFI(index, lineRange) || null
+        } catch {
+            return null
+        }
+    }
+
+    async refreshDevicePositionHighlights(bookRecord = null) {
+        if (!this.view || !this.currentBookId) return
+        const book = bookRecord || await getBook(this.currentBookId)
+        if (!book || this.currentBookId !== book.id || !this.view) return
+
+        const myId = this.sync?.deviceId || 'local'
+        const colorMap = getDeviceColorMap(book.deviceStates)
+        const desired = new Map()
+        for (const st of Object.values(book.deviceStates || {})) {
+            if (!st?.topLineCfi || st.deviceId === myId) continue
+            desired.set(st.deviceId, {
+                value: st.topLineCfi,
+                color: colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0],
+                deviceId: st.deviceId,
+                deviceName: st.deviceName || 'Other device',
+            })
+        }
+
+        const desiredValues = new Set(Array.from(desired.values(), a => a.value))
+        for (const prev of this.activeDeviceAnnotations.values()) {
+            if (!desiredValues.has(prev.value)) {
+                try {
+                    await this.view.deleteAnnotation(prev)
+                } catch {}
+            }
+        }
+
+        this.activeDeviceAnnotations = desired
+        for (const ann of desired.values()) {
+            try {
+                await this.view.addAnnotation(ann)
+            } catch {}
         }
     }
 
@@ -3336,6 +3568,7 @@ class FoliatePWA {
                 this.renderBookmarks()
                 this.updateBookmarkButton()
                 this.renderPositions(book)
+                this.refreshDevicePositionHighlights(book)
             }
         }
     }
@@ -3355,6 +3588,7 @@ class FoliatePWA {
             if (updated) {
                 await updateBookProgress(bookId, { syncNoticeShownAt: Date.now() })
                 this.renderPositions(updated)
+                this.refreshDevicePositionHighlights(updated)
             }
             const dev = appliedFrom.deviceName || 'another device'
             const pctStr = formatSyncPercent(appliedFrom.fraction, appliedFrom.locationLabel)
@@ -3378,6 +3612,7 @@ class FoliatePWA {
             deviceId,
             deviceName,
             cfi: snapshot.cfi,
+            topLineCfi: snapshot.topLineCfi || null,
             fraction: snapshot.fraction || 0,
             chapter: snapshot.chapter || '',
             locationLabel: snapshot.locationLabel || '',
@@ -3446,6 +3681,7 @@ class FoliatePWA {
         if (!states.length) {
             devSec.innerHTML += '<div class="drawer-empty">No device history yet.</div>'
         } else {
+            const colorMap = getDeviceColorMap(book.deviceStates)
             for (const st of states) {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
@@ -3454,13 +3690,15 @@ class FoliatePWA {
                 const pct = formatSyncPercent(st.fraction, st.locationLabel || book.locationLabel)
                 const sub = [st.chapter || st.locationLabel || '', pct, formatRelativeTime(st.updatedAt)]
                     .filter(Boolean).join(' · ')
+                const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                 card.innerHTML = `
                     <div class="position-card-top">
-                        <span></span>
+                        <span><span class="device-color-dot"></span><span class="device-label"></span></span>
                     </div>
                     <div class="position-card-sub"></div>
                 `
-                card.querySelector('.position-card-top span').textContent = label
+                card.querySelector('.device-color-dot').style.backgroundColor = color
+                card.querySelector('.device-label').textContent = label
                 card.querySelector('.position-card-sub').textContent = sub
                 card.addEventListener('click', async () => {
                     await this.restoreToPosition(book.id, st)
