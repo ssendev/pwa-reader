@@ -1994,14 +1994,26 @@ foliate-view {
     color: var(--menu-text, var(--text));
 }
 
-.device-color-dot {
+.position-card-top .device-name-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 0;
+}
+
+.position-card-top .device-color-dot {
     display: inline-block;
     width: 10px;
     height: 10px;
+    padding: 0;
     border-radius: 50%;
     flex-shrink: 0;
-    margin-right: 6px;
-    vertical-align: middle;
+}
+
+.position-card-top .device-label {
+    display: inline;
+    padding: 0;
 }
 
 .position-card-sub {

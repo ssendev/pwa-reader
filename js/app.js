@@ -3694,7 +3694,7 @@ class FoliatePWA {
                 const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                 card.innerHTML = `
                     <div class="position-card-top">
-                        <span><span class="device-color-dot"></span><span class="device-label"></span></span>
+                        <span class="device-name-row"><span class="device-color-dot"></span><span class="device-label"></span></span>
                     </div>
                     <div class="position-card-sub"></div>
                 `
