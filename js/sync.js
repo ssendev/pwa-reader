@@ -223,6 +223,9 @@ export class SyncManager {
     reconnectTimer = null
     callbacks = {}
     _pendingProposals = new Map() // key -> proposal
+    _localChangeSeq = 0
+    _unsyncedBookSeq = new Map() // bookId -> latest local change seq not yet covered by a single peer
+    _peerAckedSeq = new Map() // peerId -> Map<bookId, seq>
 
     constructor(callbacks = {}) {
         this.callbacks = callbacks
@@ -352,6 +355,7 @@ export class SyncManager {
             syncing: this.syncingPeers.size > 0,
             downloading: this.activeDownloads > 0,
             uploading: this.activeUploads > 0,
+            hasUnsyncedLocal: this._unsyncedBookSeq.size > 0 || this.pushTimers.size > 0,
         }
     }
 
@@ -1111,6 +1115,7 @@ export class SyncManager {
         const peer = await getPeer(peerId)
         if (!peer) return false
 
+        const seqAtStart = this._localChangeSeq
         this.syncingPeers.add(peerId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
 
@@ -1192,6 +1197,10 @@ export class SyncManager {
                 )
             }
 
+            for (const [bookId, seq] of this._unsyncedBookSeq.entries()) {
+                if (seq <= seqAtStart) this._recordPeerAck(peerId, bookId, seq)
+            }
+            this._checkAnyPeerHasAllUnsynced()
             return true
         } catch (err) {
             console.debug(`Sync with ${peer.name} skipped/failed:`, err)
@@ -1294,8 +1303,44 @@ export class SyncManager {
     // Debounced Live Push & On-Demand Book Download
     // -------------------------------------------------------------------------
 
+    _recordPeerAck(peerId, bookId, seq) {
+        let map = this._peerAckedSeq.get(peerId)
+        if (!map) {
+            map = new Map()
+            this._peerAckedSeq.set(peerId, map)
+        }
+        if ((map.get(bookId) || 0) < seq) {
+            map.set(bookId, seq)
+        }
+    }
+
+    _checkAnyPeerHasAllUnsynced() {
+        if (this._unsyncedBookSeq.size === 0) return true
+        for (const ackedMap of this._peerAckedSeq.values()) {
+            let hasAll = true
+            for (const [bookId, seq] of this._unsyncedBookSeq.entries()) {
+                if ((ackedMap.get(bookId) || 0) < seq) {
+                    hasAll = false
+                    break
+                }
+            }
+            if (hasAll) {
+                this._unsyncedBookSeq.clear()
+                this._peerAckedSeq.clear()
+                return true
+            }
+        }
+        return false
+    }
+
     notifyLocalBookChanged(bookId, { immediate = false } = {}) {
-        if (!this.node || !bookId) return
+        if (!bookId) return
+        const wasUnsynced = this._unsyncedBookSeq.size > 0 || this.pushTimers.size > 0
+        this._unsyncedBookSeq.set(bookId, ++this._localChangeSeq)
+        if (!wasUnsynced) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        }
+        if (!this.node) return
         const existing = this.pushTimers.get(bookId)
         if (existing) clearTimeout(existing)
 
@@ -1321,12 +1366,15 @@ export class SyncManager {
 
     async _pushBookToOnlinePeers(bookId) {
         if (!this.node) return
+        const seq = this._unsyncedBookSeq.get(bookId) || this._localChangeSeq
         const book = await getBook(bookId)
         if (!book?.contentHash) return
         const serialized = serializeBookForSync(book)
         const peers = await getAllPeers()
+        const targets = this._targetPeersForBroadcast(peers)
+        if (!targets.length) return
 
-        for (const peer of this._targetPeersForBroadcast(peers)) {
+        const results = await Promise.allSettled(targets.map(peer =>
             this.node.send_rpc(
                 peer.endpointId,
                 peer.relayUrl || null,
@@ -1336,7 +1384,17 @@ export class SyncManager {
                     book: serialized,
                 }),
                 null,
-            ).catch(() => {})
+            ).then(() => peer.endpointId),
+        ))
+        let anyAcked = false
+        for (const r of results) {
+            if (r.status === 'fulfilled') {
+                this._recordPeerAck(r.value, bookId, seq)
+                anyAcked = true
+            }
+        }
+        if (anyAcked && this._checkAnyPeerHasAllUnsynced()) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         }
     }
 

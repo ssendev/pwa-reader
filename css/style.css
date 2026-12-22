@@ -1436,6 +1436,14 @@ foliate-view {
     position: relative;
 }
 
+.sync-header-btn svg {
+    transition: transform 0.25s ease;
+}
+
+.sync-header-btn.sync-unsynced svg {
+    transform: rotate(90deg);
+}
+
 @keyframes sync-spin {
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }

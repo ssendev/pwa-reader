@@ -3289,6 +3289,7 @@ class FoliatePWA {
             if (!btn) continue
             btn.classList.toggle('sync-spin-download', spinDownload)
             btn.classList.toggle('sync-spin-upload', spinUpload)
+            btn.classList.toggle('sync-unsynced', Boolean(status.hasUnsyncedLocal))
         }
         this.updateSyncHeaderVisibility(status)
 
