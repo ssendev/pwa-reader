@@ -2016,6 +2016,17 @@ foliate-view {
     padding: 0;
 }
 
+.sync-color-input {
+    width: 34px;
+    height: 34px;
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
 .position-card-sub {
     margin-top: 3px;
     font-size: 0.76rem;

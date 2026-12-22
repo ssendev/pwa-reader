@@ -22,6 +22,7 @@ import {
     serializeBookForSync,
     deleteProposalKey,
     canPurgeDeletedBook,
+    updateLocalDeviceProfile,
 } from './sync-model.js'
 
 const PAIRING_PREFIX = 'reader-pair:v1:'
@@ -282,6 +283,10 @@ export class SyncManager {
         return this.settings?.deviceName || 'This device'
     }
 
+    get deviceColor() {
+        return this.settings?.deviceColor || ''
+    }
+
     get syncMode() {
         return this.settings?.syncMode || (this.settings?.enabled ? 'on' : 'off')
     }
@@ -351,6 +356,7 @@ export class SyncManager {
             endpointId: this.endpointId,
             relayUrl: this.relayUrl,
             deviceName: this.deviceName,
+            deviceColor: this.deviceColor,
             onlineCount: this.onlinePeers.size,
             syncing: this.syncingPeers.size > 0,
             downloading: this.activeDownloads > 0,
@@ -380,20 +386,40 @@ export class SyncManager {
         }
     }
 
-    async updateConfig({ deviceName, relayUrl }) {
+    async updateConfig({ deviceName, deviceColor, relayUrl }) {
         const relayChanged = relayUrl !== undefined && relayUrl.trim() !== (this.settings.relayUrl || '').trim()
         const nameChanged = deviceName !== undefined && deviceName.trim() !== (this.settings.deviceName || '').trim()
+        const colorChanged = deviceColor !== undefined && deviceColor.trim() !== (this.settings.deviceColor || '').trim()
         this.settings = {
             ...this.settings,
             ...(deviceName !== undefined ? { deviceName: deviceName.trim() || guessDefaultDeviceName() } : {}),
+            ...(deviceColor !== undefined ? { deviceColor: deviceColor.trim() } : {}),
             ...(relayUrl !== undefined ? { relayUrl: relayUrl.trim() } : {}),
         }
         await saveSyncSettings(this.settings)
 
+        if ((nameChanged || colorChanged) && this.deviceId) {
+            const books = await getAllBookRecords()
+            const now = Date.now()
+            for (const book of books) {
+                if (!book?.deviceStates?.[this.deviceId]) continue
+                const updated = await updateBookProgress(book.id, existing =>
+                    updateLocalDeviceProfile(existing, {
+                        deviceId: this.deviceId,
+                        deviceName: this.deviceName,
+                        deviceColor: this.deviceColor,
+                        now,
+                    }) || existing
+                )
+                if (updated) this.notifyLocalBookChanged(book.id, { immediate: true })
+            }
+            this.callbacks.onLibraryChanged?.()
+        }
+
         if (relayChanged && this.settings.enabled) {
             await this.stop()
             await this.start()
-        } else if (nameChanged && this.node) {
+        } else if ((nameChanged || colorChanged) && this.node) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             this.syncAllPeers()
         } else {

@@ -138,6 +138,7 @@ export function ensureBookSyncFields(book, { deviceId, deviceName }) {
 export function recordLocalNavigation(book, {
     deviceId,
     deviceName,
+    deviceColor = '',
     cfi,
     topLineCfi = null,
     fraction = 0,
@@ -150,10 +151,12 @@ export function recordLocalNavigation(book, {
     const prevDevice = next.deviceStates[deviceId]
     const hlc = hlcBumpAbove(getAllHlcs(next), deviceId, now)
     const seq = (prevDevice?.seq || 0) + 1
+    const resolvedColor = deviceColor || prevDevice?.deviceColor || ''
 
     const deviceState = {
         deviceId,
         deviceName: deviceName || prevDevice?.deviceName || 'This device',
+        ...(resolvedColor ? { deviceColor: resolvedColor } : {}),
         cfi,
         ...(topLineCfi ? { topLineCfi } : {}),
         fraction,
@@ -192,6 +195,7 @@ export function recordLocalNavigation(book, {
 export function restoreBookPosition(book, {
     deviceId,
     deviceName,
+    deviceColor = '',
     cfi,
     topLineCfi = null,
     fraction = 0,
@@ -202,6 +206,7 @@ export function restoreBookPosition(book, {
     return recordLocalNavigation(book, {
         deviceId,
         deviceName,
+        deviceColor,
         cfi,
         topLineCfi,
         fraction,
@@ -210,6 +215,33 @@ export function restoreBookPosition(book, {
         atEnd: false,
         now,
     })
+}
+
+/**
+ * Update this device's name and/or color on an existing book's deviceStates entry,
+ * bumping HLC and seq so the change propagates to peers and the gateway.
+ */
+export function updateLocalDeviceProfile(book, {
+    deviceId,
+    deviceName,
+    deviceColor,
+    now = Date.now(),
+}) {
+    const prev = book?.deviceStates?.[deviceId]
+    if (!prev) return null
+    const next = ensureBookSyncFields(book, { deviceId, deviceName })
+    const hlc = hlcBumpAbove(getAllHlcs(next), deviceId, now)
+    const seq = (prev.seq || 0) + 1
+    const updatedState = {
+        ...prev,
+        ...(deviceName !== undefined ? { deviceName: deviceName || prev.deviceName || 'This device' } : {}),
+        ...(deviceColor !== undefined ? { deviceColor } : {}),
+        hlc,
+        seq,
+    }
+    if (!updatedState.deviceColor) delete updatedState.deviceColor
+    next.deviceStates = { ...next.deviceStates, [deviceId]: updatedState }
+    return next
 }
 
 export function mergeBookmarks(localBookmarks, localTombstones, remoteBookmarks, remoteTombstones) {

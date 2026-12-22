@@ -66,11 +66,24 @@ function hashDeviceId(deviceId) {
     return h >>> 0
 }
 
+function defaultColorForDevice(deviceId) {
+    return DEVICE_POSITION_COLORS[hashDeviceId(deviceId) % DEVICE_POSITION_COLORS.length]
+}
+
 function getDeviceColorMap(deviceStates) {
     const map = new Map()
     const ids = Object.keys(deviceStates || {}).sort()
     const used = new Set()
     for (const id of ids) {
+        const explicit = deviceStates[id]?.deviceColor
+        if (explicit) {
+            map.set(id, explicit)
+            const paletteIdx = DEVICE_POSITION_COLORS.findIndex(c => c.toLowerCase() === explicit.toLowerCase())
+            if (paletteIdx !== -1) used.add(paletteIdx)
+        }
+    }
+    for (const id of ids) {
+        if (map.has(id)) continue
         let idx = hashDeviceId(id) % DEVICE_POSITION_COLORS.length
         for (let step = 0; step < DEVICE_POSITION_COLORS.length; step++) {
             const candidate = (idx + step) % DEVICE_POSITION_COLORS.length
@@ -2676,9 +2689,11 @@ class FoliatePWA {
                 const topLineCfi = this.getTopLineCfi(detail)
                 const deviceId = this.sync?.deviceId || 'local'
                 const deviceName = this.sync?.deviceName || 'This device'
+                const deviceColor = this.sync?.deviceColor || ''
                 updateBookProgress(bookId, existing => recordLocalNavigation(existing, {
                     deviceId,
                     deviceName,
+                    deviceColor,
                     cfi,
                     topLineCfi,
                     fraction: fraction || 0,
@@ -3150,8 +3165,13 @@ class FoliatePWA {
 
         $('#sync-name-save-btn').addEventListener('click', async () => {
             const name = $('#sync-device-name').value.trim()
-            await this.sync.updateConfig({ deviceName: name })
-            this.showToast('Device name saved')
+            const color = $('#sync-device-color')?.value || ''
+            await this.sync.updateConfig({ deviceName: name, deviceColor: color })
+            this.showToast('Device profile saved')
+        })
+        $('#sync-device-color')?.addEventListener('change', async e => {
+            await this.sync.updateConfig({ deviceColor: e.target.value })
+            this.showToast('Device color saved')
         })
 
         $('#sync-relay-save-btn').addEventListener('click', async () => {
@@ -3333,6 +3353,10 @@ class FoliatePWA {
         const nameInput = $('#sync-device-name')
         if (document.activeElement !== nameInput) {
             nameInput.value = this.sync.settings?.deviceName || ''
+        }
+        const colorInput = $('#sync-device-color')
+        if (colorInput && document.activeElement !== colorInput) {
+            colorInput.value = st.deviceColor || defaultColorForDevice(this.sync?.deviceId || 'local')
         }
         const relayInput = $('#sync-relay-url')
         if (document.activeElement !== relayInput) {
@@ -3609,9 +3633,11 @@ class FoliatePWA {
         if (!snapshot?.cfi) return
         const deviceId = this.sync?.deviceId || 'local'
         const deviceName = this.sync?.deviceName || 'This device'
+        const deviceColor = this.sync?.deviceColor || ''
         const updated = await updateBookProgress(bookId, existing => restoreBookPosition(existing, {
             deviceId,
             deviceName,
+            deviceColor,
             cfi: snapshot.cfi,
             topLineCfi: snapshot.topLineCfi || null,
             fraction: snapshot.fraction || 0,
