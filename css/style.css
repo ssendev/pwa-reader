@@ -1229,6 +1229,11 @@ foliate-view {
     cursor: pointer;
 }
 
+.stepper button.stepper-coarse {
+    font-weight: 900;
+    font-size: 1.05rem;
+}
+
 .stepper .stepper-input {
     width: 3.6rem;
     height: 2.15rem;

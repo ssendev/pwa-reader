@@ -668,40 +668,54 @@ class FoliatePWA {
         }
 
         $('#font-dec').addEventListener('click', () =>
-            this.updateSettings({ fontSize: Math.max(6, this.settings.fontSize - 1) }))
-        bindStepperInput('#font-size-val', 'fontSize', 6, 64)
+            this.updateSettings({ fontSize: Math.max(6, +(this.settings.fontSize - 1).toFixed(1)) }))
+        $('#font-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ fontSize: Math.max(6, +(this.settings.fontSize - 0.1).toFixed(1)) }))
+        bindStepperInput('#font-size-val', 'fontSize', 6, 64, 1)
+        $('#font-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ fontSize: Math.min(64, +(this.settings.fontSize + 0.1).toFixed(1)) }))
         $('#font-inc').addEventListener('click', () =>
-            this.updateSettings({ fontSize: Math.min(64, this.settings.fontSize + 1) }))
+            this.updateSettings({ fontSize: Math.min(64, +(this.settings.fontSize + 1).toFixed(1)) }))
 
         $('#ui-font-dec').addEventListener('click', () =>
-            this.updateSettings({ uiFontSize: Math.max(6, (this.settings.uiFontSize || 16) - 1) }))
-        bindStepperInput('#ui-font-size-val', 'uiFontSize', 6, 48)
+            this.updateSettings({ uiFontSize: Math.max(6, +((this.settings.uiFontSize || 16) - 1).toFixed(1)) }))
+        $('#ui-font-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ uiFontSize: Math.max(6, +((this.settings.uiFontSize || 16) - 0.1).toFixed(1)) }))
+        bindStepperInput('#ui-font-size-val', 'uiFontSize', 6, 48, 1)
+        $('#ui-font-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ uiFontSize: Math.min(48, +((this.settings.uiFontSize || 16) + 0.1).toFixed(1)) }))
         $('#ui-font-inc').addEventListener('click', () =>
-            this.updateSettings({ uiFontSize: Math.min(48, (this.settings.uiFontSize || 16) + 1) }))
+            this.updateSettings({ uiFontSize: Math.min(48, +((this.settings.uiFontSize || 16) + 1).toFixed(1)) }))
 
-        $('#book-size-dec').addEventListener('click', () => {
-            const cur = this.settings.bookSize || DEFAULT_SETTINGS.bookSize
-            const step = cur > 20 ? 5 : 1
-            this.updateSettings({ bookSize: Math.max(3, +(cur - step).toFixed(1)) })
-        })
-        bindStepperInput('#book-size-val', 'bookSize', 3, 120, 1)
-        $('#book-size-inc').addEventListener('click', () => {
-            const cur = this.settings.bookSize || DEFAULT_SETTINGS.bookSize
-            const step = cur >= 20 ? 5 : 1
-            this.updateSettings({ bookSize: Math.min(120, +(cur + step).toFixed(1)) })
-        })
+        $('#book-size-dec').addEventListener('click', () =>
+            this.updateSettings({ bookSize: Math.max(3, +((this.settings.bookSize || DEFAULT_SETTINGS.bookSize) - 2).toFixed(2)) }))
+        $('#book-size-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ bookSize: Math.max(3, +((this.settings.bookSize || DEFAULT_SETTINGS.bookSize) - 0.25).toFixed(2)) }))
+        bindStepperInput('#book-size-val', 'bookSize', 3, 120, 2)
+        $('#book-size-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ bookSize: Math.min(120, +((this.settings.bookSize || DEFAULT_SETTINGS.bookSize) + 0.25).toFixed(2)) }))
+        $('#book-size-inc').addEventListener('click', () =>
+            this.updateSettings({ bookSize: Math.min(120, +((this.settings.bookSize || DEFAULT_SETTINGS.bookSize) + 2).toFixed(2)) }))
 
         $('#lh-dec').addEventListener('click', () =>
-            this.updateSettings({ lineHeight: Math.max(0, +(this.settings.lineHeight - 0.1).toFixed(1)) }))
-        bindStepperInput('#lh-val', 'lineHeight', 0, 3, 1)
+            this.updateSettings({ lineHeight: Math.max(0, +(this.settings.lineHeight - 0.1).toFixed(2)) }))
+        $('#lh-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ lineHeight: Math.max(0, +(this.settings.lineHeight - 0.01).toFixed(2)) }))
+        bindStepperInput('#lh-val', 'lineHeight', 0, 3, 2)
+        $('#lh-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ lineHeight: Math.min(3, +(this.settings.lineHeight + 0.01).toFixed(2)) }))
         $('#lh-inc').addEventListener('click', () =>
-            this.updateSettings({ lineHeight: Math.min(3, +(this.settings.lineHeight + 0.1).toFixed(1)) }))
+            this.updateSettings({ lineHeight: Math.min(3, +(this.settings.lineHeight + 0.1).toFixed(2)) }))
 
         $('#ls-dec').addEventListener('click', () =>
-            this.updateSettings({ letterSpacing: Math.max(-0.2, +((this.settings.letterSpacing || 0) - 0.02).toFixed(2)) }))
-        bindStepperInput('#ls-val', 'letterSpacing', -0.2, 0.6, 2)
+            this.updateSettings({ letterSpacing: Math.max(-0.2, +((this.settings.letterSpacing || 0) - 0.02).toFixed(3)) }))
+        $('#ls-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ letterSpacing: Math.max(-0.2, +((this.settings.letterSpacing || 0) - 0.002).toFixed(3)) }))
+        bindStepperInput('#ls-val', 'letterSpacing', -0.2, 0.6, 3)
+        $('#ls-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ letterSpacing: Math.min(0.6, +((this.settings.letterSpacing || 0) + 0.002).toFixed(3)) }))
         $('#ls-inc').addEventListener('click', () =>
-            this.updateSettings({ letterSpacing: Math.min(0.6, +((this.settings.letterSpacing || 0) + 0.02).toFixed(2)) }))
+            this.updateSettings({ letterSpacing: Math.min(0.6, +((this.settings.letterSpacing || 0) + 0.02).toFixed(3)) }))
 
         $('#justify-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-justify]')
@@ -717,45 +731,73 @@ class FoliatePWA {
 
         $('#fw-dec').addEventListener('click', () =>
             this.updateSettings({ fontWeight: Math.max(100, (this.settings.fontWeight || 400) - 100) }))
+        $('#fw-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ fontWeight: Math.max(100, (this.settings.fontWeight || 400) - 10) }))
         bindStepperInput('#fw-val', 'fontWeight', 100, 900)
+        $('#fw-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ fontWeight: Math.min(900, (this.settings.fontWeight || 400) + 10) }))
         $('#fw-inc').addEventListener('click', () =>
             this.updateSettings({ fontWeight: Math.min(900, (this.settings.fontWeight || 400) + 100) }))
 
         $('#ps-dec').addEventListener('click', () =>
-            this.updateSettings({ paragraphSpacing: Math.max(0, +((this.settings.paragraphSpacing ?? 0.5) - 0.1).toFixed(1)) }))
-        bindStepperInput('#ps-val', 'paragraphSpacing', 0, 6, 1)
+            this.updateSettings({ paragraphSpacing: Math.max(0, +((this.settings.paragraphSpacing ?? 0.5) - 0.1).toFixed(2)) }))
+        $('#ps-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ paragraphSpacing: Math.max(0, +((this.settings.paragraphSpacing ?? 0.5) - 0.01).toFixed(2)) }))
+        bindStepperInput('#ps-val', 'paragraphSpacing', 0, 6, 2)
+        $('#ps-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ paragraphSpacing: Math.min(6, +((this.settings.paragraphSpacing ?? 0.5) + 0.01).toFixed(2)) }))
         $('#ps-inc').addEventListener('click', () =>
-            this.updateSettings({ paragraphSpacing: Math.min(6, +((this.settings.paragraphSpacing ?? 0.5) + 0.1).toFixed(1)) }))
+            this.updateSettings({ paragraphSpacing: Math.min(6, +((this.settings.paragraphSpacing ?? 0.5) + 0.1).toFixed(2)) }))
 
         $('#mw-dec').addEventListener('click', () =>
             this.updateSettings({ maxWidth: Math.max(200, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) - 40) }))
+        $('#mw-dec-1').addEventListener('click', () =>
+            this.updateSettings({ maxWidth: Math.max(200, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) - 1) }))
         bindStepperInput('#mw-val', 'maxWidth', 200, 8000)
+        $('#mw-inc-1').addEventListener('click', () =>
+            this.updateSettings({ maxWidth: Math.min(8000, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) + 1) }))
         $('#mw-inc').addEventListener('click', () =>
             this.updateSettings({ maxWidth: Math.min(8000, (this.settings.maxWidth || DEFAULT_SETTINGS.maxWidth) + 40) }))
 
         $('#mh-dec').addEventListener('click', () =>
             this.updateSettings({ maxHeight: Math.max(200, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) - 40) }))
+        $('#mh-dec-1').addEventListener('click', () =>
+            this.updateSettings({ maxHeight: Math.max(200, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) - 1) }))
         bindStepperInput('#mh-val', 'maxHeight', 200, 8000)
+        $('#mh-inc-1').addEventListener('click', () =>
+            this.updateSettings({ maxHeight: Math.min(8000, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) + 1) }))
         $('#mh-inc').addEventListener('click', () =>
             this.updateSettings({ maxHeight: Math.min(8000, (this.settings.maxHeight || DEFAULT_SETTINGS.maxHeight) + 40) }))
 
         $('#middle-zone-dec').addEventListener('click', () =>
-            this.updateSettings({ middleZoneMaxWidth: Math.max(0, (this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) - 1) }))
-        bindStepperInput('#middle-zone-val', 'middleZoneMaxWidth', 0, 100)
+            this.updateSettings({ middleZoneMaxWidth: Math.max(0, +((this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) - 2).toFixed(1)) }))
+        $('#middle-zone-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ middleZoneMaxWidth: Math.max(0, +((this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) - 0.5).toFixed(1)) }))
+        bindStepperInput('#middle-zone-val', 'middleZoneMaxWidth', 0, 100, 1)
+        $('#middle-zone-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ middleZoneMaxWidth: Math.min(100, +((this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) + 0.5).toFixed(1)) }))
         $('#middle-zone-inc').addEventListener('click', () =>
-            this.updateSettings({ middleZoneMaxWidth: Math.min(100, (this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) + 1) }))
+            this.updateSettings({ middleZoneMaxWidth: Math.min(100, +((this.settings.middleZoneMaxWidth ?? DEFAULT_SETTINGS.middleZoneMaxWidth) + 2).toFixed(1)) }))
 
         $('#top-zone-dec').addEventListener('click', () =>
-            this.updateSettings({ topZoneHeight: Math.max(0, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) - 5) }))
+            this.updateSettings({ topZoneHeight: Math.max(0, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) - 10) }))
+        $('#top-zone-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ topZoneHeight: Math.max(0, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) - 1) }))
         bindStepperInput('#top-zone-val', 'topZoneHeight', 0, 300)
+        $('#top-zone-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ topZoneHeight: Math.min(300, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) + 1) }))
         $('#top-zone-inc').addEventListener('click', () =>
-            this.updateSettings({ topZoneHeight: Math.min(300, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) + 5) }))
+            this.updateSettings({ topZoneHeight: Math.min(300, (this.settings.topZoneHeight ?? DEFAULT_SETTINGS.topZoneHeight) + 10) }))
 
         $('#bottom-zone-dec').addEventListener('click', () =>
-            this.updateSettings({ bottomZoneHeight: Math.max(0, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) - 5) }))
+            this.updateSettings({ bottomZoneHeight: Math.max(0, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) - 10) }))
+        $('#bottom-zone-dec-fine').addEventListener('click', () =>
+            this.updateSettings({ bottomZoneHeight: Math.max(0, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) - 1) }))
         bindStepperInput('#bottom-zone-val', 'bottomZoneHeight', 0, 300)
+        $('#bottom-zone-inc-fine').addEventListener('click', () =>
+            this.updateSettings({ bottomZoneHeight: Math.min(300, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) + 1) }))
         $('#bottom-zone-inc').addEventListener('click', () =>
-            this.updateSettings({ bottomZoneHeight: Math.min(300, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) + 5) }))
+            this.updateSettings({ bottomZoneHeight: Math.min(300, (this.settings.bottomZoneHeight ?? DEFAULT_SETTINGS.bottomZoneHeight) + 10) }))
 
         $('#columns-picker').addEventListener('click', e => {
             const btn = e.target.closest('[data-columns]')
@@ -811,24 +853,32 @@ class FoliatePWA {
             }
             $(`#${prefix}-dec`).addEventListener('click', () => {
                 const cur = this.getMargins()[key.slice(6).toLowerCase()]
-                this.updateSettings(makeMarginPatch(Math.max(0, cur - 1)))
+                this.updateSettings(makeMarginPatch(Math.max(0, +(cur - 1).toFixed(1))))
+            })
+            $(`#${prefix}-dec-fine`).addEventListener('click', () => {
+                const cur = this.getMargins()[key.slice(6).toLowerCase()]
+                this.updateSettings(makeMarginPatch(Math.max(0, +(cur - 0.1).toFixed(1))))
             })
             const input = $(`#${prefix}-val`)
             input.addEventListener('input', () => {
                 const n = Number(input.value)
                 if (!Number.isFinite(n)) return
-                this.updateSettings(makeMarginPatch(Math.max(0, Math.min(25, Math.round(n)))))
+                this.updateSettings(makeMarginPatch(Math.max(0, Math.min(25, +n.toFixed(1)))))
             })
             input.addEventListener('blur', () => {
                 const n = Number(input.value)
                 const fallback = this.getMargins()[key.slice(6).toLowerCase()]
-                const clamped = Number.isFinite(n) ? Math.max(0, Math.min(25, Math.round(n))) : fallback
+                const clamped = Number.isFinite(n) ? Math.max(0, Math.min(25, +n.toFixed(1))) : fallback
                 input.value = clamped
                 this.updateSettings(makeMarginPatch(clamped))
             })
+            $(`#${prefix}-inc-fine`).addEventListener('click', () => {
+                const cur = this.getMargins()[key.slice(6).toLowerCase()]
+                this.updateSettings(makeMarginPatch(Math.min(25, +(cur + 0.1).toFixed(1))))
+            })
             $(`#${prefix}-inc`).addEventListener('click', () => {
                 const cur = this.getMargins()[key.slice(6).toLowerCase()]
-                this.updateSettings(makeMarginPatch(Math.min(25, cur + 1)))
+                this.updateSettings(makeMarginPatch(Math.min(25, +(cur + 1).toFixed(1))))
             })
         }
 

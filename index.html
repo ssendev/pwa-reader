@@ -255,63 +255,77 @@
             <div class="setting-row" data-no-focus>
                 <label>UI Font Size (px)</label>
                 <div class="stepper">
-                    <button id="ui-font-dec" aria-label="Decrease UI font size">A-</button>
-                    <input id="ui-font-size-val" class="stepper-input" type="number" min="6" max="48" step="1" placeholder="16" aria-label="UI font size">
-                    <button id="ui-font-inc" aria-label="Increase UI font size">A+</button>
+                    <button id="ui-font-dec" class="stepper-coarse" aria-label="Decrease UI font size by 1px">-</button>
+                    <button id="ui-font-dec-fine" aria-label="Decrease UI font size by 0.1px">-</button>
+                    <input id="ui-font-size-val" class="stepper-input" type="number" min="6" max="48" step="0.1" placeholder="16" aria-label="UI font size">
+                    <button id="ui-font-inc-fine" aria-label="Increase UI font size by 0.1px">+</button>
+                    <button id="ui-font-inc" class="stepper-coarse" aria-label="Increase UI font size by 1px">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Book Size (rem)</label>
                 <div class="stepper">
-                    <button id="book-size-dec" aria-label="Decrease book size">-</button>
-                    <input id="book-size-val" class="stepper-input" type="number" min="3" max="120" step="0.5" placeholder="8.5" aria-label="Book size">
-                    <button id="book-size-inc" aria-label="Increase book size">+</button>
+                    <button id="book-size-dec" class="stepper-coarse" aria-label="Decrease book size by 2">-</button>
+                    <button id="book-size-dec-fine" aria-label="Decrease book size by 0.25">-</button>
+                    <input id="book-size-val" class="stepper-input" type="number" min="3" max="120" step="0.25" placeholder="8.5" aria-label="Book size">
+                    <button id="book-size-inc-fine" aria-label="Increase book size by 0.25">+</button>
+                    <button id="book-size-inc" class="stepper-coarse" aria-label="Increase book size by 2">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Font Size (px)</label>
                 <div class="stepper">
-                    <button id="font-dec" aria-label="Decrease font size">A-</button>
-                    <input id="font-size-val" class="stepper-input" type="number" min="6" max="64" step="1" placeholder="18" aria-label="Font size">
-                    <button id="font-inc" aria-label="Increase font size">A+</button>
+                    <button id="font-dec" class="stepper-coarse" aria-label="Decrease font size by 1px">-</button>
+                    <button id="font-dec-fine" aria-label="Decrease font size by 0.1px">-</button>
+                    <input id="font-size-val" class="stepper-input" type="number" min="6" max="64" step="0.1" placeholder="18" aria-label="Font size">
+                    <button id="font-inc-fine" aria-label="Increase font size by 0.1px">+</button>
+                    <button id="font-inc" class="stepper-coarse" aria-label="Increase font size by 1px">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Font Weight</label>
                 <div class="stepper">
-                    <button id="fw-dec" aria-label="Decrease font weight">-</button>
-                    <input id="fw-val" class="stepper-input" type="number" min="100" max="900" step="100" placeholder="400" aria-label="Font weight">
-                    <button id="fw-inc" aria-label="Increase font weight">+</button>
+                    <button id="fw-dec" class="stepper-coarse" aria-label="Decrease font weight by 100">-</button>
+                    <button id="fw-dec-fine" aria-label="Decrease font weight by 10">-</button>
+                    <input id="fw-val" class="stepper-input" type="number" min="100" max="900" step="10" placeholder="400" aria-label="Font weight">
+                    <button id="fw-inc-fine" aria-label="Increase font weight by 10">+</button>
+                    <button id="fw-inc" class="stepper-coarse" aria-label="Increase font weight by 100">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Line Spacing</label>
                 <div class="stepper">
-                    <button id="lh-dec" aria-label="Decrease line spacing">-</button>
-                    <input id="lh-val" class="stepper-input" type="number" min="0" max="3" step="0.1" placeholder="1.5" aria-label="Line spacing">
-                    <button id="lh-inc" aria-label="Increase line spacing">+</button>
+                    <button id="lh-dec" class="stepper-coarse" aria-label="Decrease line spacing by 0.1">-</button>
+                    <button id="lh-dec-fine" aria-label="Decrease line spacing by 0.01">-</button>
+                    <input id="lh-val" class="stepper-input" type="number" min="0" max="3" step="0.01" placeholder="1.5" aria-label="Line spacing">
+                    <button id="lh-inc-fine" aria-label="Increase line spacing by 0.01">+</button>
+                    <button id="lh-inc" class="stepper-coarse" aria-label="Increase line spacing by 0.1">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Letter Spacing (em)</label>
                 <div class="stepper">
-                    <button id="ls-dec" aria-label="Decrease letter spacing">-</button>
-                    <input id="ls-val" class="stepper-input" type="number" min="-0.2" max="0.6" step="0.02" placeholder="0" aria-label="Letter spacing">
-                    <button id="ls-inc" aria-label="Increase letter spacing">+</button>
+                    <button id="ls-dec" class="stepper-coarse" aria-label="Decrease letter spacing by 0.02">-</button>
+                    <button id="ls-dec-fine" aria-label="Decrease letter spacing by 0.002">-</button>
+                    <input id="ls-val" class="stepper-input" type="number" min="-0.2" max="0.6" step="0.002" placeholder="0" aria-label="Letter spacing">
+                    <button id="ls-inc-fine" aria-label="Increase letter spacing by 0.002">+</button>
+                    <button id="ls-inc" class="stepper-coarse" aria-label="Increase letter spacing by 0.02">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Paragraph Gap (em)</label>
                 <div class="stepper">
-                    <button id="ps-dec" aria-label="Decrease paragraph spacing">-</button>
-                    <input id="ps-val" class="stepper-input" type="number" min="0" max="6" step="0.1" placeholder="0.5" aria-label="Paragraph spacing">
-                    <button id="ps-inc" aria-label="Increase paragraph spacing">+</button>
+                    <button id="ps-dec" class="stepper-coarse" aria-label="Decrease paragraph spacing by 0.1">-</button>
+                    <button id="ps-dec-fine" aria-label="Decrease paragraph spacing by 0.01">-</button>
+                    <input id="ps-val" class="stepper-input" type="number" min="0" max="6" step="0.01" placeholder="0.5" aria-label="Paragraph spacing">
+                    <button id="ps-inc-fine" aria-label="Increase paragraph spacing by 0.01">+</button>
+                    <button id="ps-inc" class="stepper-coarse" aria-label="Increase paragraph spacing by 0.1">+</button>
                 </div>
             </div>
 
@@ -343,36 +357,44 @@
                 <div class="setting-row">
                     <label>Margin Top (%)</label>
                     <div class="stepper">
-                        <button id="mt-dec" aria-label="Decrease top margin">-</button>
-                        <input id="mt-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Top margin">
-                        <button id="mt-inc" aria-label="Increase top margin">+</button>
+                        <button id="mt-dec" class="stepper-coarse" aria-label="Decrease top margin by 1">-</button>
+                        <button id="mt-dec-fine" aria-label="Decrease top margin by 0.1">-</button>
+                        <input id="mt-val" class="stepper-input" type="number" min="0" max="25" step="0.1" placeholder="6" aria-label="Top margin">
+                        <button id="mt-inc-fine" aria-label="Increase top margin by 0.1">+</button>
+                        <button id="mt-inc" class="stepper-coarse" aria-label="Increase top margin by 1">+</button>
                     </div>
                 </div>
 
                 <div class="setting-row">
                     <label>Margin Bottom (%)</label>
                     <div class="stepper">
-                        <button id="mb-dec" aria-label="Decrease bottom margin">-</button>
-                        <input id="mb-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="6" aria-label="Bottom margin">
-                        <button id="mb-inc" aria-label="Increase bottom margin">+</button>
+                        <button id="mb-dec" class="stepper-coarse" aria-label="Decrease bottom margin by 1">-</button>
+                        <button id="mb-dec-fine" aria-label="Decrease bottom margin by 0.1">-</button>
+                        <input id="mb-val" class="stepper-input" type="number" min="0" max="25" step="0.1" placeholder="6" aria-label="Bottom margin">
+                        <button id="mb-inc-fine" aria-label="Increase bottom margin by 0.1">+</button>
+                        <button id="mb-inc" class="stepper-coarse" aria-label="Increase bottom margin by 1">+</button>
                     </div>
                 </div>
 
                 <div class="setting-row">
                     <label>Margin Left (%)</label>
                     <div class="stepper">
-                        <button id="ml-dec" aria-label="Decrease left margin">-</button>
-                        <input id="ml-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Left margin">
-                        <button id="ml-inc" aria-label="Increase left margin">+</button>
+                        <button id="ml-dec" class="stepper-coarse" aria-label="Decrease left margin by 1">-</button>
+                        <button id="ml-dec-fine" aria-label="Decrease left margin by 0.1">-</button>
+                        <input id="ml-val" class="stepper-input" type="number" min="0" max="25" step="0.1" placeholder="7" aria-label="Left margin">
+                        <button id="ml-inc-fine" aria-label="Increase left margin by 0.1">+</button>
+                        <button id="ml-inc" class="stepper-coarse" aria-label="Increase left margin by 1">+</button>
                     </div>
                 </div>
 
                 <div class="setting-row">
                     <label>Margin Right (%)</label>
                     <div class="stepper">
-                        <button id="mr-dec" aria-label="Decrease right margin">-</button>
-                        <input id="mr-val" class="stepper-input" type="number" min="0" max="25" step="1" placeholder="7" aria-label="Right margin">
-                        <button id="mr-inc" aria-label="Increase right margin">+</button>
+                        <button id="mr-dec" class="stepper-coarse" aria-label="Decrease right margin by 1">-</button>
+                        <button id="mr-dec-fine" aria-label="Decrease right margin by 0.1">-</button>
+                        <input id="mr-val" class="stepper-input" type="number" min="0" max="25" step="0.1" placeholder="7" aria-label="Right margin">
+                        <button id="mr-inc-fine" aria-label="Increase right margin by 0.1">+</button>
+                        <button id="mr-inc" class="stepper-coarse" aria-label="Increase right margin by 1">+</button>
                     </div>
                 </div>
             </div>
@@ -380,45 +402,55 @@
             <div class="setting-row">
                 <label>Max Width (px)</label>
                 <div class="stepper">
-                    <button id="mw-dec" aria-label="Decrease max width">-</button>
-                    <input id="mw-val" class="stepper-input" type="number" min="200" max="8000" step="40" placeholder="720" aria-label="Max width">
-                    <button id="mw-inc" aria-label="Increase max width">+</button>
+                    <button id="mw-dec" class="stepper-coarse" aria-label="Decrease max width by 40px">-</button>
+                    <button id="mw-dec-1" aria-label="Decrease max width by 1px">-</button>
+                    <input id="mw-val" class="stepper-input" type="number" min="200" max="8000" step="1" placeholder="720" aria-label="Max width">
+                    <button id="mw-inc-1" aria-label="Increase max width by 1px">+</button>
+                    <button id="mw-inc" class="stepper-coarse" aria-label="Increase max width by 40px">+</button>
                 </div>
             </div>
 
             <div class="setting-row">
                 <label>Max Height (px)</label>
                 <div class="stepper">
-                    <button id="mh-dec" aria-label="Decrease max height">-</button>
-                    <input id="mh-val" class="stepper-input" type="number" min="200" max="8000" step="40" placeholder="1440" aria-label="Max height">
-                    <button id="mh-inc" aria-label="Increase max height">+</button>
+                    <button id="mh-dec" class="stepper-coarse" aria-label="Decrease max height by 40px">-</button>
+                    <button id="mh-dec-1" aria-label="Decrease max height by 1px">-</button>
+                    <input id="mh-val" class="stepper-input" type="number" min="200" max="8000" step="1" placeholder="1440" aria-label="Max height">
+                    <button id="mh-inc-1" aria-label="Increase max height by 1px">+</button>
+                    <button id="mh-inc" class="stepper-coarse" aria-label="Increase max height by 40px">+</button>
                 </div>
             </div>
 
             <div class="setting-row" id="middle-zone-setting">
                 <label for="middle-zone-val">Middle Zone Max Width (em)</label>
                 <div class="stepper">
-                    <button id="middle-zone-dec" aria-label="Decrease middle touch zone max width">-</button>
-                    <input id="middle-zone-val" class="stepper-input" type="number" min="0" max="100" step="1" placeholder="10" aria-label="Middle touch zone max width">
-                    <button id="middle-zone-inc" aria-label="Increase middle touch zone max width">+</button>
+                    <button id="middle-zone-dec" class="stepper-coarse" aria-label="Decrease middle touch zone max width by 2">-</button>
+                    <button id="middle-zone-dec-fine" aria-label="Decrease middle touch zone max width by 0.5">-</button>
+                    <input id="middle-zone-val" class="stepper-input" type="number" min="0" max="100" step="0.5" placeholder="10" aria-label="Middle touch zone max width">
+                    <button id="middle-zone-inc-fine" aria-label="Increase middle touch zone max width by 0.5">+</button>
+                    <button id="middle-zone-inc" class="stepper-coarse" aria-label="Increase middle touch zone max width by 2">+</button>
                 </div>
             </div>
 
             <div class="setting-row" id="top-zone-setting">
                 <label for="top-zone-val">Top Zone (px)</label>
                 <div class="stepper">
-                    <button id="top-zone-dec" aria-label="Decrease top touch zone height">-</button>
-                    <input id="top-zone-val" class="stepper-input" type="number" min="0" max="300" step="5" placeholder="60" aria-label="Top touch zone height in px">
-                    <button id="top-zone-inc" aria-label="Increase top touch zone height">+</button>
+                    <button id="top-zone-dec" class="stepper-coarse" aria-label="Decrease top touch zone height by 10px">-</button>
+                    <button id="top-zone-dec-fine" aria-label="Decrease top touch zone height by 1px">-</button>
+                    <input id="top-zone-val" class="stepper-input" type="number" min="0" max="300" step="1" placeholder="60" aria-label="Top touch zone height in px">
+                    <button id="top-zone-inc-fine" aria-label="Increase top touch zone height by 1px">+</button>
+                    <button id="top-zone-inc" class="stepper-coarse" aria-label="Increase top touch zone height by 10px">+</button>
                 </div>
             </div>
 
             <div class="setting-row" id="bottom-zone-setting">
                 <label for="bottom-zone-val">Bottom Zone (px)</label>
                 <div class="stepper">
-                    <button id="bottom-zone-dec" aria-label="Decrease bottom touch zone height">-</button>
-                    <input id="bottom-zone-val" class="stepper-input" type="number" min="0" max="300" step="5" placeholder="60" aria-label="Bottom touch zone height in px">
-                    <button id="bottom-zone-inc" aria-label="Increase bottom touch zone height">+</button>
+                    <button id="bottom-zone-dec" class="stepper-coarse" aria-label="Decrease bottom touch zone height by 10px">-</button>
+                    <button id="bottom-zone-dec-fine" aria-label="Decrease bottom touch zone height by 1px">-</button>
+                    <input id="bottom-zone-val" class="stepper-input" type="number" min="0" max="300" step="1" placeholder="60" aria-label="Bottom touch zone height in px">
+                    <button id="bottom-zone-inc-fine" aria-label="Increase bottom touch zone height by 1px">+</button>
+                    <button id="bottom-zone-inc" class="stepper-coarse" aria-label="Increase bottom touch zone height by 10px">+</button>
                 </div>
             </div>
 
