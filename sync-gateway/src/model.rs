@@ -73,6 +73,8 @@ pub struct DeviceBookState {
     pub device_name: String,
     #[serde(default)]
     pub cfi: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_line_cfi: Option<String>,
     #[serde(default)]
     pub fraction: f64,
     #[serde(default)]
