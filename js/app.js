@@ -3491,6 +3491,19 @@ class FoliatePWA {
         const dialog = $('#about-dialog')
         if (!dialog.open) dialog.showModal()
         if (updateHash) this.setHashPanel('about')
+        const verEl = $('#about-version')
+        if (verEl && 'caches' in window) {
+            caches.keys().then(keys => {
+                const match = keys
+                    .map(k => k.match(/^foliate-pwa-(v\d+)$/))
+                    .filter(Boolean)
+                    .sort((a, b) => Number(b[1].slice(1)) - Number(a[1].slice(1)))[0]
+                if (match) {
+                    verEl.textContent = match[1]
+                    verEl.classList.remove('hidden')
+                }
+            }).catch(() => {})
+        }
     }
 
     closeModals({ updateHash = true } = {}) {
