@@ -2827,6 +2827,7 @@ class FoliatePWA {
         this.lockedReaderWidth = 0
         this.updateReaderHeightLock()
         this.currentCfi = record.lastCfi || null
+        this.currentTopLineCfi = record.lastTopLineCfi || null
         this.lastSavedCfi = record.lastCfi || null
         this.isRestoringLocation = true
         this.isProgrammaticNavigation = false
@@ -3087,6 +3088,7 @@ class FoliatePWA {
     onRelocate({ detail }) {
         const { fraction, location, tocItem, pageItem, cfi } = detail
         this.currentCfi = cfi || null
+        this.currentTopLineCfi = this.getTopLineCfi(detail)
         this.currentChapter = tocItem?.label || ''
         this.currentFraction = fraction || 0
         this.updateBookmarkButton()
@@ -3117,7 +3119,7 @@ class FoliatePWA {
 
             if (cfi && cfi !== this.lastSavedCfi) {
                 this.lastSavedCfi = cfi
-                const topLineCfi = this.getTopLineCfi(detail)
+                const topLineCfi = this.currentTopLineCfi || this.getTopLineCfi(detail)
                 const deviceId = this.sync?.deviceId || 'local'
                 const now = Date.now()
                 ;(async () => {
@@ -3272,29 +3274,37 @@ class FoliatePWA {
         }
     }
 
+    isBookmarkAtCurrentPage(bmCfi) {
+        if (!bmCfi) return false
+        return (Boolean(this.currentTopLineCfi) && bmCfi === this.currentTopLineCfi)
+            || (Boolean(this.currentCfi) && bmCfi === this.currentCfi)
+    }
+
     updateBookmarkButton() {
-        const active = Boolean(this.currentCfi && this.currentBookmarks.some(b => b.cfi === this.currentCfi))
+        const active = this.currentBookmarks.some(b => this.isBookmarkAtCurrentPage(b.cfi))
         $('#bookmark-btn')?.classList.toggle('bookmarked', active)
         document.querySelectorAll('#bookmarks-view .bookmark-item').forEach(el => {
-            el.classList.toggle('active', Boolean(this.currentCfi && el.dataset.cfi === this.currentCfi))
+            el.classList.toggle('active', this.isBookmarkAtCurrentPage(el.dataset.cfi))
         })
     }
 
     async toggleBookmark() {
-        if (!this.currentBookId || !this.currentCfi) return
+        const targetCfi = this.currentTopLineCfi || this.currentCfi
+        if (!this.currentBookId || !targetCfi) return
         const book = await getBook(this.currentBookId)
         if (!book) return
         const contentHash = book.contentHash || book.id
-        const idx = this.currentBookmarks.findIndex(b => b.cfi === this.currentCfi)
+        const idx = this.currentBookmarks.findIndex(b => this.isBookmarkAtCurrentPage(b.cfi))
         const now = Date.now()
         const deviceId = this.sync?.deviceId || 'local'
-        const prev = await getBookmark(contentHash, this.currentCfi)
+        const bmCfi = idx >= 0 ? this.currentBookmarks[idx].cfi : targetCfi
+        const prev = await getBookmark(contentHash, bmCfi)
         if (idx >= 0) {
             if (!await this.showConfirm('Remove this bookmark?', { danger: true, okLabel: 'Remove' })) return
             const removed = this.currentBookmarks.splice(idx, 1)[0]
             await saveBookmark({
                 contentHash,
-                cfi: this.currentCfi,
+                cfi: bmCfi,
                 label: removed?.label || '',
                 chapter: removed?.chapter || '',
                 fraction: removed?.fraction || 0,
@@ -3306,7 +3316,7 @@ class FoliatePWA {
         } else {
             const bm = {
                 contentHash,
-                cfi: this.currentCfi,
+                cfi: bmCfi,
                 label: '',
                 chapter: this.currentChapter || '',
                 fraction: this.currentFraction || 0,
@@ -3318,7 +3328,7 @@ class FoliatePWA {
             await saveBookmark(bm)
             this.showToast('Bookmarked')
         }
-        this.sync?.notifyBookmarkChanged(contentHash, this.currentCfi)
+        this.sync?.notifyBookmarkChanged(contentHash, bmCfi)
         this.updateBookmarkButton()
         this.renderBookmarks()
     }
@@ -3335,7 +3345,7 @@ class FoliatePWA {
             const row = document.createElement('div')
             row.className = 'bookmark-item'
             row.dataset.cfi = bm.cfi
-            if (this.currentCfi && bm.cfi === this.currentCfi) row.classList.add('active')
+            if (this.isBookmarkAtCurrentPage(bm.cfi)) row.classList.add('active')
             const label = document.createElement('span')
             const baseText = bm.chapter || (bm.label ? bm.label.replace(/\s*\(\d+%\)$/, '') : '') || 'Bookmark'
             if (this.settings.showBookmarkProgress && typeof bm.fraction === 'number') {
