@@ -1762,6 +1762,25 @@ foliate-view {
     text-overflow: ellipsis;
 }
 
+.sync-peer-edit-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    flex-shrink: 0;
+    color: var(--text-muted);
+}
+
+.sync-peer-edit-btn .icon {
+    width: 13px;
+    height: 13px;
+}
+
+.sync-peer-color {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+}
+
 .sync-peer-badge {
     flex-shrink: 0;
     font-size: 0.68rem;

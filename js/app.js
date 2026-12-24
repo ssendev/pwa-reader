@@ -10,15 +10,23 @@ import {
     saveBook,
     updateBookProgress,
     deleteBook,
+    getBookFile,
+    saveBookFile,
+    getPositionsForBook,
+    savePosition,
+    getBookmarksForBook,
+    getBookmark,
+    saveBookmark,
+    getAllDeviceRecords,
+    getDeviceRecord,
     getSettings,
     saveSettings,
     getAllPeers,
 } from './db.js'
 import {
-    recordLocalNavigation,
-    restoreBookPosition,
-    ensureBookSyncFields,
+    buildLocalNavigationUpdate,
     isBookGloballyDeleted,
+    hlcTick,
 } from './sync-model.js'
 import {
     SyncManager,
@@ -137,12 +145,12 @@ function defaultColorForDevice(deviceId) {
     return DEVICE_POSITION_COLORS[hashDeviceId(deviceId) % DEVICE_POSITION_COLORS.length]
 }
 
-function getDeviceColorMap(deviceStates) {
+function getDeviceColorMap(deviceIds, deviceMap = null) {
     const map = new Map()
-    const ids = Object.keys(deviceStates || {}).sort()
+    const ids = [...new Set(deviceIds || [])].sort()
     const used = new Set()
     for (const id of ids) {
-        const explicit = deviceStates[id]?.deviceColor
+        const explicit = deviceMap?.get(id)?.color
         if (explicit) {
             map.set(id, explicit)
             const paletteIdx = DEVICE_POSITION_COLORS.findIndex(c => c.toLowerCase() === explicit.toLowerCase())
@@ -583,6 +591,7 @@ class FoliatePWA {
                 if ($('#sync-dialog')?.open) this.renderSyncTransfers()
             },
             onLibraryChanged: () => this.onSyncLibraryChanged(),
+            onThemesOrFontsChanged: () => this.onSyncThemesOrFontsChanged(),
             onBookPositionSynced: info => this.onBookPositionSynced(info),
             onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
             onPeerPaired: peer => this.onPeerPaired(peer),
@@ -871,9 +880,14 @@ class FoliatePWA {
                 this.updateSettings({ customDraft: { ...this.settings.customDraft, ...patch } })
             } else if (this.settings.theme?.startsWith('custom:')) {
                 const id = this.settings.theme.slice(7)
-                const list = (this.settings.customThemes || []).map(t =>
-                    t.id === id ? { ...t, ...patch } : t)
+                let updatedTheme = null
+                const list = (this.settings.customThemes || []).map(t => {
+                    if (t.id !== id) return t
+                    updatedTheme = { ...t, ...patch }
+                    return updatedTheme
+                })
                 this.updateSettings({ customThemes: list })
+                if (updatedTheme) this.sync?.saveAndSyncTheme(updatedTheme)
             }
         }
 
@@ -901,8 +915,12 @@ class FoliatePWA {
                 }
                 const list = [...(this.settings.customThemes || []), saved]
                 this.updateSettings({ theme: `custom:${id}`, customThemes: list })
+                this.sync?.saveAndSyncTheme(saved)
                 this.showToast(`Saved "${saved.name}"`)
             } else if (this.settings.theme?.startsWith('custom:')) {
+                const id = this.settings.theme.slice(7)
+                const target = (this.settings.customThemes || []).find(t => t.id === id)
+                if (target) this.sync?.saveAndSyncTheme(target)
                 this.showToast('Theme updated')
             }
         })
@@ -914,6 +932,7 @@ class FoliatePWA {
             if (!confirm(`Delete theme "${target?.name || 'Custom'}"?`)) return
             const list = (this.settings.customThemes || []).filter(t => t.id !== id)
             this.updateSettings({ theme: 'system', customThemes: list })
+            this.sync?.deleteAndSyncTheme(id)
             this.showToast('Theme deleted')
         })
 
@@ -1259,6 +1278,7 @@ class FoliatePWA {
             if (!target) return
             if (!confirm(`Delete saved font "${target.name}"?`)) return
             const nextList = list.filter(f => f.id !== id)
+            this.sync?.deleteAndSyncFont(id)
             this.updateSettings({
                 customFonts: nextList,
                 fontFamily: 'serif',
@@ -1279,7 +1299,9 @@ class FoliatePWA {
                 const dataUrl = await blobToDataURL(file)
                 const name = file.name.replace(/\.[^.]+$/, '')
                 const existing = (this.settings.customFonts || []).filter(f => f.name !== name)
-                const entry = { id: Date.now().toString(36), name, dataUrl, css: null }
+                const id = Date.now().toString(36)
+                const entry = { id, name, dataUrl, css: null }
+                await this.sync?.saveAndSyncFont({ id, name, kind: 'file', payload: dataUrl })
                 await this.updateSettings({
                     fontFamily: 'custom',
                     customFontName: name,
@@ -1497,9 +1519,9 @@ class FoliatePWA {
             if (!book) return
             await updateBookProgress(book.id, {
                 completed: !book.completed,
-                completedUpdatedAt: Date.now(),
+                completedHlc: hlcTick(book.completedHlc, this.sync?.deviceId || 'local', Date.now()),
             })
-            this.sync?.notifyLocalBookChanged(book.id, { immediate: true })
+            this.sync?.notifyBookMetaChanged(book.id)
             await this.renderLibrary()
         })
         $('#ctx-download-btn').addEventListener('click', () => {
@@ -1615,7 +1637,7 @@ class FoliatePWA {
 
     openContextMenu(book, x, y) {
         this.contextBook = book
-        const isRemoteOnly = book.hasFile === false || !book.fileBlob
+        const isRemoteOnly = !book.hasFile
         const isGloballyDeleted = isBookGloballyDeleted(book)
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
         $('#ctx-download-btn')?.classList.toggle('hidden', !isRemoteOnly)
@@ -2027,7 +2049,9 @@ class FoliatePWA {
             }
 
             const existing = (this.settings.customFonts || []).filter(f => f.name !== finalName)
-            const entry = { id: Date.now().toString(36), name: finalName, dataUrl: null, css }
+            const id = Date.now().toString(36)
+            const entry = { id, name: finalName, dataUrl: null, css }
+            await this.sync?.saveAndSyncFont({ id, name: finalName, kind: 'css', payload: css })
             await this.updateSettings({
                 fontFamily: 'custom',
                 customFontName: finalName,
@@ -2088,6 +2112,7 @@ class FoliatePWA {
     async updateSettings(patch) {
         this.settings = { ...this.settings, ...patch }
         await saveSettings(this.settings)
+        this.sync?.notifyLocalReaderSettingsChanged(this.settings)
         this.applyThemeUI()
         const marginChanged = patch.marginTop !== undefined || patch.marginBottom !== undefined
             || patch.marginLeft !== undefined || patch.marginRight !== undefined
@@ -2129,14 +2154,14 @@ class FoliatePWA {
 
             if (existing) {
                 id = existing.id
+                await saveBookFile(id, file)
                 await updateBookProgress(id, {
                     title: existing.title || title,
                     author: existing.author || author,
                     coverDataUrl: existing.coverDataUrl || coverDataUrl,
                     coverHash: existing.coverHash || meta.coverHash,
-                    coverUpdatedAt: existing.coverUpdatedAt || meta.coverUpdatedAt,
+                    coverHlc: existing.coverHash ? existing.coverHlc : meta.coverHlc,
                     importVersion: IMPORT_VERSION,
-                    fileBlob: file,
                     fileName: file.name,
                     fileSize: meta.fileSize,
                     mimeType: meta.mimeType,
@@ -2144,10 +2169,11 @@ class FoliatePWA {
                     hiddenLocally: false,
                     lastOpenedAt: now,
                 })
-                this.sync.notifyLocalBookChanged(id, { immediate: true })
+                this.sync.notifyBookMetaChanged(id)
                 this.sync.broadcastAvailableFiles().catch(() => {})
             } else {
                 id = meta.contentHash
+                await saveBookFile(id, file)
                 await saveBook({
                     id,
                     contentHash: meta.contentHash,
@@ -2155,9 +2181,8 @@ class FoliatePWA {
                     author,
                     coverDataUrl,
                     coverHash: meta.coverHash,
-                    coverUpdatedAt: meta.coverUpdatedAt,
+                    coverHlc: meta.coverHlc,
                     importVersion: IMPORT_VERSION,
-                    fileBlob: file,
                     fileName: file.name,
                     fileSize: meta.fileSize,
                     mimeType: meta.mimeType,
@@ -2165,21 +2190,20 @@ class FoliatePWA {
                     hiddenLocally: false,
                     addedAt: now,
                     lastOpenedAt: now,
-                    metaUpdatedAt: now,
-                    completedUpdatedAt: 0,
+                    metaHlc: meta.metaHlc,
+                    completed: false,
+                    completedHlc: meta.completedHlc,
+                    deleteState: null,
                     progressFraction: 0,
                     lastCfi: null,
                     lastChapter: '',
                     locationLabel: '',
-                    deviceStates: {},
                     activeHlc: null,
                     activeSource: null,
                     positionHistory: [],
-                    bookmarks: [],
-                    bookmarkTombstones: {},
                     dismissedDeleteProposals: {},
                 })
-                this.sync.notifyLocalBookChanged(id, { immediate: true })
+                this.sync.notifyBookMetaChanged(id)
                 this.sync.broadcastAvailableFiles().catch(() => {})
             }
 
@@ -2199,7 +2223,7 @@ class FoliatePWA {
         const hasBlob = Boolean(book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/'))
         if (!hasDataUrl && !hasBlob) return null
         if (navigator.serviceWorker?.controller && book.id) {
-            const ver = book.coverHash || book.coverUpdatedAt || '1'
+            const ver = book.coverHash || book.coverHlc?.wall || '1'
             return `./covers/${encodeURIComponent(book.id)}?v=${encodeURIComponent(ver)}`
         }
         if (hasDataUrl) return book.coverDataUrl
@@ -2258,7 +2282,7 @@ class FoliatePWA {
                 return
             }
             const current = card._book
-            const isRemoteOnly = current.hasFile === false || !current.fileBlob
+            const isRemoteOnly = !current.hasFile
             if (isRemoteOnly) {
                 this.openDownloadDialog(current)
             } else {
@@ -2285,7 +2309,7 @@ class FoliatePWA {
 
     updateBookCard(card, book) {
         card._book = book
-        const isRemoteOnly = book.hasFile === false || !book.fileBlob
+        const isRemoteOnly = !book.hasFile
         const isGloballyDeleted = isBookGloballyDeleted(book)
         card.classList.toggle('remote-only', isRemoteOnly)
         card.classList.toggle('locally-deleted', Boolean(book.hiddenLocally))
@@ -2454,19 +2478,19 @@ class FoliatePWA {
             alert(`"${book.title}" is only deleted locally on this device.\n\nRight-click → Undelete to restore it.`)
             return
         }
-        const peers = await getAllPeers()
-        const proposedAt = book.deleteProposal?.proposedAt || 0
-        const proposerId = book.deleteProposal?.deviceId || ''
-        const acks = book.deleteAckedBy || {}
         const myId = this.sync?.deviceId || ''
+        const peers = await getAllPeers(myId)
+        const ds = book.deleteState || {}
+        const proposerId = ds.proposedBy || ''
+        const ackSet = new Set(ds.ackedBy || [])
         const allDevices = [
             ...(myId ? [{ id: myId, name: `${this.sync.deviceName} (this device)` }] : []),
-            ...peers.map(p => ({ id: p.endpointId, name: p.name || 'Paired Device' })),
+            ...peers.map(p => ({ id: p.deviceId, name: p.name || 'Paired Device' })),
         ]
         const acked = []
         const waiting = []
         for (const d of allDevices) {
-            if (d.id === proposerId || (acks[d.id] || 0) >= proposedAt) {
+            if (d.id === proposerId || ackSet.has(d.id)) {
                 acked.push(`✓ ${d.name}`)
             } else {
                 waiting.push(`○ ${d.name}`)
@@ -2487,7 +2511,8 @@ class FoliatePWA {
     async openBook(id, { updateHash = true } = {}) {
         const record = await getBook(id)
         if (!record) return
-        if (record.hasFile === false || !record.fileBlob) {
+        const fileBlob = record.hasFile ? await getBookFile(record.id) : null
+        if (!record.hasFile || !fileBlob) {
             this.openDownloadDialog(record)
             return
         }
@@ -2503,7 +2528,7 @@ class FoliatePWA {
         this.isRestoringLocation = true
         this.isProgrammaticNavigation = false
         this.suppressRelocateUntil = 0
-        this.currentBookmarks = Array.isArray(record.bookmarks) ? [...record.bookmarks] : []
+        this.currentBookmarks = await getBookmarksForBook(record.contentHash || record.id)
         this.renderBookmarks()
         this.renderPositions(record)
         this.updateBookmarkButton()
@@ -2524,9 +2549,9 @@ class FoliatePWA {
         container.append(view)
         this.view = view
 
-        const file = record.fileBlob instanceof File
-            ? record.fileBlob
-            : new File([record.fileBlob], record.fileName || 'book.epub')
+        const file = fileBlob instanceof File
+            ? fileBlob
+            : new File([fileBlob], record.fileName || 'book.epub')
 
         await view.open(file)
 
@@ -2557,7 +2582,8 @@ class FoliatePWA {
         // If the book was synced from another device while closed, offer a quick Undo toast
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
             const prevSnap = record.positionHistory?.[0]
-            const dev = record.activeSource.deviceName || 'another device'
+            const srcDev = record.activeSource.deviceId ? await getDeviceRecord(record.activeSource.deviceId) : null
+            const dev = srcDev?.name || record.activeSource.deviceName || 'another device'
             const when = record.activeSource.remoteUpdatedAt ? formatRelativeTime(record.activeSource.remoteUpdatedAt) : ''
             const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
             await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
@@ -2587,10 +2613,10 @@ class FoliatePWA {
         if (!coverSrc && (record.importVersion || 0) < IMPORT_VERSION) {
             extractCoverBlob(book).then(async blob => {
                 const dataUrl = blob ? await blobToDataURL(blob) : null
-                const coverUpdatedAt = Date.now()
-                const updated = await updateBookProgress(id, { coverDataUrl: dataUrl, coverUpdatedAt, importVersion: IMPORT_VERSION })
+                const coverHlc = hlcTick(record.coverHlc, this.sync?.deviceId || 'local', Date.now())
+                const updated = await updateBookProgress(id, { coverDataUrl: dataUrl, coverHlc, importVersion: IMPORT_VERSION })
                 if (dataUrl && this.currentBookId === id) {
-                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverUpdatedAt })
+                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverHlc })
                 }
             }).catch(() => {})
         }
@@ -2782,25 +2808,30 @@ class FoliatePWA {
                 this.lastSavedCfi = cfi
                 const topLineCfi = this.getTopLineCfi(detail)
                 const deviceId = this.sync?.deviceId || 'local'
-                const deviceName = this.sync?.deviceName || 'This device'
-                const deviceColor = this.sync?.deviceColor || ''
-                updateBookProgress(bookId, existing => recordLocalNavigation(existing, {
-                    deviceId,
-                    deviceName,
-                    deviceColor,
-                    cfi,
-                    topLineCfi,
-                    fraction: fraction || 0,
-                    chapter: tocItem?.label || '',
-                    locationLabel: loc,
-                    atEnd,
-                    now: Date.now(),
-                })).then(updated => {
-                    this.sync?.notifyLocalBookChanged(bookId)
+                const now = Date.now()
+                ;(async () => {
+                    const existing = await getBook(bookId)
+                    if (!existing) return
+                    const contentHash = existing.contentHash || existing.id
+                    const allPos = await getPositionsForBook(contentHash)
+                    const { position, bookPatch } = buildLocalNavigationUpdate(existing, allPos, {
+                        deviceId,
+                        cfi,
+                        topLineCfi,
+                        fraction: fraction || 0,
+                        chapter: tocItem?.label || '',
+                        locationLabel: loc,
+                        atEnd,
+                        now,
+                    })
+                    await savePosition(position)
+                    const updated = await updateBookProgress(bookId, bookPatch)
+                    this.sync?.notifyPositionChanged(contentHash)
+                    if (bookPatch.completed) this.sync?.notifyBookMetaChanged(bookId)
                     if (updated && this.lastDrawerTab === 'positions') {
                         this.renderPositions(updated)
                     }
-                })
+                })().catch(err => console.warn('Could not save position:', err))
             }
         }
     }
@@ -2826,17 +2857,23 @@ class FoliatePWA {
         if (!book || this.currentBookId !== book.id || !this.view) return
 
         const myId = this.sync?.deviceId || 'local'
-        const peers = await getAllPeers()
-        const pairedIds = new Set(peers.map(p => p.endpointId))
-        const colorMap = getDeviceColorMap(book.deviceStates)
+        const contentHash = book.contentHash || book.id
+        const [allDevices, peers, positions] = await Promise.all([
+            getAllDeviceRecords(),
+            getAllPeers(myId),
+            getPositionsForBook(contentHash),
+        ])
+        const deviceMap = new Map(allDevices.map(d => [d.deviceId, d]))
+        const pairedIds = new Set(peers.map(p => p.deviceId))
+        const colorMap = getDeviceColorMap(positions.map(p => p.deviceId), deviceMap)
         const desired = new Map()
-        for (const st of Object.values(book.deviceStates || {})) {
+        for (const st of positions) {
             if (!st?.topLineCfi || st.deviceId === myId || !pairedIds.has(st.deviceId)) continue
             desired.set(st.deviceId, {
                 value: st.topLineCfi,
                 color: colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0],
                 deviceId: st.deviceId,
-                deviceName: st.deviceName || 'Other device',
+                deviceName: deviceMap.get(st.deviceId)?.name || 'Other device',
             })
         }
 
@@ -2913,29 +2950,43 @@ class FoliatePWA {
 
     async toggleBookmark() {
         if (!this.currentBookId || !this.currentCfi) return
+        const book = await getBook(this.currentBookId)
+        if (!book) return
+        const contentHash = book.contentHash || book.id
         const idx = this.currentBookmarks.findIndex(b => b.cfi === this.currentCfi)
         const now = Date.now()
-        let removedCfi = null
+        const deviceId = this.sync?.deviceId || 'local'
+        const prev = await getBookmark(contentHash, this.currentCfi)
         if (idx >= 0) {
             if (!confirm('Remove this bookmark?')) return
-            removedCfi = this.currentCfi
-            this.currentBookmarks.splice(idx, 1)
+            const removed = this.currentBookmarks.splice(idx, 1)[0]
+            await saveBookmark({
+                contentHash,
+                cfi: this.currentCfi,
+                label: removed?.label || '',
+                chapter: removed?.chapter || '',
+                fraction: removed?.fraction || 0,
+                createdAt: removed?.createdAt || now,
+                hlc: hlcTick(prev?.hlc, deviceId, now),
+                deleted: true,
+            })
             this.showToast('Bookmark removed')
         } else {
-            this.currentBookmarks.unshift({
+            const bm = {
+                contentHash,
                 cfi: this.currentCfi,
+                label: '',
                 chapter: this.currentChapter || '',
                 fraction: this.currentFraction || 0,
                 createdAt: now,
-            })
+                hlc: hlcTick(prev?.hlc, deviceId, now),
+                deleted: false,
+            }
+            this.currentBookmarks.unshift(bm)
+            await saveBookmark(bm)
             this.showToast('Bookmarked')
         }
-        await updateBookProgress(this.currentBookId, existing => {
-            const tombstones = { ...(existing.bookmarkTombstones || {}) }
-            if (removedCfi) tombstones[removedCfi] = now
-            return { bookmarks: this.currentBookmarks, bookmarkTombstones: tombstones }
-        })
-        this.sync?.notifyLocalBookChanged(this.currentBookId, { immediate: true })
+        this.sync?.notifyBookmarkChanged(contentHash, this.currentCfi)
         this.updateBookmarkButton()
         this.renderBookmarks()
     }
@@ -2968,12 +3019,21 @@ class FoliatePWA {
                 e.stopPropagation()
                 if (!confirm(`Remove bookmark "${baseText}"?`)) return
                 const now = Date.now()
+                const book = await getBook(this.currentBookId)
+                const contentHash = book?.contentHash || this.currentBookId
+                const prev = await getBookmark(contentHash, bm.cfi)
                 this.currentBookmarks = this.currentBookmarks.filter(b => b.cfi !== bm.cfi)
-                await updateBookProgress(this.currentBookId, existing => ({
-                    bookmarks: this.currentBookmarks,
-                    bookmarkTombstones: { ...(existing.bookmarkTombstones || {}), [bm.cfi]: now },
-                }))
-                this.sync?.notifyLocalBookChanged(this.currentBookId, { immediate: true })
+                await saveBookmark({
+                    contentHash,
+                    cfi: bm.cfi,
+                    label: bm.label || '',
+                    chapter: bm.chapter || '',
+                    fraction: bm.fraction || 0,
+                    createdAt: bm.createdAt || now,
+                    hlc: hlcTick(prev?.hlc, this.sync?.deviceId || 'local', now),
+                    deleted: true,
+                })
+                this.sync?.notifyBookmarkChanged(contentHash, bm.cfi)
                 this.updateBookmarkButton()
                 this.renderBookmarks()
             })
@@ -3098,9 +3158,7 @@ class FoliatePWA {
     }
 
     async closeReader({ updateHash = true } = {}) {
-        const closingBookId = this.currentBookId
         this.sync?.flushPendingPushes()
-        if (closingBookId) this.sync?.notifyLocalBookChanged(closingBookId, { immediate: true })
         this.closeModals()
         $('#reader-header').classList.remove('hover-show')
         $('#reader-footer').classList.remove('hover-show', 'revealed')
@@ -3382,7 +3440,7 @@ class FoliatePWA {
 
     async updateSyncHeaderVisibility(status = null) {
         const st = status || this.sync?.getStatusSnapshot?.()
-        const peers = await getAllPeers()
+        const peers = await getAllPeers(this.sync?.deviceId)
         const show = Boolean(st?.enabled || peers.length > 0)
         for (const btn of [$('#library-sync-btn'), $('#reader-sync-btn')]) {
             btn?.classList.toggle('hidden', !show)
@@ -3516,7 +3574,7 @@ class FoliatePWA {
 
     async renderSyncPeers() {
         const list = $('#sync-peers-list')
-        const peers = await getAllPeers()
+        const peers = await getAllPeers(this.sync?.deviceId)
         $('#sync-now-all-btn').classList.toggle('hidden', peers.length === 0 || !this.sync.isEnabled)
         $('#sync-remove-self-btn').classList.toggle('hidden', peers.length === 0)
         list.innerHTML = ''
@@ -3526,7 +3584,7 @@ class FoliatePWA {
         }
         const sortedPeers = [...peers].sort((a, b) => Number(Boolean(b.isGateway)) - Number(Boolean(a.isGateway)))
         for (const peer of sortedPeers) {
-            const online = this.sync.onlinePeers.has(peer.endpointId)
+            const online = this.sync.onlinePeers.has(peer.deviceId)
             const row = document.createElement('div')
             row.className = 'sync-peer-row'
 
@@ -3538,10 +3596,35 @@ class FoliatePWA {
             info.className = 'sync-peer-info'
             const nameEl = document.createElement('div')
             nameEl.className = 'sync-peer-name'
+            const displayName = peer.name || 'Paired Device'
             const nameText = document.createElement('span')
             nameText.className = 'sync-peer-name-text'
-            nameText.textContent = peer.name || 'Paired Device'
+            nameText.textContent = displayName
             nameEl.append(nameText)
+
+            const editNameBtn = document.createElement('button')
+            editNameBtn.className = 'icon-btn sync-peer-edit-btn'
+            editNameBtn.title = 'Rename device'
+            editNameBtn.setAttribute('aria-label', 'Rename device')
+            editNameBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>'
+            editNameBtn.addEventListener('click', async () => {
+                const next = prompt('Device name:', displayName)
+                if (next === null) return
+                const trimmed = next.trim()
+                if (!trimmed || trimmed === displayName) return
+                await this.sync.updateDeviceProfile(peer.deviceId, { name: trimmed })
+                this.renderSyncPeers()
+                if (this.currentBookId) {
+                    const curBook = await getBook(this.currentBookId)
+                    if (curBook) {
+                        this.renderPositions(curBook)
+                        this.refreshDevicePositionHighlights(curBook)
+                    }
+                }
+                this.showToast('Device name saved')
+            })
+            nameEl.append(editNameBtn)
+
             if (peer.isGateway) {
                 const badge = document.createElement('span')
                 badge.className = 'sync-peer-badge'
@@ -3553,14 +3636,35 @@ class FoliatePWA {
             metaEl.textContent = `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
             info.append(nameEl, metaEl)
 
+            let colorInput = null
+            if (!peer.isGateway) {
+                colorInput = document.createElement('input')
+                colorInput.type = 'color'
+                colorInput.className = 'sync-color-input sync-peer-color'
+                colorInput.title = `${displayName} highlight color`
+                colorInput.setAttribute('aria-label', `${displayName} highlight color`)
+                colorInput.value = peer.color || defaultColorForDevice(peer.deviceId)
+                colorInput.addEventListener('change', async () => {
+                    await this.sync.updateDeviceProfile(peer.deviceId, { color: colorInput.value })
+                    if (this.currentBookId) {
+                        const curBook = await getBook(this.currentBookId)
+                        if (curBook) {
+                            this.renderPositions(curBook)
+                            this.refreshDevicePositionHighlights(curBook)
+                        }
+                    }
+                    this.showToast('Device color saved')
+                })
+            }
+
             const syncBtn = document.createElement('button')
             syncBtn.className = 'btn-small btn-secondary'
             syncBtn.textContent = 'Sync'
             syncBtn.disabled = !this.sync.isEnabled
             syncBtn.addEventListener('click', async () => {
                 syncBtn.disabled = true
-                const ok = await this.sync.syncWithPeer(peer.endpointId)
-                this.showToast(ok ? `Synced with ${peer.name}` : `${peer.name} is offline`)
+                const ok = await this.sync.syncWithPeer(peer.deviceId)
+                this.showToast(ok ? `Synced with ${displayName}` : `${displayName} is offline`)
                 this.renderSyncPeers()
             })
 
@@ -3568,13 +3672,13 @@ class FoliatePWA {
             rmBtn.className = 'btn-small btn-danger'
             rmBtn.textContent = 'Remove'
             rmBtn.addEventListener('click', async () => {
-                if (!confirm(`Unpair "${peer.name}"?`)) return
-                await this.sync.removePeer(peer.endpointId)
+                if (!confirm(`Unpair "${displayName}"?`)) return
+                await this.sync.removePeer(peer.deviceId)
                 this.renderSyncPeers()
-                this.showToast(`Removed ${peer.name}`)
+                this.showToast(`Removed ${displayName}`)
             })
 
-            row.append(dot, info, syncBtn, rmBtn)
+            row.append(dot, ...(colorInput ? [colorInput] : []), info, syncBtn, rmBtn)
             list.append(row)
         }
     }
@@ -3679,13 +3783,26 @@ class FoliatePWA {
         if ($('#sync-dialog')?.open) this.renderSyncDialog()
     }
 
+    async onSyncThemesOrFontsChanged() {
+        const fresh = await getSettings()
+        this.settings = {
+            ...this.settings,
+            customThemes: fresh.customThemes,
+            customFonts: fresh.customFonts,
+        }
+        this.applyThemeUI()
+        if (this.view?.renderer && this.settings.theme?.startsWith('custom:')) {
+            this.view.renderer.setStyles?.(getReaderCSS(this.settings))
+        }
+    }
+
     async onSyncLibraryChanged() {
         if (!this.currentBookId) {
             await this.renderLibrary()
         } else {
             const book = await getBook(this.currentBookId)
             if (book) {
-                this.currentBookmarks = Array.isArray(book.bookmarks) ? [...book.bookmarks] : []
+                this.currentBookmarks = await getBookmarksForBook(book.contentHash || book.id)
                 this.renderBookmarks()
                 this.updateBookmarkButton()
                 this.renderPositions(book)
@@ -3712,7 +3829,8 @@ class FoliatePWA {
                 this.refreshDevicePositionHighlights(updated)
             }
             const dev = appliedFrom.deviceName || 'another device'
-            const when = appliedFrom.updatedAt ? formatRelativeTime(appliedFrom.updatedAt) : ''
+            const readTs = appliedFrom.readAt || appliedFrom.updatedAt
+            const when = readTs ? formatRelativeTime(readTs) : ''
             const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
             const undoSnap = displacedPosition?.cfi ? displacedPosition : updated?.positionHistory?.[0]
             if (undoSnap?.cfi) {
@@ -3729,22 +3847,25 @@ class FoliatePWA {
 
     async restoreToPosition(bookId, snapshot) {
         if (!snapshot?.cfi) return
+        const existing = await getBook(bookId)
+        if (!existing) return
+        const contentHash = existing.contentHash || existing.id
         const deviceId = this.sync?.deviceId || 'local'
-        const deviceName = this.sync?.deviceName || 'This device'
-        const deviceColor = this.sync?.deviceColor || ''
-        const updated = await updateBookProgress(bookId, existing => restoreBookPosition(existing, {
+        const allPos = await getPositionsForBook(contentHash)
+        const { position, bookPatch } = buildLocalNavigationUpdate(existing, allPos, {
             deviceId,
-            deviceName,
-            deviceColor,
             cfi: snapshot.cfi,
             topLineCfi: snapshot.topLineCfi || null,
             fraction: snapshot.fraction || 0,
             chapter: snapshot.chapter || '',
             locationLabel: snapshot.locationLabel || '',
+            atEnd: false,
             now: Date.now(),
-        }))
+        })
+        await savePosition(position)
+        const updated = await updateBookProgress(bookId, bookPatch)
         if (updated) {
-            this.sync?.notifyLocalBookChanged(bookId, { immediate: true })
+            this.sync?.notifyPositionChanged(contentHash, { immediate: true })
             if (this.currentBookId === bookId && this.view) {
                 this.isProgrammaticNavigation = true
                 this.lastSavedCfi = snapshot.cfi
@@ -3765,11 +3886,21 @@ class FoliatePWA {
     async renderPositions(book) {
         const container = $('#positions-view')
         if (!container || !book) return
-        const peers = await getAllPeers()
-        const pairedIds = new Set(peers.map(p => p.endpointId))
+        const myId = this.sync?.deviceId || 'local'
+        const contentHash = book.contentHash || book.id
+        const [allDevices, peers, positions] = await Promise.all([
+            getAllDeviceRecords(),
+            getAllPeers(myId),
+            getPositionsForBook(contentHash),
+        ])
+        const deviceMap = new Map(allDevices.map(d => [d.deviceId, d]))
+        const pairedIds = new Set(peers.map(p => p.deviceId))
+        const resolveDevName = (deviceId, fallback) => {
+            if (deviceId === myId) return deviceMap.get(myId)?.name || this.sync?.deviceName || fallback || 'This device'
+            return deviceMap.get(deviceId)?.name || fallback || 'Device'
+        }
         if (this.currentBookId && this.currentBookId !== book.id) return
         container.innerHTML = ''
-        const myId = this.sync?.deviceId || 'local'
         const curFrac = this.currentBookId === book.id && typeof this.currentFraction === 'number'
             ? this.currentFraction
             : (book.progressFraction || 0)
@@ -3798,7 +3929,7 @@ class FoliatePWA {
         const src = book.activeSource
         let provenance = 'Read on this device'
         if (src?.type === 'synced') {
-            provenance = `Synced from ${src.deviceName || 'another device'} · ${formatRelativeTime(src.syncedAt)}`
+            provenance = `Synced from ${resolveDevName(src.deviceId, src.deviceName || 'another device')} · ${formatRelativeTime(src.syncedAt)}`
         } else if (src?.updatedAt) {
             provenance = `Read on this device · ${formatRelativeTime(src.updatedAt)}`
         }
@@ -3814,9 +3945,9 @@ class FoliatePWA {
         container.append(curSec)
 
         // 2. Per-device last read positions (this device + currently paired peers only)
-        const states = Object.values(book.deviceStates || {})
+        const states = positions
             .filter(s => s?.cfi && (s.deviceId === myId || pairedIds.has(s.deviceId)))
-            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+            .sort((a, b) => (b.readAt || 0) - (a.readAt || 0))
 
         const devSec = document.createElement('div')
         devSec.className = 'positions-section'
@@ -3824,7 +3955,7 @@ class FoliatePWA {
         if (!states.length) {
             devSec.innerHTML += '<div class="drawer-empty">No device history yet.</div>'
         } else {
-            const colorMap = getDeviceColorMap(book.deviceStates)
+            const colorMap = getDeviceColorMap(states.map(s => s.deviceId), deviceMap)
             const devLocLabel = states.find(s => s.locationLabel)?.locationLabel || locLabel
             const deltaMap = buildRelativeDeltaLabels(
                 states.map(s => ({ key: s.deviceId, fraction: s.fraction || 0 })),
@@ -3896,7 +4027,7 @@ class FoliatePWA {
                         if (offsetY) dot.style.top = `calc(50% + ${offsetY}px)`
                         dot.style.backgroundColor = color
                         dot.style.color = color
-                        dot.title = `${st.deviceName || 'Device'} (${delta})`
+                        dot.title = `${resolveDevName(st.deviceId)} (${delta})`
                         track.append(dot)
                     }
                     devSec.append(timeline)
@@ -3907,9 +4038,9 @@ class FoliatePWA {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
                 const isMe = st.deviceId === myId
-                const label = `${st.deviceName || 'Device'}${isMe ? ' (this device)' : ''}`
+                const label = `${resolveDevName(st.deviceId)}${isMe ? ' (this device)' : ''}`
                 const delta = isMe ? 'Here' : (deltaMap.get(st.deviceId) || 'Same spot')
-                const sub = [st.chapter || '', formatRelativeTime(st.updatedAt)]
+                const sub = [st.chapter || '', formatRelativeTime(st.readAt)]
                     .filter(Boolean).join(' · ')
                 const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                 card.innerHTML = `
@@ -3971,7 +4102,7 @@ class FoliatePWA {
                 const card = document.createElement('div')
                 card.className = 'position-card clickable'
                 const delta = histDeltaMap.get(idx) || 'Same spot'
-                const byDev = snap.replacedBy?.deviceName || 'another device'
+                const byDev = resolveDevName(snap.replacedBy?.deviceId, snap.replacedBy?.deviceName || 'another device')
                 card.innerHTML = `
                     <div class="position-card-top">
                         <span class="device-label"></span>
@@ -4101,8 +4232,8 @@ class FoliatePWA {
     }
 
     async handleRemoveBook(book) {
-        const isRemoteOnly = book.hasFile === false || !book.fileBlob
-        const peers = await getAllPeers()
+        const isRemoteOnly = !book.hasFile
+        const peers = await getAllPeers(this.sync?.deviceId)
         const hasPeers = this.sync?.isEnabled && peers.length > 0
 
         if (!isRemoteOnly) {

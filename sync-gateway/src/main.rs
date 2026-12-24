@@ -16,7 +16,7 @@ use crate::storage::Store;
 #[derive(Parser, Debug)]
 #[command(
     name = "ebookreader-gateway",
-    about = "Always-on Iroh sync gateway for EbookReader (auto-downloads books & honors delete requests)"
+    about = "Always-on Iroh sync v2 gateway for EbookReader (auto-downloads books & honors delete requests)"
 )]
 struct Cli {
     /// Override XDG data directory (default: $XDG_DATA_HOME/ebookreader-gateway)
@@ -39,15 +39,15 @@ struct Cli {
 enum Commands {
     /// Run the always-on gateway daemon
     Run {
-        /// Pair with an existing device using a `reader-pair:v1:...` code on startup
+        /// Pair with an existing device using a `reader-pair:v2:...` code on startup
         #[arg(long)]
         pair: Option<String>,
 
-        /// Generate and print a `reader-pair:v1:...` code on startup
+        /// Generate and print a `reader-pair:v2:...` code on startup
         #[arg(long)]
         print_pair_code: bool,
     },
-    /// Show gateway EndpointId, XDG data directory, paired peers, and stored books (default)
+    /// Show gateway EndpointId, XDG data directory, paired devices, and stored books (default)
     Status,
 }
 
@@ -71,9 +71,9 @@ async fn main() -> Result<()> {
             let endpoint_id = key.public().to_string();
             let active_peers: Vec<_> = store
                 .state()
-                .peers
+                .devices
                 .values()
-                .filter(|p| p.is_active())
+                .filter(|d| d.device_id != endpoint_id && d.is_active())
                 .collect();
             let total_books = store
                 .state()
@@ -87,26 +87,38 @@ async fn main() -> Result<()> {
                 .values()
                 .filter(|b| b.has_file && !b.hidden_locally)
                 .count();
+            let themes_count = store
+                .state()
+                .themes
+                .values()
+                .filter(|t| !t.deleted)
+                .count();
+            let fonts_count = store
+                .state()
+                .fonts
+                .values()
+                .filter(|f| !f.deleted)
+                .count();
 
             println!("Data dir:    {}", store.data_dir().display());
             println!("Device name: {}", store.device_name());
             println!("Endpoint ID: {endpoint_id}");
             println!("Peers:       {}", active_peers.len());
             for p in active_peers {
-                println!("  - {} ({})", p.name, p.endpoint_id);
+                println!("  - {} ({})", p.name, p.device_id);
             }
             println!("Books:       {downloaded_books}/{total_books} downloaded");
+            println!("Themes:      {themes_count}  Fonts: {fonts_count}");
             Ok(())
         }
         Some(Commands::Run {
             pair: pair_code,
             print_pair_code,
         }) => {
-
             let data_dir_display = store.data_dir().display().to_string();
             let gw = Gateway::start(store, cli.relay_url).await?;
 
-            info!("Gateway started");
+            info!("Gateway started (sync protocol v2)");
             info!("  Data dir:    {data_dir_display}");
             info!("  Endpoint ID: {}", gw.endpoint_id());
             let relay = gw.relay_url();
@@ -123,7 +135,6 @@ async fn main() -> Result<()> {
                 println!("\nPairing code (valid for 10 minutes — paste into EbookReader Settings → Sync):\n{code}\n");
             }
 
-            // Wait for Ctrl+C / SIGTERM
             shutdown_signal().await;
             info!("Shutting down gateway...");
             gw.close().await;

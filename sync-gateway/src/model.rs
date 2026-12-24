@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +8,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const PAIRING_PREFIX: &str = "reader-pair:v1:";
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -27,6 +28,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+pub fn short_hash(s: &str) -> String {
+    sha256_hex(s.as_bytes())[..16].to_string()
+}
+
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
@@ -40,7 +45,11 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+// -----------------------------------------------------------------------------
+// HLC Clock
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Hlc {
     #[serde(default)]
@@ -52,68 +61,311 @@ pub struct Hlc {
 }
 
 pub fn hlc_compare(a: Option<&Hlc>, b: Option<&Hlc>) -> Ordering {
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(a), Some(b)) => a
-            .wall
-            .cmp(&b.wall)
-            .then_with(|| a.counter.cmp(&b.counter))
-            .then_with(|| a.node.cmp(&b.node)),
+    let aw = a.map(|h| h.wall).unwrap_or(0);
+    let bw = b.map(|h| h.wall).unwrap_or(0);
+    if aw != bw {
+        return aw.cmp(&bw);
+    }
+    let ac = a.map(|h| h.counter).unwrap_or(0);
+    let bc = b.map(|h| h.counter).unwrap_or(0);
+    if ac != bc {
+        return ac.cmp(&bc);
+    }
+    let an = a.map(|h| h.node.as_str()).unwrap_or("");
+    let bn = b.map(|h| h.node.as_str()).unwrap_or("");
+    an.cmp(bn)
+}
+
+pub fn hlc_str(h: Option<&Hlc>) -> String {
+    match h {
+        Some(h) => format!("{}:{}:{}", h.wall, h.counter, h.node),
+        None => "0:0:".to_string(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn hlc_tick(prev: Option<&Hlc>, node_id: &str, now: u64) -> Hlc {
+    let prev_wall = prev.map(|h| h.wall).unwrap_or(0);
+    if now > prev_wall {
+        Hlc {
+            wall: now,
+            counter: 0,
+            node: node_id.to_string(),
+        }
+    } else {
+        Hlc {
+            wall: prev_wall,
+            counter: prev.map(|h| h.counter).unwrap_or(0) + 1,
+            node: node_id.to_string(),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Entity 1: Devices (Self + Peers + Gateways)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRecord {
+    pub device_id: String,
+    #[serde(default)]
+    pub added_at: u64,
+    #[serde(default)]
+    pub removed_at: u64,
+    #[serde(default = "default_device_name")]
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub profile_hlc: Hlc,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub relay_updated_at: u64,
+    #[serde(default)]
+    pub is_gateway: bool,
+    /// Local-only last seen timestamp (stripped on wire via WireDevice)
+    #[serde(default)]
+    pub last_seen_at: u64,
+}
+
+fn default_device_name() -> String {
+    "Paired Device".to_string()
+}
+
+impl DeviceRecord {
+    pub fn is_active(&self) -> bool {
+        self.added_at > self.removed_at
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeviceBookState {
-    #[serde(default)]
+pub struct WireDevice {
     pub device_id: String,
     #[serde(default)]
-    pub device_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_color: Option<String>,
+    pub added_at: u64,
     #[serde(default)]
-    pub cfi: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_line_cfi: Option<String>,
+    pub removed_at: u64,
     #[serde(default)]
-    pub fraction: f64,
+    pub name: String,
     #[serde(default)]
-    pub chapter: String,
+    pub color: String,
     #[serde(default)]
-    pub location_label: String,
+    pub profile_hlc: Hlc,
     #[serde(default)]
-    pub updated_at: u64,
+    pub relay_url: String,
     #[serde(default)]
-    pub hlc: Option<Hlc>,
+    pub relay_updated_at: u64,
     #[serde(default)]
-    pub seq: u64,
+    pub is_gateway: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Bookmark {
-    pub cfi: String,
-    #[serde(default)]
-    pub created_at: u64,
-    #[serde(flatten)]
-    pub extra: HashMap<String, serde_json::Value>,
+impl From<&DeviceRecord> for WireDevice {
+    fn from(d: &DeviceRecord) -> Self {
+        Self {
+            device_id: d.device_id.clone(),
+            added_at: d.added_at,
+            removed_at: d.removed_at,
+            name: d.name.clone(),
+            color: d.color.clone(),
+            profile_hlc: d.profile_hlc.clone(),
+            relay_url: d.relay_url.clone(),
+            relay_updated_at: d.relay_updated_at,
+            is_gateway: d.is_gateway,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub fn merge_device_record(
+    local: Option<&DeviceRecord>,
+    remote: &WireDevice,
+) -> (DeviceRecord, bool) {
+    let Some(local) = local else {
+        let profile_hlc = if remote.profile_hlc.wall > 0
+            || remote.profile_hlc.counter > 0
+            || !remote.profile_hlc.node.is_empty()
+        {
+            remote.profile_hlc.clone()
+        } else {
+            Hlc {
+                wall: remote.added_at,
+                counter: 0,
+                node: remote.device_id.clone(),
+            }
+        };
+        let rec = DeviceRecord {
+            device_id: remote.device_id.clone(),
+            added_at: remote.added_at,
+            removed_at: remote.removed_at,
+            name: if remote.name.is_empty() {
+                "Paired Device".to_string()
+            } else {
+                remote.name.clone()
+            },
+            color: remote.color.clone(),
+            profile_hlc,
+            relay_url: remote.relay_url.clone(),
+            relay_updated_at: remote.relay_updated_at,
+            is_gateway: remote.is_gateway,
+            last_seen_at: 0,
+        };
+        return (rec, true);
+    };
+
+    let mut next = local.clone();
+    let mut changed = false;
+
+    let next_added = local.added_at.max(remote.added_at);
+    let next_removed = local.removed_at.max(remote.removed_at);
+    if next_added != local.added_at {
+        next.added_at = next_added;
+        changed = true;
+    }
+    if next_removed != local.removed_at {
+        next.removed_at = next_removed;
+        changed = true;
+    }
+
+    let next_gw = local.is_gateway || remote.is_gateway;
+    if next_gw != local.is_gateway {
+        next.is_gateway = next_gw;
+        changed = true;
+    }
+
+    if hlc_compare(Some(&remote.profile_hlc), Some(&local.profile_hlc)) == Ordering::Greater {
+        if !remote.name.is_empty() {
+            next.name = remote.name.clone();
+        }
+        next.color = remote.color.clone();
+        next.profile_hlc = remote.profile_hlc.clone();
+        changed = true;
+    } else if local.name.is_empty() && !remote.name.is_empty() {
+        next.name = remote.name.clone();
+        changed = true;
+    }
+
+    if remote.relay_updated_at > local.relay_updated_at && !remote.relay_url.is_empty() {
+        next.relay_url = remote.relay_url.clone();
+        next.relay_updated_at = remote.relay_updated_at;
+        changed = true;
+    } else if local.relay_url.is_empty() && !remote.relay_url.is_empty() {
+        next.relay_url = remote.relay_url.clone();
+        next.relay_updated_at = local.relay_updated_at.max(remote.relay_updated_at);
+        changed = true;
+    }
+
+    (next, changed)
+}
+
+pub fn device_canonical_str(d: &DeviceRecord) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        d.device_id,
+        d.added_at,
+        d.removed_at,
+        hlc_str(Some(&d.profile_hlc)),
+        d.relay_updated_at,
+        if d.is_gateway { 1 } else { 0 }
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Entity 2: Books (Metadata, Completion, Cover, Deletion Consensus)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteProposal {
-    pub device_id: String,
+pub struct DeleteState {
     #[serde(default)]
-    pub device_name: String,
+    pub proposed_by: String,
+    #[serde(default)]
     pub proposed_at: u64,
+    #[serde(default)]
+    pub cancelled_at: u64,
+    #[serde(default)]
+    pub acked_by: Vec<String>,
 }
 
-impl DeleteProposal {
-    pub fn key(&self) -> String {
-        format!("{}:{}", self.device_id, self.proposed_at)
+pub fn normalize_delete_state(ds: Option<&DeleteState>) -> Option<DeleteState> {
+    let ds = ds?;
+    if ds.proposed_at == 0 && ds.cancelled_at == 0 {
+        return None;
     }
+    let acked_by = if ds.proposed_at > 0 {
+        let set: BTreeSet<String> = ds
+            .acked_by
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        set.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    Some(DeleteState {
+        proposed_by: ds.proposed_by.clone(),
+        proposed_at: ds.proposed_at,
+        cancelled_at: ds.cancelled_at,
+        acked_by,
+    })
+}
+
+pub fn delete_state_canonical_str(ds: Option<&DeleteState>) -> String {
+    let Some(n) = normalize_delete_state(ds) else {
+        return String::new();
+    };
+    format!(
+        "{}:{}:{}:{}",
+        n.proposed_by,
+        n.proposed_at,
+        n.cancelled_at,
+        n.acked_by.join(",")
+    )
+}
+
+pub fn merge_delete_state(
+    local: Option<&DeleteState>,
+    remote: Option<&DeleteState>,
+) -> (Option<DeleteState>, bool) {
+    let l = normalize_delete_state(local);
+    let r = normalize_delete_state(remote);
+    let Some(r) = r else {
+        return (l, false);
+    };
+    let Some(l) = l else {
+        return (Some(r), true);
+    };
+
+    let cancelled_at = l.cancelled_at.max(r.cancelled_at);
+    let mut proposed_by = l.proposed_by.clone();
+    let mut proposed_at = l.proposed_at;
+    let mut acked_by = l.acked_by.clone();
+
+    if r.proposed_at > l.proposed_at {
+        proposed_by = r.proposed_by.clone();
+        proposed_at = r.proposed_at;
+        acked_by = r.acked_by.clone();
+    } else if r.proposed_at == l.proposed_at && r.proposed_at > 0 {
+        let mut set: BTreeSet<String> = l.acked_by.iter().cloned().collect();
+        for id in &r.acked_by {
+            set.insert(id.clone());
+        }
+        acked_by = set.into_iter().collect();
+        if proposed_by.is_empty() && !r.proposed_by.is_empty() {
+            proposed_by = r.proposed_by.clone();
+        }
+    }
+
+    let next = normalize_delete_state(Some(&DeleteState {
+        proposed_by,
+        proposed_at,
+        cancelled_at,
+        acked_by,
+    }));
+    let changed = delete_state_canonical_str(next.as_ref()) != delete_state_canonical_str(Some(&l));
+    (next, changed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,35 +385,24 @@ pub struct BookRecord {
     #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
-    pub last_opened_at: u64,
+    pub meta_hlc: Hlc,
     #[serde(default)]
     pub completed: bool,
     #[serde(default)]
-    pub meta_updated_at: u64,
-    #[serde(default)]
-    pub completed_updated_at: u64,
+    pub completed_hlc: Hlc,
     #[serde(default)]
     pub cover_hash: Option<String>,
     #[serde(default)]
-    pub cover_updated_at: u64,
+    pub cover_hlc: Hlc,
+    #[serde(default)]
+    pub delete_state: Option<DeleteState>,
+    // Gateway local-only fields
     #[serde(default)]
     pub cover_mime_type: Option<String>,
     #[serde(default)]
     pub has_file: bool,
     #[serde(default)]
     pub hidden_locally: bool,
-    #[serde(default)]
-    pub device_states: HashMap<String, DeviceBookState>,
-    #[serde(default)]
-    pub bookmarks: Vec<Bookmark>,
-    #[serde(default)]
-    pub bookmark_tombstones: HashMap<String, u64>,
-    #[serde(default)]
-    pub delete_proposal: Option<DeleteProposal>,
-    #[serde(default)]
-    pub delete_cancelled_at: u64,
-    #[serde(default)]
-    pub delete_acked_by: HashMap<String, u64>,
     #[serde(default)]
     pub dismissed_delete_proposals: HashMap<String, u64>,
 }
@@ -174,10 +415,17 @@ fn default_file_name() -> String {
     "book.epub".to_string()
 }
 
-/// Wire representation of a book in STATE_SUMMARY_ACK / STATE_DELTA / PROGRESS_PUSH.
+impl BookRecord {
+    pub fn is_globally_deleted(&self) -> bool {
+        self.delete_state
+            .as_ref()
+            .is_some_and(|ds| ds.proposed_at > 0 && ds.proposed_at > ds.cancelled_at)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WireBook {
+pub struct WireBookMeta {
     pub content_hash: String,
     #[serde(default)]
     pub title: String,
@@ -192,34 +440,20 @@ pub struct WireBook {
     #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
-    pub last_opened_at: u64,
+    pub meta_hlc: Hlc,
     #[serde(default)]
     pub completed: bool,
     #[serde(default)]
-    pub meta_updated_at: u64,
-    #[serde(default)]
-    pub completed_updated_at: u64,
+    pub completed_hlc: Hlc,
     #[serde(default)]
     pub cover_hash: Option<String>,
     #[serde(default)]
-    pub cover_updated_at: u64,
+    pub cover_hlc: Hlc,
     #[serde(default)]
-    pub device_states: HashMap<String, DeviceBookState>,
-    #[serde(default)]
-    pub bookmarks: Vec<Bookmark>,
-    #[serde(default)]
-    pub bookmark_tombstones: HashMap<String, u64>,
-    #[serde(default)]
-    pub delete_proposal: Option<DeleteProposal>,
-    #[serde(default)]
-    pub delete_cancelled_at: u64,
-    #[serde(default)]
-    pub delete_acked_by: HashMap<String, u64>,
-    #[serde(default)]
-    pub hidden_locally: bool,
+    pub delete_state: Option<DeleteState>,
 }
 
-impl From<&BookRecord> for WireBook {
+impl From<&BookRecord> for WireBookMeta {
     fn from(b: &BookRecord) -> Self {
         Self {
             content_hash: b.content_hash.clone(),
@@ -229,231 +463,29 @@ impl From<&BookRecord> for WireBook {
             file_size: b.file_size,
             mime_type: b.mime_type.clone(),
             added_at: b.added_at,
-            last_opened_at: b.last_opened_at,
+            meta_hlc: b.meta_hlc.clone(),
             completed: b.completed,
-            meta_updated_at: b.meta_updated_at,
-            completed_updated_at: b.completed_updated_at,
+            completed_hlc: b.completed_hlc.clone(),
             cover_hash: b.cover_hash.clone(),
-            cover_updated_at: b.cover_updated_at,
-            device_states: b.device_states.clone(),
-            bookmarks: b.bookmarks.clone(),
-            bookmark_tombstones: b.bookmark_tombstones.clone(),
-            delete_proposal: b.delete_proposal.clone(),
-            delete_cancelled_at: b.delete_cancelled_at,
-            delete_acked_by: b.delete_acked_by.clone(),
-            hidden_locally: b.hidden_locally,
+            cover_hlc: b.cover_hlc.clone(),
+            delete_state: normalize_delete_state(b.delete_state.as_ref()),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSeqDigest {
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub wall: u64,
-    #[serde(default)]
-    pub counter: u64,
+pub fn book_meta_canonical_str(b: &BookRecord) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        b.content_hash,
+        hlc_str(Some(&b.meta_hlc)),
+        hlc_str(Some(&b.completed_hlc)),
+        hlc_str(Some(&b.cover_hlc)),
+        b.cover_hash.as_deref().unwrap_or(""),
+        delete_state_canonical_str(b.delete_state.as_ref())
+    )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BookDigest {
-    pub content_hash: String,
-    #[serde(default)]
-    pub meta_updated_at: u64,
-    #[serde(default)]
-    pub completed_updated_at: u64,
-    #[serde(default)]
-    pub cover_hash: Option<String>,
-    #[serde(default)]
-    pub cover_updated_at: u64,
-    #[serde(default)]
-    pub has_file: bool,
-    #[serde(default)]
-    pub device_seqs: HashMap<String, DeviceSeqDigest>,
-    #[serde(default)]
-    pub bm_count: usize,
-    #[serde(default)]
-    pub tombstone_count: usize,
-    #[serde(default)]
-    pub max_bm_ts: u64,
-    #[serde(default)]
-    pub delete_proposed_at: u64,
-    #[serde(default)]
-    pub delete_cancelled_at: u64,
-    #[serde(default)]
-    pub delete_ack_count: usize,
-    #[serde(default)]
-    pub hidden_locally: bool,
-}
-
-pub fn build_book_digest(book: &BookRecord) -> BookDigest {
-    let mut device_seqs = HashMap::new();
-    for (dev_id, st) in &book.device_states {
-        device_seqs.insert(
-            dev_id.clone(),
-            DeviceSeqDigest {
-                seq: st.seq,
-                wall: st.hlc.as_ref().map(|h| h.wall).unwrap_or(0),
-                counter: st.hlc.as_ref().map(|h| h.counter).unwrap_or(0),
-            },
-        );
-    }
-    let mut max_bm_ts = 0u64;
-    for bm in &book.bookmarks {
-        if bm.created_at > max_bm_ts {
-            max_bm_ts = bm.created_at;
-        }
-    }
-    for &ts in book.bookmark_tombstones.values() {
-        if ts > max_bm_ts {
-            max_bm_ts = ts;
-        }
-    }
-    let delete_proposed_at = book
-        .delete_proposal
-        .as_ref()
-        .map(|p| p.proposed_at)
-        .unwrap_or(0);
-    let delete_ack_count = if delete_proposed_at > 0 {
-        book.delete_acked_by
-            .values()
-            .filter(|&&ts| ts >= delete_proposed_at)
-            .count()
-    } else {
-        0
-    };
-    BookDigest {
-        content_hash: book.content_hash.clone(),
-        meta_updated_at: book.meta_updated_at,
-        completed_updated_at: book.completed_updated_at,
-        cover_hash: book.cover_hash.clone(),
-        cover_updated_at: book.cover_updated_at,
-        has_file: book.has_file,
-        device_seqs,
-        bm_count: book.bookmarks.len(),
-        tombstone_count: book.bookmark_tombstones.len(),
-        max_bm_ts,
-        delete_proposed_at,
-        delete_cancelled_at: book.delete_cancelled_at,
-        delete_ack_count,
-        hidden_locally: book.hidden_locally,
-    }
-}
-
-pub fn peer_needs_book_delta(local: &BookRecord, peer_digest: Option<&BookDigest>) -> bool {
-    if local.content_hash.is_empty() {
-        return false;
-    }
-    let Some(pd) = peer_digest else {
-        if local.hidden_locally && local.delete_proposal.is_none() {
-            return false;
-        }
-        return true;
-    };
-    if local.meta_updated_at > pd.meta_updated_at {
-        return true;
-    }
-    if local.completed_updated_at > pd.completed_updated_at {
-        return true;
-    }
-    if let Some(ref ch) = local.cover_hash {
-        if pd.cover_hash.as_deref() != Some(ch.as_str())
-            && local.cover_updated_at >= pd.cover_updated_at
-        {
-            return true;
-        }
-    }
-    let local_del_ts = local
-        .delete_proposal
-        .as_ref()
-        .map(|p| p.proposed_at)
-        .unwrap_or(0);
-    if local_del_ts > pd.delete_proposed_at {
-        return true;
-    }
-    if local.delete_cancelled_at > pd.delete_cancelled_at {
-        return true;
-    }
-    if local_del_ts > 0 {
-        let local_ack_count = local
-            .delete_acked_by
-            .values()
-            .filter(|&&ts| ts >= local_del_ts)
-            .count();
-        if local_ack_count > pd.delete_ack_count {
-            return true;
-        }
-    }
-
-    for (dev_id, st) in &local.device_states {
-        let Some(p_seq) = pd.device_seqs.get(dev_id) else {
-            return true;
-        };
-        let st_wall = st.hlc.as_ref().map(|h| h.wall).unwrap_or(0);
-        if st.seq > p_seq.seq || (st.seq == p_seq.seq && st_wall > p_seq.wall) {
-            return true;
-        }
-    }
-
-    let local_digest = build_book_digest(local);
-    if local_digest.bm_count != pd.bm_count
-        || local_digest.tombstone_count != pd.tombstone_count
-        || local_digest.max_bm_ts > pd.max_bm_ts
-    {
-        return true;
-    }
-
-    false
-}
-
-pub fn merge_bookmarks(
-    local_bm: &[Bookmark],
-    local_tomb: &HashMap<String, u64>,
-    remote_bm: &[Bookmark],
-    remote_tomb: &HashMap<String, u64>,
-) -> (Vec<Bookmark>, HashMap<String, u64>) {
-    let mut tombstones = local_tomb.clone();
-    for (cfi, &ts) in remote_tomb {
-        tombstones
-            .entry(cfi.clone())
-            .and_modify(|e| {
-                if ts > *e {
-                    *e = ts;
-                }
-            })
-            .or_insert(ts);
-    }
-
-    let mut by_cfi: HashMap<String, Bookmark> = HashMap::new();
-    for bm in local_bm.iter().chain(remote_bm.iter()) {
-        if bm.cfi.is_empty() {
-            continue;
-        }
-        match by_cfi.get(&bm.cfi) {
-            Some(existing) if existing.created_at >= bm.created_at => {}
-            _ => {
-                by_cfi.insert(bm.cfi.clone(), bm.clone());
-            }
-        }
-    }
-
-    let mut active: Vec<Bookmark> = by_cfi
-        .into_iter()
-        .filter(|(cfi, bm)| {
-            let del_ts = tombstones.get(cfi).copied().unwrap_or(0);
-            bm.created_at > del_ts
-        })
-        .map(|(_, bm)| bm)
-        .collect();
-    active.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-
-    (active, tombstones)
-}
-
-pub struct MergeOutcome {
+pub struct BookMergeOutcome {
     pub book: BookRecord,
     pub changed: bool,
     pub needs_cover: bool,
@@ -461,16 +493,13 @@ pub struct MergeOutcome {
     pub should_delete: bool,
 }
 
-/// Merge an incoming remote book record into our local gateway book record.
-/// Unlike browser clients, the gateway automatically downloads missing book files
-/// and automatically honors incoming delete proposals.
-pub fn merge_remote_book_state(
+pub fn merge_remote_book_meta(
     local: Option<&BookRecord>,
-    remote: &WireBook,
+    remote: &WireBookMeta,
     my_device_id: &str,
     now: u64,
     has_cover_on_disk: bool,
-) -> MergeOutcome {
+) -> BookMergeOutcome {
     let is_new = local.is_none();
     let mut changed = is_new;
 
@@ -496,65 +525,21 @@ pub fn merge_remote_book_state(
             } else {
                 now
             },
-            last_opened_at: if remote.last_opened_at > 0 {
-                remote.last_opened_at
-            } else if remote.added_at > 0 {
-                remote.added_at
-            } else {
-                now
-            },
+            meta_hlc: remote.meta_hlc.clone(),
             completed: remote.completed,
-            meta_updated_at: if remote.meta_updated_at > 0 {
-                remote.meta_updated_at
-            } else if remote.added_at > 0 {
-                remote.added_at
-            } else {
-                now
-            },
-            completed_updated_at: remote.completed_updated_at,
+            completed_hlc: remote.completed_hlc.clone(),
             cover_hash: None,
-            cover_updated_at: 0,
+            cover_hlc: Hlc::default(),
+            delete_state: None,
             cover_mime_type: None,
             has_file: false,
             hidden_locally: false,
-            device_states: HashMap::new(),
-            bookmarks: Vec::new(),
-            bookmark_tombstones: HashMap::new(),
-            delete_proposal: None,
-            delete_cancelled_at: 0,
-            delete_acked_by: HashMap::new(),
             dismissed_delete_proposals: HashMap::new(),
         },
     };
 
-    // Brand-new record that already carries a deleteProposal and is hidden -> stay hidden & ack
-    if is_new && remote.delete_proposal.is_some() && remote.hidden_locally {
-        base.hidden_locally = true;
-        base.delete_acked_by = remote.delete_acked_by.clone();
-        if let Some(ref rp) = remote.delete_proposal {
-            let key = rp.key();
-            base.dismissed_delete_proposals.insert(key, now);
-            base.delete_acked_by
-                .entry(my_device_id.to_string())
-                .and_modify(|ts| {
-                    if rp.proposed_at > *ts {
-                        *ts = rp.proposed_at;
-                    }
-                })
-                .or_insert(rp.proposed_at);
-            base.delete_proposal = Some(rp.clone());
-        }
-        return MergeOutcome {
-            book: base,
-            changed: true,
-            needs_cover: false,
-            needs_file: false,
-            should_delete: false,
-        };
-    }
-
     // 1. Metadata LWW
-    if !is_new && remote.meta_updated_at > base.meta_updated_at {
+    if !is_new && hlc_compare(Some(&remote.meta_hlc), Some(&base.meta_hlc)) == Ordering::Greater {
         if !remote.title.is_empty() {
             base.title = remote.title.clone();
         }
@@ -568,7 +553,7 @@ pub fn merge_remote_book_state(
         if !remote.mime_type.is_empty() {
             base.mime_type = remote.mime_type.clone();
         }
-        base.meta_updated_at = remote.meta_updated_at;
+        base.meta_hlc = remote.meta_hlc.clone();
         changed = true;
     } else if base.file_size == 0 && remote.file_size > 0 {
         base.file_size = remote.file_size;
@@ -576,131 +561,76 @@ pub fn merge_remote_book_state(
     }
 
     // 2. Completed LWW
-    if remote.completed_updated_at > base.completed_updated_at {
+    if hlc_compare(Some(&remote.completed_hlc), Some(&base.completed_hlc)) == Ordering::Greater {
         base.completed = remote.completed;
-        base.completed_updated_at = remote.completed_updated_at;
+        base.completed_hlc = remote.completed_hlc.clone();
         changed = true;
     }
 
-    // 3. Bookmarks merge (LWW-Element-Set)
-    let prev_bm_json = serde_json::to_string(&(&base.bookmarks, &base.bookmark_tombstones)).ok();
-    let (merged_bm, merged_tomb) = merge_bookmarks(
-        &base.bookmarks,
-        &base.bookmark_tombstones,
-        &remote.bookmarks,
-        &remote.bookmark_tombstones,
-    );
-    let next_bm_json = serde_json::to_string(&(&merged_bm, &merged_tomb)).ok();
-    if prev_bm_json != next_bm_json {
-        base.bookmarks = merged_bm;
-        base.bookmark_tombstones = merged_tomb;
+    // 3. Delete consensus merge
+    let (merged_ds, ds_changed) =
+        merge_delete_state(base.delete_state.as_ref(), remote.delete_state.as_ref());
+    if ds_changed {
+        base.delete_state = merged_ds;
         changed = true;
-    }
-
-    // 4. Per-device states merge (state-based CRDT map)
-    for (dev_id, remote_st) in &remote.device_states {
-        if dev_id.is_empty() {
-            continue;
-        }
-        let is_newer = match base.device_states.get(dev_id) {
-            None => true,
-            Some(local_st) => {
-                remote_st.seq > local_st.seq
-                    || (remote_st.seq == local_st.seq
-                        && hlc_compare(remote_st.hlc.as_ref(), local_st.hlc.as_ref())
-                            == Ordering::Greater)
-            }
-        };
-        if is_newer {
-            let mut st = remote_st.clone();
-            st.device_id = dev_id.clone();
-            base.device_states.insert(dev_id.clone(), st);
-            changed = true;
-        }
-    }
-
-    // 5. Delete cancellation, acks & delete proposal handling
-    if remote.delete_cancelled_at > base.delete_cancelled_at {
-        base.delete_cancelled_at = remote.delete_cancelled_at;
-        changed = true;
-    }
-
-    for (dev_id, &ts) in &remote.delete_acked_by {
-        if dev_id.is_empty() || ts == 0 {
-            continue;
-        }
-        let cur = base.delete_acked_by.get(dev_id).copied().unwrap_or(0);
-        if ts > cur {
-            base.delete_acked_by.insert(dev_id.clone(), ts);
-            changed = true;
-        }
     }
 
     let mut should_delete = false;
-    if let Some(ref rp) = remote.delete_proposal {
-        if !rp.device_id.is_empty() && rp.proposed_at > 0 {
-            let prev_ts = base
-                .delete_proposal
-                .as_ref()
-                .map(|p| p.proposed_at)
-                .unwrap_or(0);
-            if rp.proposed_at > prev_ts {
-                base.delete_proposal = Some(rp.clone());
-                changed = true;
-            }
-            let key = rp.key();
+    if base.is_globally_deleted() {
+        if let Some(ref ds) = base.delete_state.clone() {
+            let key = format!("{}:{}", ds.proposed_by, ds.proposed_at);
             let already_handled = base.dismissed_delete_proposals.contains_key(&key);
-            let active_proposal = rp.proposed_at > base.delete_cancelled_at;
-            if !base.hidden_locally && active_proposal && rp.device_id != my_device_id && !already_handled {
+            if !base.hidden_locally && ds.proposed_by != my_device_id && !already_handled {
                 base.hidden_locally = true;
                 base.has_file = false;
                 base.cover_hash = None;
                 base.cover_mime_type = None;
                 base.dismissed_delete_proposals.insert(key, now);
-                should_delete = true;
+                should_delete = !is_new;
                 changed = true;
             }
-            if base.hidden_locally && active_proposal {
-                let my_ack = base.delete_acked_by.get(my_device_id).copied().unwrap_or(0);
-                if rp.proposed_at > my_ack {
-                    base.delete_acked_by
-                        .insert(my_device_id.to_string(), rp.proposed_at);
-                    changed = true;
-                }
+            if base.hidden_locally && !ds.acked_by.iter().any(|id| id == my_device_id) {
+                let mut acks = ds.acked_by.clone();
+                acks.push(my_device_id.to_string());
+                base.delete_state = normalize_delete_state(Some(&DeleteState {
+                    proposed_by: ds.proposed_by.clone(),
+                    proposed_at: ds.proposed_at,
+                    cancelled_at: ds.cancelled_at,
+                    acked_by: acks,
+                }));
+                changed = true;
             }
         }
-    }
-    // If a previously deleted book was undeleted globally, unhide it on the gateway so it re-downloads
-    if base.hidden_locally && base.delete_cancelled_at > 0 {
-        let prop_ts = base
-            .delete_proposal
+    } else if base.hidden_locally {
+        // Book was undeleted globally -> unhide on gateway so it re-downloads
+        if base
+            .delete_state
             .as_ref()
-            .map(|p| p.proposed_at)
-            .unwrap_or(0);
-        if base.delete_cancelled_at > prop_ts {
+            .is_some_and(|ds| ds.cancelled_at > ds.proposed_at)
+        {
             base.hidden_locally = false;
             changed = true;
         }
     }
 
-    // 6. Cover & file download checks (only if not hidden/deleted)
+    // 4. Cover & file download checks
     let mut needs_cover = false;
     if !base.hidden_locally {
-        if let Some(ref remote_cover_hash) = remote.cover_hash {
-            if !remote_cover_hash.is_empty() {
+        if let Some(ref remote_ch) = remote.cover_hash {
+            if !remote_ch.is_empty() {
                 let missing = !has_cover_on_disk;
-                let newer = base.cover_hash.as_deref() != Some(remote_cover_hash.as_str())
-                    && remote.cover_updated_at >= base.cover_updated_at;
+                let newer = base.cover_hash.as_deref() != Some(remote_ch.as_str())
+                    && hlc_compare(Some(&remote.cover_hlc), Some(&base.cover_hlc))
+                        == Ordering::Greater;
                 if missing || newer {
                     needs_cover = true;
                 }
             }
         }
     }
-
     let needs_file = !base.hidden_locally && !base.has_file;
 
-    MergeOutcome {
+    BookMergeOutcome {
         book: base,
         changed,
         needs_cover,
@@ -709,86 +639,396 @@ pub fn merge_remote_book_state(
     }
 }
 
-pub fn can_purge_deleted_book(
-    book: &BookRecord,
-    active_peer_ids: &[String],
-    my_device_id: &str,
-) -> bool {
-    let Some(ref rp) = book.delete_proposal else {
+pub fn can_purge_deleted_book(book: &BookRecord, active_device_ids: &[String]) -> bool {
+    if !book.is_globally_deleted() || !book.hidden_locally || book.has_file {
+        return false;
+    }
+    let Some(ref ds) = book.delete_state else {
         return false;
     };
-    if rp.proposed_at == 0 || rp.proposed_at <= book.delete_cancelled_at {
+    if active_device_ids.is_empty() {
         return false;
     }
-    if !book.hidden_locally || book.has_file {
-        return false;
-    }
-    let my_ack = book.delete_acked_by.get(my_device_id).copied().unwrap_or(0);
-    if my_device_id != rp.device_id && my_ack < rp.proposed_at {
-        return false;
-    }
-    active_peer_ids.iter().all(|id| {
-        id == &rp.device_id
-            || book.delete_acked_by.get(id).copied().unwrap_or(0) >= rp.proposed_at
+    active_device_ids.iter().all(|id| {
+        id == &ds.proposed_by || ds.acked_by.iter().any(|a| a == id)
     })
 }
 
+// -----------------------------------------------------------------------------
+// Entity 3: Positions (Per-Book, Per-Device)
+// -----------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PeerRecord {
-    pub endpoint_id: String,
-    #[serde(default = "default_peer_name")]
+pub struct PositionRecord {
+    pub content_hash: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub cfi: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_line_cfi: Option<String>,
+    #[serde(default)]
+    pub fraction: f64,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub location_label: String,
+    #[serde(default)]
+    pub read_at: u64,
+    #[serde(default)]
+    pub hlc: Hlc,
+}
+
+impl PositionRecord {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.content_hash, self.device_id)
+    }
+}
+
+pub fn merge_position_record(
+    local: Option<&PositionRecord>,
+    remote: &PositionRecord,
+) -> (PositionRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (remote.clone(), true)
+    } else {
+        (local.unwrap().clone(), false)
+    }
+}
+
+pub fn position_canonical_str(p: &PositionRecord) -> String {
+    format!(
+        "P|{}|{}|{}",
+        p.content_hash,
+        p.device_id,
+        hlc_str(Some(&p.hlc))
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Entity 4: Bookmarks (Per-Book, Per-CFI)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkRecord {
+    pub content_hash: String,
+    pub cfi: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub chapter: String,
+    #[serde(default)]
+    pub fraction: f64,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub hlc: Hlc,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl BookmarkRecord {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.content_hash, self.cfi)
+    }
+}
+
+pub fn merge_bookmark_record(
+    local: Option<&BookmarkRecord>,
+    remote: &BookmarkRecord,
+) -> (BookmarkRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (remote.clone(), true)
+    } else {
+        (local.unwrap().clone(), false)
+    }
+}
+
+pub fn bookmark_canonical_str(bm: &BookmarkRecord) -> String {
+    format!(
+        "B|{}|{}|{}|{}",
+        bm.content_hash,
+        bm.cfi,
+        hlc_str(Some(&bm.hlc)),
+        if bm.deleted { 1 } else { 0 }
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Entity 5: Shared Custom Themes
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeRecord {
+    pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub relay_url: String,
+    pub bg: String,
     #[serde(default)]
-    pub is_gateway: bool,
+    pub fg: String,
     #[serde(default)]
-    pub added_at: u64,
+    pub menu_bg: String,
     #[serde(default)]
-    pub removed_at: u64,
+    pub menu_fg: String,
     #[serde(default)]
-    pub last_seen_at: u64,
+    pub accent: String,
+    #[serde(default)]
+    pub accent_text: String,
+    #[serde(default)]
+    pub hlc: Hlc,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
-fn default_peer_name() -> String {
-    "Paired Device".to_string()
+pub fn merge_theme_record(
+    local: Option<&ThemeRecord>,
+    remote: &ThemeRecord,
+) -> (ThemeRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (remote.clone(), true)
+    } else {
+        (local.unwrap().clone(), false)
+    }
 }
 
-impl PeerRecord {
-    pub fn is_active(&self) -> bool {
-        self.added_at > self.removed_at
+pub fn theme_canonical_str(t: &ThemeRecord) -> String {
+    format!(
+        "{}|{}|{}",
+        t.id,
+        hlc_str(Some(&t.hlc)),
+        if t.deleted { 1 } else { 0 }
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Entity 6: Shared Custom Fonts (metadata; blob stored in fonts/<blobHash>)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FontRecord {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String, // "file" | "css"
+    #[serde(default)]
+    pub blob_hash: String,
+    #[serde(default)]
+    pub blob_size: u64,
+    #[serde(default)]
+    pub hlc: Hlc,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+pub fn merge_font_record(
+    local: Option<&FontRecord>,
+    remote: &FontRecord,
+) -> (FontRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (remote.clone(), true)
+    } else {
+        (local.unwrap().clone(), false)
+    }
+}
+
+pub fn font_canonical_str(f: &FontRecord) -> String {
+    format!(
+        "{}|{}|{}",
+        f.id,
+        hlc_str(Some(&f.hlc)),
+        if f.deleted { 1 } else { 0 }
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Entity 7: Per-Device Reader Settings
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSettingsRecord {
+    pub device_id: String,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+    #[serde(default)]
+    pub hlc: Hlc,
+}
+
+pub fn merge_device_settings_record(
+    local: Option<&DeviceSettingsRecord>,
+    remote: &DeviceSettingsRecord,
+) -> (DeviceSettingsRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (remote.clone(), true)
+    } else {
+        (local.unwrap().clone(), false)
+    }
+}
+
+pub fn device_settings_canonical_str(s: &DeviceSettingsRecord) -> String {
+    format!("{}|{}", s.device_id, hlc_str(Some(&s.hlc)))
+}
+
+// -----------------------------------------------------------------------------
+// Universal SyncPatch Wire Payload & Deterministic State Hashes
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<WireDevice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub books: Vec<WireBookMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<PositionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<BookmarkRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<ThemeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<FontRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_settings: Vec<DeviceSettingsRecord>,
+}
+
+impl SyncPatch {
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+            && self.books.is_empty()
+            && self.positions.is_empty()
+            && self.bookmarks.is_empty()
+            && self.themes.is_empty()
+            && self.fonts.is_empty()
+            && self.device_settings.is_empty()
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WirePeer {
-    pub endpoint_id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub relay_url: String,
-    #[serde(default)]
-    pub is_gateway: bool,
-    #[serde(default)]
-    pub added_at: u64,
-    #[serde(default)]
-    pub removed_at: u64,
+pub struct CollectionHashes {
+    pub devices: String,
+    pub books: String,
+    pub themes: String,
+    pub fonts: String,
+    pub settings: String,
 }
 
-impl From<&PeerRecord> for WirePeer {
-    fn from(p: &PeerRecord) -> Self {
-        Self {
-            endpoint_id: p.endpoint_id.clone(),
-            name: p.name.clone(),
-            relay_url: p.relay_url.clone(),
-            is_gateway: p.is_gateway,
-            added_at: p.added_at,
-            removed_at: p.removed_at,
+#[derive(Debug, Clone)]
+pub struct StateHashes {
+    pub root_hash: String,
+    pub hashes: CollectionHashes,
+    pub per_book_hashes: HashMap<String, String>,
+}
+
+pub fn compute_state_hashes(
+    devices: &HashMap<String, DeviceRecord>,
+    books: &HashMap<String, BookRecord>,
+    positions: &HashMap<String, PositionRecord>,
+    bookmarks: &HashMap<String, BookmarkRecord>,
+    themes: &HashMap<String, ThemeRecord>,
+    fonts: &HashMap<String, FontRecord>,
+    device_settings: &HashMap<String, DeviceSettingsRecord>,
+) -> StateHashes {
+    let mut dev_lines: Vec<String> = devices.values().map(device_canonical_str).collect();
+    dev_lines.sort();
+    let devices_hash = short_hash(&dev_lines.join("\n"));
+
+    let mut pos_by_book: HashMap<&str, Vec<&PositionRecord>> = HashMap::new();
+    for p in positions.values() {
+        if !p.content_hash.is_empty() {
+            pos_by_book.entry(&p.content_hash).or_default().push(p);
         }
     }
+    let mut bm_by_book: HashMap<&str, Vec<&BookmarkRecord>> = HashMap::new();
+    for bm in bookmarks.values() {
+        if !bm.content_hash.is_empty() {
+            bm_by_book.entry(&bm.content_hash).or_default().push(bm);
+        }
+    }
+
+    let mut book_keys: Vec<&String> = books
+        .values()
+        .filter(|b| !b.content_hash.is_empty() && !(b.hidden_locally && b.delete_state.is_none()))
+        .map(|b| &b.content_hash)
+        .collect();
+    book_keys.sort();
+
+    let mut per_book_hashes = HashMap::new();
+    let mut book_entries = Vec::with_capacity(book_keys.len());
+    for ch in book_keys {
+        let b = &books[ch];
+        let mut lines = vec![book_meta_canonical_str(b)];
+        let mut pos_lines: Vec<String> = pos_by_book
+            .get(ch.as_str())
+            .map(|v| v.iter().map(|p| position_canonical_str(p)).collect())
+            .unwrap_or_default();
+        pos_lines.sort();
+        lines.extend(pos_lines);
+
+        let mut bm_lines: Vec<String> = bm_by_book
+            .get(ch.as_str())
+            .map(|v| v.iter().map(|bm| bookmark_canonical_str(bm)).collect())
+            .unwrap_or_default();
+        bm_lines.sort();
+        lines.extend(bm_lines);
+
+        let h = short_hash(&lines.join("\n"));
+        book_entries.push(format!("{ch}={h}"));
+        per_book_hashes.insert(ch.clone(), h);
+    }
+    let books_hash = short_hash(&book_entries.join("\n"));
+
+    let mut theme_lines: Vec<String> = themes.values().map(theme_canonical_str).collect();
+    theme_lines.sort();
+    let themes_hash = short_hash(&theme_lines.join("\n"));
+
+    let mut font_lines: Vec<String> = fonts.values().map(font_canonical_str).collect();
+    font_lines.sort();
+    let fonts_hash = short_hash(&font_lines.join("\n"));
+
+    let mut ds_lines: Vec<String> = device_settings
+        .values()
+        .map(device_settings_canonical_str)
+        .collect();
+    ds_lines.sort();
+    let settings_hash = short_hash(&ds_lines.join("\n"));
+
+    let root_hash = short_hash(&format!(
+        "{devices_hash}|{books_hash}|{themes_hash}|{fonts_hash}|{settings_hash}"
+    ));
+
+    StateHashes {
+        root_hash,
+        hashes: CollectionHashes {
+            devices: devices_hash,
+            books: books_hash,
+            themes: themes_hash,
+            fonts: fonts_hash,
+            settings: settings_hash,
+        },
+        per_book_hashes,
+    }
 }
+
+// -----------------------------------------------------------------------------
+// Pairing Code v2
+// -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct PairingTicket {
@@ -796,6 +1036,7 @@ pub struct PairingTicket {
     pub relay_url: String,
     pub secret: String,
     pub device_name: String,
+    pub device_color: String,
     pub is_gateway: bool,
 }
 
@@ -808,22 +1049,27 @@ struct PairingPayload {
     s: String,
     #[serde(default)]
     n: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    c: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     g: bool,
 }
 
 pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    let encoded = cleaned
-        .strip_prefix(PAIRING_PREFIX)
-        .ok_or_else(|| anyhow::anyhow!("Invalid sync code format (expected {PAIRING_PREFIX}...)"))?;
+    let trimmed: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if trimmed.starts_with("reader-pair:v1:") {
+        bail!("This is a v1 sync code — please update the other device to sync v2");
+    }
+    let Some(b64) = trimmed.strip_prefix(PAIRING_PREFIX) else {
+        bail!("Invalid sync code format (expected {PAIRING_PREFIX}...)");
+    };
     let bytes = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .context("Could not base64url-decode sync code")?;
+        .decode(b64)
+        .context("Could not base64-decode sync code")?;
     let payload: PairingPayload =
         serde_json::from_slice(&bytes).context("Could not parse sync code JSON")?;
-    if payload.v != 1 || payload.id.is_empty() || payload.s.is_empty() {
-        bail!("Incomplete sync code");
+    if payload.v != PROTOCOL_VERSION || payload.id.is_empty() || payload.s.is_empty() {
+        bail!("Incomplete or unsupported sync code");
     }
     Ok(PairingTicket {
         endpoint_id: payload.id,
@@ -834,6 +1080,7 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
         } else {
             payload.n
         },
+        device_color: payload.c,
         is_gateway: payload.g,
     })
 }
@@ -846,13 +1093,86 @@ pub fn encode_pairing_code(
     is_gateway: bool,
 ) -> String {
     let payload = PairingPayload {
-        v: 1,
+        v: PROTOCOL_VERSION,
         id: endpoint_id.to_string(),
         r: relay_url.to_string(),
         s: secret.to_string(),
         n: device_name.to_string(),
+        c: String::new(),
         g: is_gateway,
     };
-    let json = serde_json::to_vec(&payload).expect("serialize pairing payload");
+    let json = serde_json::to_vec(&payload).expect("PairingPayload serialization");
     format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_hashes_are_deterministic_and_match_spec() {
+        let mut devices = HashMap::new();
+        devices.insert(
+            "devA".to_string(),
+            DeviceRecord {
+                device_id: "devA".to_string(),
+                added_at: 1000,
+                removed_at: 0,
+                name: "Kindle".to_string(),
+                color: "#ff0000".to_string(),
+                profile_hlc: Hlc {
+                    wall: 1000,
+                    counter: 0,
+                    node: "devA".to_string(),
+                },
+                relay_url: String::new(),
+                relay_updated_at: 1000,
+                is_gateway: false,
+                last_seen_at: 0,
+            },
+        );
+        let h = compute_state_hashes(
+            &devices,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(h.root_hash.len(), 16);
+        assert_eq!(
+            device_canonical_str(&devices["devA"]),
+            "devA|1000|0|1000:0:devA|1000|0"
+        );
+        println!("RUST_PARITY_HASH={}", h.root_hash);
+    }
+
+    #[test]
+    fn delete_state_set_union_converges() {
+        let a = DeleteState {
+            proposed_by: "devA".into(),
+            proposed_at: 500,
+            cancelled_at: 0,
+            acked_by: vec!["devA".into()],
+        };
+        let b = DeleteState {
+            proposed_by: "devA".into(),
+            proposed_at: 500,
+            cancelled_at: 0,
+            acked_by: vec!["devB".into()],
+        };
+        let (merged, changed) = merge_delete_state(Some(&a), Some(&b));
+        assert!(changed);
+        assert_eq!(merged.unwrap().acked_by, vec!["devA", "devB"]);
+    }
+
+    #[test]
+    fn pairing_code_v2_roundtrip() {
+        let code = encode_pairing_code("abc", "https://relay.example", "sec", "Gateway", true);
+        assert!(code.starts_with(PAIRING_PREFIX));
+        let parsed = parse_pairing_code(&code).unwrap();
+        assert_eq!(parsed.endpoint_id, "abc");
+        assert!(parsed.is_gateway);
+    }
 }

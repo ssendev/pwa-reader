@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -16,9 +17,11 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::model::{
-    BookDigest, PeerRecord, WireBook, WirePeer, build_book_digest, can_purge_deleted_book,
-    constant_time_eq, encode_pairing_code, merge_remote_book_state, now_ms, parse_pairing_code,
-    peer_needs_book_delta, sha256_hex,
+    CollectionHashes, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes, SyncPatch,
+    ThemeRecord, WireBookMeta, WireDevice, can_purge_deleted_book, compute_state_hashes,
+    constant_time_eq, encode_pairing_code, hlc_compare, merge_bookmark_record,
+    merge_device_record, merge_device_settings_record, merge_font_record, merge_position_record,
+    merge_remote_book_meta, merge_theme_record, now_ms, parse_pairing_code, sha256_hex,
 };
 use crate::storage::Store;
 use crate::wire::{
@@ -90,6 +93,7 @@ impl Gateway {
 
         // Wait up to 10s for relay connection
         let _ = tokio::time::timeout(Duration::from_secs(10), gw.endpoint.online()).await;
+        gw.ensure_self_device_record().await;
 
         // Spawn accept loop
         let gw_accept = Arc::clone(&gw);
@@ -122,9 +126,53 @@ impl Gateway {
             .unwrap_or_default()
     }
 
+    async fn ensure_self_device_record(&self) -> DeviceRecord {
+        let relay = self.relay_url();
+        let now = now_ms();
+        let mut store = self.store.lock().await;
+        let fallback_name = store.device_name().to_string();
+        let entry = store
+            .state_mut()
+            .devices
+            .entry(self.endpoint_id.clone())
+            .or_insert_with(|| DeviceRecord {
+                device_id: self.endpoint_id.clone(),
+                added_at: now,
+                removed_at: 0,
+                name: fallback_name.clone(),
+                color: String::new(),
+                profile_hlc: Hlc {
+                    wall: now,
+                    counter: 0,
+                    node: self.endpoint_id.clone(),
+                },
+                relay_url: relay.clone(),
+                relay_updated_at: if relay.is_empty() { 0 } else { now },
+                is_gateway: true,
+                last_seen_at: now,
+            });
+        if !entry.is_active() {
+            entry.added_at = now.max(entry.removed_at + 1);
+        }
+        entry.is_gateway = true;
+        if !relay.is_empty() && entry.relay_url != relay {
+            entry.relay_url = relay;
+            entry.relay_updated_at = now;
+        }
+        let cloned = entry.clone();
+        store.state_mut().device_name = cloned.name.clone();
+        let _ = store.save_state();
+        cloned
+    }
+
     pub async fn active_peer_count(&self) -> usize {
         let store = self.store.lock().await;
-        store.state().peers.values().filter(|p| p.is_active()).count()
+        store
+            .state()
+            .devices
+            .values()
+            .filter(|d| d.device_id != self.endpoint_id && d.is_active())
+            .count()
     }
 
     pub async fn start_pairing_session(&self) -> String {
@@ -133,23 +181,21 @@ impl Gateway {
         let secret = URL_SAFE_NO_PAD.encode(buf);
         let expires_at = now_ms() + PAIRING_TTL_MS;
 
-        let device_name = self.store.lock().await.device_name().to_string();
+        let self_dev = self.ensure_self_device_record().await;
         let relay = self.relay_url();
-        let code = encode_pairing_code(&self.endpoint_id, &relay, &secret, &device_name, true);
+        let code = encode_pairing_code(&self.endpoint_id, &relay, &secret, &self_dev.name, true);
 
         *self.active_pairing.lock().await = Some(PairingSession { secret, expires_at });
         code
     }
 
-    pub async fn pair_with_code(self: &Arc<Self>, raw_code: &str) -> Result<PeerRecord> {
+    pub async fn pair_with_code(self: &Arc<Self>, raw_code: &str) -> Result<DeviceRecord> {
         let ticket = parse_pairing_code(raw_code)?;
         if ticket.endpoint_id == self.endpoint_id {
             bail!("Cannot pair gateway with itself");
         }
 
-        let device_name = self.store.lock().await.device_name().to_string();
-        let relay_url = self.relay_url();
-
+        let self_dev = self.ensure_self_device_record().await;
         let (resp_header, _) = self
             .send_rpc(
                 &ticket.endpoint_id,
@@ -160,10 +206,9 @@ impl Gateway {
                 },
                 &json!({
                     "type": "PAIR_REQUEST",
+                    "v": PROTOCOL_VERSION,
                     "secret": ticket.secret,
-                    "deviceName": device_name,
-                    "relayUrl": relay_url,
-                    "isGateway": true,
+                    "device": WireDevice::from(&self_dev),
                 })
                 .to_string(),
                 &[],
@@ -181,43 +226,71 @@ impl Gateway {
         }
 
         let now = now_ms();
-        let peer = PeerRecord {
-            endpoint_id: ticket.endpoint_id.clone(),
-            name: header
-                .get("deviceName")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&ticket.device_name)
-                .to_string(),
-            relay_url: header
-                .get("relayUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&ticket.relay_url)
-                .to_string(),
-            is_gateway: header
-                .get("isGateway")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(ticket.is_gateway),
-            added_at: now,
+        let remote_dev = header
+            .get("device")
+            .and_then(|v| serde_json::from_value::<WireDevice>(v.clone()).ok());
+        let peer = DeviceRecord {
+            device_id: ticket.endpoint_id.clone(),
+            added_at: now.max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0)),
             removed_at: 0,
+            name: remote_dev
+                .as_ref()
+                .map(|d| d.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ticket.device_name.clone()),
+            color: remote_dev
+                .as_ref()
+                .map(|d| d.color.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ticket.device_color.clone()),
+            profile_hlc: remote_dev
+                .as_ref()
+                .map(|d| d.profile_hlc.clone())
+                .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
+                .unwrap_or(Hlc {
+                    wall: now,
+                    counter: 0,
+                    node: ticket.endpoint_id.clone(),
+                }),
+            relay_url: remote_dev
+                .as_ref()
+                .map(|d| d.relay_url.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ticket.relay_url.clone()),
+            relay_updated_at: remote_dev
+                .as_ref()
+                .map(|d| d.relay_updated_at)
+                .filter(|&t| t > 0)
+                .unwrap_or(now),
+            is_gateway: remote_dev
+                .as_ref()
+                .map(|d| d.is_gateway)
+                .unwrap_or(ticket.is_gateway),
             last_seen_at: now,
         };
 
-        {
+        let devices_to_broadcast: Vec<WireDevice> = {
             let mut store = self.store.lock().await;
             store
                 .state_mut()
-                .peers
-                .insert(peer.endpoint_id.clone(), peer.clone());
+                .devices
+                .insert(peer.device_id.clone(), peer.clone());
             store.save_state()?;
-        }
+            store.state().devices.values().map(WireDevice::from).collect()
+        };
 
-        info!("Paired with {} ({})", peer.name, peer.endpoint_id);
-        self.broadcast_peer_roster().await;
+        info!("Paired with {} ({})", peer.name, peer.device_id);
+        self.forward_patch_to_other_peers(
+            &peer.device_id,
+            &SyncPatch {
+                devices: devices_to_broadcast,
+                ..Default::default()
+            },
+        )
+        .await;
 
         let gw = Arc::clone(self);
-        let peer_id = peer.endpoint_id.clone();
+        let peer_id = peer.device_id.clone();
         tokio::spawn(async move {
             gw.sync_with_peer(&peer_id).await;
         });
@@ -337,6 +410,17 @@ impl Gateway {
         }
     }
 
+    async fn is_peer_connected(&self, peer_id_str: &str) -> bool {
+        let Ok(peer_id) = EndpointId::from_str(peer_id_str) else {
+            return false;
+        };
+        self.connections
+            .lock()
+            .await
+            .get(&peer_id)
+            .is_some_and(|c| c.close_reason().is_none())
+    }
+
     async fn send_rpc(
         self: &Arc<Self>,
         peer_id_str: &str,
@@ -362,8 +446,21 @@ impl Gateway {
         let _ = send.stopped().await;
     }
 
+    fn compute_hashes_locked(store: &Store) -> StateHashes {
+        let s = store.state();
+        compute_state_hashes(
+            &s.devices,
+            &s.books,
+            &s.positions,
+            &s.bookmarks,
+            &s.themes,
+            &s.fonts,
+            &s.device_settings,
+        )
+    }
+
     // -------------------------------------------------------------------------
-    // Incoming Stream Dispatch
+    // Incoming Stream Dispatch (Protocol v2)
     // -------------------------------------------------------------------------
 
     async fn handle_incoming_stream(
@@ -381,16 +478,30 @@ impl Gateway {
             }
         };
 
+        let version = msg.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if version != PROTOCOL_VERSION {
+            Self::reply(
+                send,
+                &json!({
+                    "ok": false,
+                    "error": format!("Protocol v{PROTOCOL_VERSION} required — please update this device"),
+                }),
+                &[],
+            )
+            .await;
+            return;
+        }
+
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if msg_type == "PAIR_REQUEST" {
             self.handle_pair_request(peer_id, &msg, send).await;
             return;
         }
 
-        // Authenticate peer
+        // Authenticate peer (NEVER blindly overwrite peer.name from RPC headers!)
         {
             let mut store = self.store.lock().await;
-            let Some(peer) = store.state_mut().peers.get_mut(peer_id) else {
+            let Some(peer) = store.state_mut().devices.get_mut(peer_id) else {
                 drop(store);
                 Self::reply(send, &json!({ "ok": false, "error": "Untrusted peer" }), &[]).await;
                 self.disconnect_peer(peer_id).await;
@@ -402,40 +513,30 @@ impl Gateway {
                 self.disconnect_peer(peer_id).await;
                 return;
             }
-            peer.last_seen_at = now_ms();
-            if let Some(name) = msg.get("deviceName").and_then(|v| v.as_str()) {
-                if !name.is_empty() && name != peer.name {
-                    peer.name = name.to_string();
-                }
-            }
+            let now = now_ms();
+            peer.last_seen_at = now;
             if let Some(relay) = msg.get("relayUrl").and_then(|v| v.as_str()) {
                 if !relay.is_empty() && relay != peer.relay_url {
                     peer.relay_url = relay.to_string();
+                    peer.relay_updated_at = now;
                 }
             }
-            if let Some(is_gw) = msg.get("isGateway").and_then(|v| v.as_bool()) {
-                if is_gw && !peer.is_gateway {
-                    peer.is_gateway = true;
-                }
+            if msg
+                .get("isGateway")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                peer.is_gateway = true;
             }
             let _ = store.save_state();
         }
 
         match msg_type {
-            "HELLO" => self.handle_hello(peer_id, &msg, send).await,
-            "PEER_ROSTER_UPDATE" => self.handle_peer_roster_update(&msg, send).await,
-            "STATE_SUMMARY" => self.handle_state_summary(peer_id, &msg, send).await,
-            "STATE_DELTA" => self.handle_state_delta(peer_id, &msg, send).await,
-            "PROGRESS_PUSH" => {
-                let books = msg
-                    .get("book")
-                    .cloned()
-                    .map(|b| vec![b])
-                    .unwrap_or_default();
-                let wrapped = json!({ "books": books });
-                self.handle_state_delta(peer_id, &wrapped, send).await;
-            }
+            "SYNC_HELLO" => self.handle_sync_hello(peer_id, &msg, send).await,
+            "SYNC_RECONCILE" => self.handle_sync_reconcile(peer_id, &msg, send).await,
+            "SYNC_PATCH" => self.handle_sync_patch(peer_id, &msg, send).await,
             "GET_COVER" => self.handle_get_cover(&msg, send).await,
+            "GET_FONT" => self.handle_get_font(&msg, send).await,
             "GET_BOOK" => self.handle_get_book(&msg, send).await,
             other => {
                 Self::reply(
@@ -461,6 +562,7 @@ impl Gateway {
                 send,
                 &json!({
                     "type": "PAIR_ACCEPT",
+                    "v": PROTOCOL_VERSION,
                     "ok": false,
                     "error": "No active pairing session on gateway",
                 }),
@@ -477,6 +579,7 @@ impl Gateway {
                 send,
                 &json!({
                     "type": "PAIR_ACCEPT",
+                    "v": PROTOCOL_VERSION,
                     "ok": false,
                     "error": "Pairing code expired",
                 }),
@@ -493,6 +596,7 @@ impl Gateway {
                 send,
                 &json!({
                     "type": "PAIR_ACCEPT",
+                    "v": PROTOCOL_VERSION,
                     "ok": false,
                     "error": "Invalid pairing secret",
                 }),
@@ -502,59 +606,82 @@ impl Gateway {
             return;
         }
 
-        // Single-use token consumed
         *pairing_guard = None;
         drop(pairing_guard);
 
         let now = now_ms();
-        let peer_name = msg
-            .get("deviceName")
-            .and_then(|v| v.as_str())
+        let remote_dev = msg
+            .get("device")
+            .and_then(|v| serde_json::from_value::<WireDevice>(v.clone()).ok());
+        let peer_name = remote_dev
+            .as_ref()
+            .map(|d| d.name.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Paired Device")
-            .to_string();
-        let peer_relay = msg
-            .get("relayUrl")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or_else(|| "Paired Device".to_string());
 
-        let peer = PeerRecord {
-            endpoint_id: peer_id.to_string(),
-            name: peer_name.clone(),
-            relay_url: peer_relay,
-            is_gateway: msg
-                .get("isGateway")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            added_at: now,
+        let peer = DeviceRecord {
+            device_id: peer_id.to_string(),
+            added_at: now.max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0)),
             removed_at: 0,
+            name: peer_name.clone(),
+            color: remote_dev
+                .as_ref()
+                .map(|d| d.color.clone())
+                .unwrap_or_default(),
+            profile_hlc: remote_dev
+                .as_ref()
+                .map(|d| d.profile_hlc.clone())
+                .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
+                .unwrap_or(Hlc {
+                    wall: now,
+                    counter: 0,
+                    node: peer_id.to_string(),
+                }),
+            relay_url: remote_dev
+                .as_ref()
+                .map(|d| d.relay_url.clone())
+                .unwrap_or_default(),
+            relay_updated_at: remote_dev
+                .as_ref()
+                .map(|d| d.relay_updated_at)
+                .filter(|&t| t > 0)
+                .unwrap_or(now),
+            is_gateway: remote_dev.as_ref().map(|d| d.is_gateway).unwrap_or(false),
             last_seen_at: now,
         };
 
-        let device_name = {
+        let self_dev = self.ensure_self_device_record().await;
+        let devices_to_broadcast: Vec<WireDevice> = {
             let mut store = self.store.lock().await;
-            store.state_mut().peers.insert(peer_id.to_string(), peer);
+            store
+                .state_mut()
+                .devices
+                .insert(peer_id.to_string(), peer);
             let _ = store.save_state();
-            store.device_name().to_string()
+            store.state().devices.values().map(WireDevice::from).collect()
         };
 
-        let relay_url = self.relay_url();
         Self::reply(
             send,
             &json!({
                 "type": "PAIR_ACCEPT",
+                "v": PROTOCOL_VERSION,
                 "ok": true,
-                "deviceName": device_name,
-                "relayUrl": relay_url,
-                "isGateway": true,
+                "device": WireDevice::from(&self_dev),
             }),
             &[],
         )
         .await;
 
         info!("Accepted pairing from {peer_name} ({peer_id})");
-        self.broadcast_peer_roster().await;
+        self.forward_patch_to_other_peers(
+            peer_id,
+            &SyncPatch {
+                devices: devices_to_broadcast,
+                ..Default::default()
+            },
+        )
+        .await;
 
         let gw = Arc::clone(self);
         let pid = peer_id.to_string();
@@ -564,7 +691,7 @@ impl Gateway {
         });
     }
 
-    async fn handle_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
+    async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
         let mut peer_hashes = HashSet::new();
         if let Some(arr) = msg.get("localFileHashes").and_then(|v| v.as_array()) {
             for item in arr {
@@ -578,16 +705,10 @@ impl Gateway {
                 .insert(peer_id.to_string(), peer_hashes.clone());
         }
 
-        if let Some(peers_val) = msg.get("peers") {
-            if let Ok(roster) = serde_json::from_value::<Vec<WirePeer>>(peers_val.clone()) {
-                self.merge_peer_roster(&roster).await;
-            }
-        }
-
-        let (device_name, local_file_hashes, peers, missing_known, has_unknown) = {
+        let (local_file_hashes, state_hashes, missing_known, has_unknown) = {
             let store = self.store.lock().await;
             let hashes = store.local_file_hashes();
-            let roster: Vec<WirePeer> = store.state().peers.values().map(WirePeer::from).collect();
+            let sh = Self::compute_hashes_locked(&store);
             let missing: Vec<String> = peer_hashes
                 .iter()
                 .filter(|h| {
@@ -602,25 +723,25 @@ impl Gateway {
             let unknown = peer_hashes
                 .iter()
                 .any(|h| !store.state().books.contains_key(h));
-            (store.device_name().to_string(), hashes, roster, missing, unknown)
+            (hashes, sh, missing, unknown)
         };
 
         Self::reply(
             send,
             &json!({
-                "type": "HELLO_ACK",
+                "type": "SYNC_HELLO_ACK",
+                "v": PROTOCOL_VERSION,
                 "ok": true,
-                "deviceName": device_name,
                 "relayUrl": self.relay_url(),
                 "isGateway": true,
+                "rootHash": state_hashes.root_hash,
+                "hashes": state_hashes.hashes,
                 "localFileHashes": local_file_hashes,
-                "peers": peers,
             }),
             &[],
         )
         .await;
 
-        // Download any books this peer now advertises that we don't have yet
         for hash in missing_known {
             let gw = Arc::clone(self);
             let pid = peer_id.to_string();
@@ -629,7 +750,6 @@ impl Gateway {
             });
         }
 
-        // If the peer has book files we don't even have metadata for, pull state from it
         if has_unknown {
             let gw = Arc::clone(self);
             let pid = peer_id.to_string();
@@ -639,73 +759,121 @@ impl Gateway {
         }
     }
 
-    async fn handle_peer_roster_update(self: &Arc<Self>, msg: &Value, send: SendStream) {
-        Self::reply(send, &json!({ "ok": true }), &[]).await;
-        if let Some(peers_val) = msg.get("peers") {
-            if let Ok(roster) = serde_json::from_value::<Vec<WirePeer>>(peers_val.clone()) {
-                self.merge_peer_roster(&roster).await;
+    async fn handle_sync_reconcile(
+        self: &Arc<Self>,
+        peer_id: &str,
+        msg: &Value,
+        send: SendStream,
+    ) {
+        // Apply any incoming small collections first (devices, themes, fonts)
+        let incoming_small = SyncPatch {
+            devices: msg
+                .get("devices")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            themes: msg
+                .get("themes")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            fonts: msg
+                .get("fonts")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        if !incoming_small.is_empty() {
+            self.apply_incoming_patch(peer_id, &incoming_small).await;
+        }
+
+        let mut reply_patch = SyncPatch::default();
+        let mut need_books = Vec::new();
+        let mut need_settings = Vec::new();
+
+        {
+            let store = self.store.lock().await;
+            let state = store.state();
+            let sh = Self::compute_hashes_locked(&store);
+
+            if msg.get("devices").is_some() {
+                reply_patch.devices = state.devices.values().map(WireDevice::from).collect();
+            }
+            if msg.get("themes").is_some() {
+                reply_patch.themes = state.themes.values().cloned().collect();
+            }
+            if msg.get("fonts").is_some() {
+                reply_patch.fonts = state.fonts.values().cloned().collect();
+            }
+
+            if let Some(peer_settings_hlcs) = msg
+                .get("settingsHlcs")
+                .and_then(|v| serde_json::from_value::<HashMap<String, Hlc>>(v.clone()).ok())
+            {
+                let mut all_ids: HashSet<&String> = state.device_settings.keys().collect();
+                all_ids.extend(peer_settings_hlcs.keys());
+                for dev_id in all_ids {
+                    let ours = state.device_settings.get(dev_id);
+                    let peer_hlc = peer_settings_hlcs.get(dev_id);
+                    let cmp = hlc_compare(ours.map(|s| &s.hlc), peer_hlc);
+                    if let Some(o) = ours {
+                        if peer_hlc.is_none() || cmp == Ordering::Greater {
+                            reply_patch.device_settings.push(o.clone());
+                        }
+                    }
+                    if peer_hlc.is_some() && (ours.is_none() || cmp == Ordering::Less) {
+                        need_settings.push(dev_id.clone());
+                    }
+                }
+            }
+
+            if let Some(peer_book_hashes) = msg
+                .get("bookHashes")
+                .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v.clone()).ok())
+            {
+                let mut all_hashes: HashSet<&String> = sh.per_book_hashes.keys().collect();
+                all_hashes.extend(peer_book_hashes.keys());
+                for ch in all_hashes {
+                    let our_h = sh.per_book_hashes.get(ch);
+                    let peer_h = peer_book_hashes.get(ch);
+                    if our_h == peer_h {
+                        continue;
+                    }
+                    if peer_h.is_some() {
+                        need_books.push(ch.clone());
+                    }
+                    if our_h.is_some() {
+                        if let Some(b) = state.books.get(ch) {
+                            reply_patch.books.push(WireBookMeta::from(b));
+                        }
+                        for p in state.positions.values().filter(|p| &p.content_hash == ch) {
+                            reply_patch.positions.push(p.clone());
+                        }
+                        for bm in state.bookmarks.values().filter(|bm| &bm.content_hash == ch) {
+                            reply_patch.bookmarks.push(bm.clone());
+                        }
+                    }
+                }
             }
         }
-    }
-
-    async fn handle_state_summary(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
-        let peer_digests: HashMap<String, BookDigest> = msg
-            .get("digests")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
-        let (our_digests, deltas, missing_files) = {
-            let store = self.store.lock().await;
-            let mut digests = HashMap::new();
-            let mut deltas_for_peer = Vec::new();
-            let mut missing = Vec::new();
-            for book in store.state().books.values() {
-                if book.content_hash.is_empty() {
-                    continue;
-                }
-                digests.insert(book.content_hash.clone(), build_book_digest(book));
-                let pd = peer_digests.get(&book.content_hash);
-                if peer_needs_book_delta(book, pd) {
-                    deltas_for_peer.push(WireBook::from(book));
-                }
-                if !book.has_file
-                    && !book.hidden_locally
-                    && pd.is_some_and(|d| d.has_file)
-                {
-                    missing.push(book.content_hash.clone());
-                }
-            }
-            (digests, deltas_for_peer, missing)
-        };
 
         Self::reply(
             send,
             &json!({
-                "type": "STATE_SUMMARY_ACK",
+                "type": "SYNC_RECONCILE_ACK",
+                "v": PROTOCOL_VERSION,
                 "ok": true,
-                "digests": our_digests,
-                "deltas": deltas,
+                "patch": reply_patch,
+                "needBooks": need_books,
+                "needSettings": need_settings,
             }),
             &[],
         )
         .await;
-
-        for hash in missing_files {
-            let gw = Arc::clone(self);
-            let pid = peer_id.to_string();
-            tokio::spawn(async move {
-                gw.download_book_if_needed(Some(&pid), &hash).await;
-            });
-        }
     }
 
-    async fn handle_state_delta(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
-        let incoming_books: Vec<WireBook> = msg
-            .get("books")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        Self::reply(send, &json!({ "ok": true }), &[]).await;
-        self.apply_incoming_book_deltas(peer_id, &incoming_books).await;
+    async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
+        let patch: SyncPatch = serde_json::from_value(msg.clone()).unwrap_or_default();
+        Self::reply(send, &json!({ "ok": true, "v": PROTOCOL_VERSION }), &[]).await;
+        self.apply_incoming_patch(peer_id, &patch).await;
     }
 
     async fn handle_get_cover(&self, msg: &Value, send: SendStream) {
@@ -724,10 +892,32 @@ impl Gateway {
             };
             let meta = json!({
                 "ok": true,
+                "v": PROTOCOL_VERSION,
                 "contentHash": book.content_hash,
                 "mimeType": book.cover_mime_type.as_deref().unwrap_or("image/jpeg"),
                 "coverHash": book.cover_hash,
-                "coverUpdatedAt": book.cover_updated_at,
+                "coverHlc": book.cover_hlc,
+            });
+            (meta, bytes)
+        };
+        Self::reply(send, &meta, &bytes).await;
+    }
+
+    async fn handle_get_font(&self, msg: &Value, send: SendStream) {
+        let blob_hash = msg.get("blobHash").and_then(|v| v.as_str()).unwrap_or("");
+        let (meta, bytes) = {
+            let store = self.store.lock().await;
+            let Ok(bytes) = store.read_font_file(blob_hash) else {
+                drop(store);
+                Self::reply(send, &json!({ "ok": false, "error": "Font blob not found" }), &[])
+                    .await;
+                return;
+            };
+            let meta = json!({
+                "ok": true,
+                "v": PROTOCOL_VERSION,
+                "blobHash": blob_hash,
+                "blobSize": bytes.len(),
             });
             (meta, bytes)
         };
@@ -772,6 +962,7 @@ impl Gateway {
             let offset = if req_offset <= bytes.len() { req_offset } else { 0 };
             let meta = json!({
                 "ok": true,
+                "v": PROTOCOL_VERSION,
                 "contentHash": book.content_hash,
                 "fileName": book.file_name,
                 "fileSize": bytes.len(),
@@ -784,162 +975,8 @@ impl Gateway {
     }
 
     // -------------------------------------------------------------------------
-    // Peer Roster Merge & Broadcast
+    // Outgoing Sync (1-RTT Hello + Targeted Reconcile)
     // -------------------------------------------------------------------------
-
-    async fn merge_peer_roster(self: &Arc<Self>, remote_roster: &[WirePeer]) {
-        if remote_roster.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        let mut newly_added = Vec::new();
-        let mut newly_removed = Vec::new();
-
-        {
-            let mut store = self.store.lock().await;
-            for entry in remote_roster {
-                if entry.endpoint_id.is_empty() || entry.endpoint_id == self.endpoint_id {
-                    continue;
-                }
-                let local = store.state().peers.get(&entry.endpoint_id).cloned();
-                let local_added = local.as_ref().map(|p| p.added_at).unwrap_or(0);
-                let local_removed = local.as_ref().map(|p| p.removed_at).unwrap_or(0);
-
-                let next_added = local_added.max(entry.added_at);
-                let next_removed = local_removed.max(entry.removed_at);
-                let was_active = local_added > local_removed;
-                let is_active = next_added > next_removed;
-
-                if local.is_none() || next_added != local_added || next_removed != local_removed {
-                    let updated = PeerRecord {
-                        endpoint_id: entry.endpoint_id.clone(),
-                        name: if !entry.name.is_empty() {
-                            entry.name.clone()
-                        } else {
-                            local
-                                .as_ref()
-                                .map(|p| p.name.clone())
-                                .unwrap_or_else(|| "Paired Device".to_string())
-                        },
-                        relay_url: if !entry.relay_url.is_empty() {
-                            entry.relay_url.clone()
-                        } else {
-                            local.as_ref().map(|p| p.relay_url.clone()).unwrap_or_default()
-                        },
-                        is_gateway: entry.is_gateway
-                            || local.as_ref().map(|p| p.is_gateway).unwrap_or(false),
-                        added_at: next_added,
-                        removed_at: next_removed,
-                        last_seen_at: local.as_ref().map(|p| p.last_seen_at).unwrap_or(0),
-                    };
-                    store
-                        .state_mut()
-                        .peers
-                        .insert(entry.endpoint_id.clone(), updated);
-                    changed = true;
-                    if !was_active && is_active {
-                        newly_added.push(entry.endpoint_id.clone());
-                    } else if was_active && !is_active {
-                        newly_removed.push(entry.endpoint_id.clone());
-                    }
-                }
-            }
-            if changed {
-                let _ = store.save_state();
-            }
-        }
-
-        for peer_id in newly_removed {
-            self.peer_available_files.lock().await.remove(&peer_id);
-            self.disconnect_peer(&peer_id).await;
-            info!("Removed peer from roster: {peer_id}");
-        }
-
-        self.purge_fully_acked_deletions().await;
-
-        for peer_id in newly_added {
-            info!("Discovered new peer via roster: {peer_id}");
-            let gw = Arc::clone(self);
-            tokio::spawn(async move {
-                gw.sync_with_peer(&peer_id).await;
-            });
-        }
-    }
-
-    async fn broadcast_peer_roster(self: &Arc<Self>) {
-        let (device_name, peers, roster) = {
-            let store = self.store.lock().await;
-            let active: Vec<PeerRecord> = store
-                .state()
-                .peers
-                .values()
-                .filter(|p| p.is_active())
-                .cloned()
-                .collect();
-            let roster: Vec<WirePeer> = store.state().peers.values().map(WirePeer::from).collect();
-            (store.device_name().to_string(), active, roster)
-        };
-
-        let payload = json!({
-            "type": "PEER_ROSTER_UPDATE",
-            "deviceName": device_name,
-            "peers": roster,
-        })
-        .to_string();
-
-        for peer in peers {
-            if !self.is_peer_connected(&peer.endpoint_id).await {
-                continue;
-            }
-            let gw = Arc::clone(self);
-            let body_str = payload.clone();
-            tokio::spawn(async move {
-                let relay = if peer.relay_url.is_empty() {
-                    None
-                } else {
-                    Some(peer.relay_url.as_str())
-                };
-                let _ = gw
-                    .send_rpc(&peer.endpoint_id, relay, &body_str, &[], MAX_RPC_BODY_BYTES)
-                    .await;
-            });
-        }
-    }
-
-    async fn is_peer_connected(&self, peer_id_str: &str) -> bool {
-        let Ok(peer_id) = EndpointId::from_str(peer_id_str) else {
-            return false;
-        };
-        self.connections
-            .lock()
-            .await
-            .get(&peer_id)
-            .is_some_and(|c| c.close_reason().is_none())
-    }
-
-    // -------------------------------------------------------------------------
-    // Sync, Merge, Auto-Download & Auto-Delete
-    // -------------------------------------------------------------------------
-
-    pub async fn sync_all_peers(self: &Arc<Self>) {
-        let peers: Vec<String> = {
-            let store = self.store.lock().await;
-            store
-                .state()
-                .peers
-                .values()
-                .filter(|p| p.is_active())
-                .map(|p| p.endpoint_id.clone())
-                .collect()
-        };
-
-        for peer_id in peers {
-            let gw = Arc::clone(self);
-            tokio::spawn(async move {
-                gw.sync_with_peer(&peer_id).await;
-            });
-        }
-    }
 
     pub fn sync_with_peer<'a>(
         self: &'a Arc<Self>,
@@ -966,17 +1003,17 @@ impl Gateway {
     }
 
     async fn sync_with_peer_inner(self: &Arc<Self>, peer_id: &str) -> Result<()> {
-        let (peer, device_name, local_file_hashes, local_peers) = {
+        let (peer, local_file_hashes, state_hashes) = {
             let store = self.store.lock().await;
-            let Some(peer) = store.state().peers.get(peer_id).cloned() else {
+            let Some(peer) = store.state().devices.get(peer_id).cloned() else {
                 bail!("Unknown peer");
             };
             if !peer.is_active() {
                 bail!("Peer is removed");
             }
             let hashes = store.local_file_hashes();
-            let roster: Vec<WirePeer> = store.state().peers.values().map(WirePeer::from).collect();
-            (peer, store.device_name().to_string(), hashes, roster)
+            let sh = Self::compute_hashes_locked(&store);
+            (peer, hashes, sh)
         };
 
         let relay_hint = if peer.relay_url.is_empty() {
@@ -985,19 +1022,19 @@ impl Gateway {
             Some(peer.relay_url.as_str())
         };
 
-        // 1. HELLO
+        // 1. 1-RTT SYNC_HELLO
         let (hello_resp, _) = self
             .send_rpc(
                 peer_id,
                 relay_hint,
                 &json!({
-                    "type": "HELLO",
-                    "protocolVersion": 1,
-                    "deviceName": device_name,
+                    "type": "SYNC_HELLO",
+                    "v": PROTOCOL_VERSION,
                     "relayUrl": self.relay_url(),
                     "isGateway": true,
+                    "rootHash": state_hashes.root_hash,
+                    "hashes": state_hashes.hashes,
                     "localFileHashes": local_file_hashes,
-                    "peers": local_peers,
                 })
                 .to_string(),
                 &[],
@@ -1007,7 +1044,13 @@ impl Gateway {
 
         let hello_ack: Value = serde_json::from_str(&hello_resp)?;
         if !hello_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            bail!("HELLO rejected");
+            bail!(
+                "SYNC_HELLO rejected: {}",
+                hello_ack
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+            );
         }
 
         if let Some(arr) = hello_ack.get("localFileHashes").and_then(|v| v.as_array()) {
@@ -1020,138 +1063,213 @@ impl Gateway {
                 .await
                 .insert(peer_id.to_string(), set);
         }
-        if let Some(peers_val) = hello_ack.get("peers") {
-            if let Ok(roster) = serde_json::from_value::<Vec<WirePeer>>(peers_val.clone()) {
-                self.merge_peer_roster(&roster).await;
-            }
-        }
         {
             let mut store = self.store.lock().await;
-            if let Some(p) = store.state_mut().peers.get_mut(peer_id) {
-                if let Some(n) = hello_ack.get("deviceName").and_then(|v| v.as_str()) {
-                    if !n.is_empty() {
-                        p.name = n.to_string();
-                    }
-                }
+            if let Some(p) = store.state_mut().devices.get_mut(peer_id) {
+                let now = now_ms();
                 if let Some(r) = hello_ack.get("relayUrl").and_then(|v| v.as_str()) {
-                    if !r.is_empty() {
+                    if !r.is_empty() && r != p.relay_url {
                         p.relay_url = r.to_string();
+                        p.relay_updated_at = now;
                     }
                 }
-                p.last_seen_at = now_ms();
+                p.last_seen_at = now;
                 let _ = store.save_state();
             }
         }
 
-        // 2. STATE_SUMMARY
-        let our_digests: HashMap<String, BookDigest> = {
-            let store = self.store.lock().await;
-            store
-                .state()
-                .books
-                .values()
-                .filter(|b| !b.content_hash.is_empty())
-                .map(|b| (b.content_hash.clone(), build_book_digest(b)))
-                .collect()
-        };
-
-        let (sum_resp, _) = self
-            .send_rpc(
-                peer_id,
-                relay_hint,
-                &json!({
-                    "type": "STATE_SUMMARY",
-                    "deviceName": device_name,
-                    "digests": our_digests,
-                })
-                .to_string(),
-                &[],
-                MAX_RPC_BODY_BYTES,
-            )
-            .await?;
-
-        let sum_ack: Value = serde_json::from_str(&sum_resp)?;
-        if !sum_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            bail!("STATE_SUMMARY failed");
+        // Fast path: identical root hash -> DONE in 1 RTT!
+        if hello_ack
+            .get("rootHash")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h == state_hashes.root_hash)
+        {
+            return Ok(());
         }
 
-        // 3. Apply deltas the peer sent us
-        if let Some(deltas_val) = sum_ack.get("deltas") {
-            if let Ok(deltas) = serde_json::from_value::<Vec<WireBook>>(deltas_val.clone()) {
-                if !deltas.is_empty() {
-                    self.apply_incoming_book_deltas(peer_id, &deltas).await;
+        // 2. Targeted SYNC_RECONCILE
+        let peer_hashes: Option<CollectionHashes> = hello_ack
+            .get("hashes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        let mut req = json!({
+            "type": "SYNC_RECONCILE",
+            "v": PROTOCOL_VERSION,
+        });
+        {
+            let store = self.store.lock().await;
+            let s = store.state();
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.devices != state_hashes.hashes.devices)
+                .unwrap_or(true)
+            {
+                let devs: Vec<WireDevice> = s.devices.values().map(WireDevice::from).collect();
+                req["devices"] = serde_json::to_value(devs)?;
+            }
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.themes != state_hashes.hashes.themes)
+                .unwrap_or(true)
+            {
+                let th: Vec<&ThemeRecord> = s.themes.values().collect();
+                req["themes"] = serde_json::to_value(th)?;
+            }
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.fonts != state_hashes.hashes.fonts)
+                .unwrap_or(true)
+            {
+                let fo: Vec<&FontRecord> = s.fonts.values().collect();
+                req["fonts"] = serde_json::to_value(fo)?;
+            }
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.settings != state_hashes.hashes.settings)
+                .unwrap_or(true)
+            {
+                let hlcs: HashMap<&String, &Hlc> = s
+                    .device_settings
+                    .iter()
+                    .map(|(k, v)| (k, &v.hlc))
+                    .collect();
+                req["settingsHlcs"] = serde_json::to_value(hlcs)?;
+            }
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.books != state_hashes.hashes.books)
+                .unwrap_or(true)
+            {
+                req["bookHashes"] = serde_json::to_value(&state_hashes.per_book_hashes)?;
+            }
+        }
+
+        let (rec_resp, _) = self
+            .send_rpc(peer_id, relay_hint, &req.to_string(), &[], MAX_RPC_BODY_BYTES)
+            .await?;
+        let rec_ack: Value = serde_json::from_str(&rec_resp)?;
+        if !rec_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            bail!("SYNC_RECONCILE failed");
+        }
+
+        // 3. Apply incoming patch
+        if let Some(patch_val) = rec_ack.get("patch") {
+            if let Ok(patch) = serde_json::from_value::<SyncPatch>(patch_val.clone()) {
+                if !patch.is_empty() {
+                    self.apply_incoming_patch(peer_id, &patch).await;
                 }
             }
         }
 
-        // 4. Send deltas the peer is missing
-        let peer_digests: HashMap<String, BookDigest> = sum_ack
-            .get("digests")
+        // 4. Send back requested books & settings
+        let need_books: Vec<String> = rec_ack
+            .get("needBooks")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let need_settings: Vec<String> = rec_ack
+            .get("needSettings")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        let deltas_to_send: Vec<WireBook> = {
-            let store = self.store.lock().await;
-            store
-                .state()
-                .books
-                .values()
-                .filter(|b| {
-                    !b.content_hash.is_empty()
-                        && peer_needs_book_delta(b, peer_digests.get(&b.content_hash))
-                })
-                .map(WireBook::from)
-                .collect()
-        };
+        if !need_books.is_empty() || !need_settings.is_empty() {
+            let push_patch = {
+                let store = self.store.lock().await;
+                let s = store.state();
+                let mut p = SyncPatch::default();
+                for ch in &need_books {
+                    if let Some(b) = s.books.get(ch) {
+                        p.books.push(WireBookMeta::from(b));
+                    }
+                    for pos in s.positions.values().filter(|pos| &pos.content_hash == ch) {
+                        p.positions.push(pos.clone());
+                    }
+                    for bm in s.bookmarks.values().filter(|bm| &bm.content_hash == ch) {
+                        p.bookmarks.push(bm.clone());
+                    }
+                }
+                for dev_id in &need_settings {
+                    if let Some(ds) = s.device_settings.get(dev_id) {
+                        p.device_settings.push(ds.clone());
+                    }
+                }
+                p
+            };
 
-        if !deltas_to_send.is_empty() {
-            let _ = self
-                .send_rpc(
-                    peer_id,
-                    relay_hint,
-                    &json!({
-                        "type": "STATE_DELTA",
-                        "deviceName": device_name,
-                        "books": deltas_to_send,
-                    })
-                    .to_string(),
-                    &[],
-                    MAX_RPC_BODY_BYTES,
-                )
-                .await?;
+            if !push_patch.is_empty() {
+                let mut body = serde_json::to_value(&push_patch)?;
+                body["type"] = json!("SYNC_PATCH");
+                body["v"] = json!(PROTOCOL_VERSION);
+                let _ = self
+                    .send_rpc(peer_id, relay_hint, &body.to_string(), &[], MAX_RPC_BODY_BYTES)
+                    .await?;
+            }
         }
 
         Ok(())
     }
 
-    async fn apply_incoming_book_deltas(
+    // -------------------------------------------------------------------------
+    // Universal Incoming Patch Merger & Hub Forwarder (All 7 Entities)
+    // -------------------------------------------------------------------------
+
+    async fn apply_incoming_patch(
         self: &Arc<Self>,
         source_peer_id: &str,
-        remote_books: &[WireBook],
+        patch: &SyncPatch,
     ) {
-        if remote_books.is_empty() {
+        if patch.is_empty() {
             return;
         }
 
+        let mut forward_patch = SyncPatch::default();
         let mut covers_to_fetch = Vec::new();
         let mut files_to_fetch = Vec::new();
+        let mut fonts_to_fetch = Vec::new();
         let mut deleted_any = false;
-        let mut changed_wire_books = Vec::new();
+        let mut newly_added_peers = Vec::new();
+        let mut newly_removed_peers = Vec::new();
 
         {
             let mut store = self.store.lock().await;
             let now = now_ms();
             let mut state_dirty = false;
 
-            for remote in remote_books {
-                if remote.content_hash.is_empty() {
+            // 1. Devices
+            for remote_dev in &patch.devices {
+                if remote_dev.device_id.is_empty() {
                     continue;
                 }
-                let has_cover = store.has_cover_on_disk(&remote.content_hash);
-                let local = store.state().books.get(&remote.content_hash);
-                let outcome = merge_remote_book_state(
+                let local = store.state().devices.get(&remote_dev.device_id);
+                let was_active = local.is_some_and(|d| d.is_active());
+                let (merged, changed) = merge_device_record(local, remote_dev);
+                if changed {
+                    let is_active = merged.is_active();
+                    if merged.device_id == self.endpoint_id {
+                        store.state_mut().device_name = merged.name.clone();
+                    } else if !was_active && is_active {
+                        newly_added_peers.push(merged.device_id.clone());
+                    } else if was_active && !is_active {
+                        newly_removed_peers.push(merged.device_id.clone());
+                    }
+                    forward_patch.devices.push(WireDevice::from(&merged));
+                    store
+                        .state_mut()
+                        .devices
+                        .insert(merged.device_id.clone(), merged);
+                    state_dirty = true;
+                }
+            }
+
+            // 2. Book Metadata
+            for remote_book in &patch.books {
+                if remote_book.content_hash.is_empty() {
+                    continue;
+                }
+                let has_cover = store.has_cover_on_disk(&remote_book.content_hash);
+                let local = store.state().books.get(&remote_book.content_hash);
+                let outcome = merge_remote_book_meta(
                     local,
-                    remote,
+                    remote_book,
                     &self.endpoint_id,
                     now,
                     has_cover,
@@ -1182,11 +1300,105 @@ impl Gateway {
                 }
 
                 if outcome.changed {
-                    changed_wire_books.push(WireBook::from(&outcome.book));
+                    forward_patch.books.push(WireBookMeta::from(&outcome.book));
                     store
                         .state_mut()
                         .books
                         .insert(outcome.book.content_hash.clone(), outcome.book);
+                    state_dirty = true;
+                }
+            }
+
+            // 3. Positions
+            for remote_pos in &patch.positions {
+                if remote_pos.content_hash.is_empty()
+                    || remote_pos.device_id.is_empty()
+                    || remote_pos.cfi.is_empty()
+                {
+                    continue;
+                }
+                let key = remote_pos.key();
+                let local = store.state().positions.get(&key);
+                let (merged, changed) = merge_position_record(local, remote_pos);
+                if changed {
+                    forward_patch.positions.push(merged.clone());
+                    store.state_mut().positions.insert(key, merged);
+                    state_dirty = true;
+                }
+            }
+
+            // 4. Bookmarks
+            for remote_bm in &patch.bookmarks {
+                if remote_bm.content_hash.is_empty() || remote_bm.cfi.is_empty() {
+                    continue;
+                }
+                let key = remote_bm.key();
+                let local = store.state().bookmarks.get(&key);
+                let (merged, changed) = merge_bookmark_record(local, remote_bm);
+                if changed {
+                    forward_patch.bookmarks.push(merged.clone());
+                    store.state_mut().bookmarks.insert(key, merged);
+                    state_dirty = true;
+                }
+            }
+
+            // 5. Shared Custom Themes
+            for remote_theme in &patch.themes {
+                if remote_theme.id.is_empty() {
+                    continue;
+                }
+                let local = store.state().themes.get(&remote_theme.id);
+                let (merged, changed) = merge_theme_record(local, remote_theme);
+                if changed {
+                    forward_patch.themes.push(merged.clone());
+                    store
+                        .state_mut()
+                        .themes
+                        .insert(merged.id.clone(), merged);
+                    state_dirty = true;
+                }
+            }
+
+            // 6. Shared Custom Fonts
+            for remote_font in &patch.fonts {
+                if remote_font.id.is_empty() {
+                    continue;
+                }
+                let local = store.state().fonts.get(&remote_font.id);
+                let (merged, changed) = merge_font_record(local, remote_font);
+                let check_hash = if !merged.deleted && !merged.blob_hash.is_empty() {
+                    Some(merged.blob_hash.clone())
+                } else {
+                    None
+                };
+                if changed {
+                    forward_patch.fonts.push(merged.clone());
+                    store
+                        .state_mut()
+                        .fonts
+                        .insert(merged.id.clone(), merged);
+                    state_dirty = true;
+                }
+                if let Some(bh) = check_hash {
+                    if !store.has_font_on_disk(&bh) {
+                        fonts_to_fetch.push(bh);
+                    }
+                }
+            }
+
+            // 7. Per-Device Reader Settings
+            for remote_ds in &patch.device_settings {
+                if remote_ds.device_id.is_empty() {
+                    continue;
+                }
+                let local = store.state().device_settings.get(&remote_ds.device_id);
+                let (merged, changed) = merge_device_settings_record(local, remote_ds);
+                if changed {
+                    forward_patch.device_settings.push(merged.clone());
+                    store
+                        .state_mut()
+                        .device_settings
+                        .insert(merged.device_id.clone(), merged);
                     state_dirty = true;
                 }
             }
@@ -1198,19 +1410,31 @@ impl Gateway {
             }
         }
 
+        for peer_id in newly_removed_peers {
+            self.peer_available_files.lock().await.remove(&peer_id);
+            self.disconnect_peer(&peer_id).await;
+            info!("Removed peer from roster: {peer_id}");
+        }
+
         if deleted_any {
             self.broadcast_available_files().await;
         }
 
-        // Forward changed books to other online peers (gateway hub behavior)
-        if !changed_wire_books.is_empty() {
-            self.forward_deltas_to_other_peers(source_peer_id, &changed_wire_books)
+        if !forward_patch.is_empty() {
+            self.forward_patch_to_other_peers(source_peer_id, &forward_patch)
                 .await;
         }
 
         self.purge_fully_acked_deletions().await;
 
-        // Auto-fetch missing/updated covers
+        for peer_id in newly_added_peers {
+            info!("Discovered new peer via device sync: {peer_id}");
+            let gw = Arc::clone(self);
+            tokio::spawn(async move {
+                gw.sync_with_peer(&peer_id).await;
+            });
+        }
+
         for content_hash in covers_to_fetch {
             let gw = Arc::clone(self);
             let pid = source_peer_id.to_string();
@@ -1219,7 +1443,16 @@ impl Gateway {
             });
         }
 
-        // Auto-download missing book files
+        fonts_to_fetch.sort();
+        fonts_to_fetch.dedup();
+        for blob_hash in fonts_to_fetch {
+            let gw = Arc::clone(self);
+            let pid = source_peer_id.to_string();
+            tokio::spawn(async move {
+                gw.fetch_font_from_peer(&pid, &blob_hash).await;
+            });
+        }
+
         for content_hash in files_to_fetch {
             let gw = Arc::clone(self);
             let pid = source_peer_id.to_string();
@@ -1231,19 +1464,19 @@ impl Gateway {
 
     async fn purge_fully_acked_deletions(&self) {
         let mut store = self.store.lock().await;
-        let active_peer_ids: Vec<String> = store
+        let active_ids: Vec<String> = store
             .state()
-            .peers
+            .devices
             .values()
-            .filter(|p| p.is_active())
-            .map(|p| p.endpoint_id.clone())
+            .filter(|d| d.is_active())
+            .map(|d| d.device_id.clone())
             .collect();
 
         let to_purge: Vec<(String, String)> = store
             .state()
             .books
             .values()
-            .filter(|b| can_purge_deleted_book(b, &active_peer_ids, &self.endpoint_id))
+            .filter(|b| can_purge_deleted_book(b, &active_ids))
             .map(|b| (b.content_hash.clone(), b.title.clone()))
             .collect();
 
@@ -1255,37 +1488,48 @@ impl Gateway {
             let _ = store.delete_book_file(hash);
             let _ = store.delete_cover_file(hash);
             store.state_mut().books.remove(hash);
+            store
+                .state_mut()
+                .positions
+                .retain(|_, p| p.content_hash != *hash);
+            store
+                .state_mut()
+                .bookmarks
+                .retain(|_, bm| bm.content_hash != *hash);
             info!("Purged fully-acked deleted book \"{title}\" ({hash})");
         }
         let _ = store.save_state();
     }
 
-    async fn forward_deltas_to_other_peers(
+    async fn forward_patch_to_other_peers(
         self: &Arc<Self>,
         exclude_peer_id: &str,
-        books: &[WireBook],
+        patch: &SyncPatch,
     ) {
-        let (device_name, peers) = {
+        let peers: Vec<DeviceRecord> = {
             let store = self.store.lock().await;
-            let active: Vec<PeerRecord> = store
+            store
                 .state()
-                .peers
+                .devices
                 .values()
-                .filter(|p| p.is_active() && p.endpoint_id != exclude_peer_id)
+                .filter(|d| {
+                    d.is_active()
+                        && d.device_id != self.endpoint_id
+                        && d.device_id != exclude_peer_id
+                })
                 .cloned()
-                .collect();
-            (store.device_name().to_string(), active)
+                .collect()
         };
 
-        let payload = json!({
-            "type": "STATE_DELTA",
-            "deviceName": device_name,
-            "books": books,
-        })
-        .to_string();
+        let Ok(mut body_val) = serde_json::to_value(patch) else {
+            return;
+        };
+        body_val["type"] = json!("SYNC_PATCH");
+        body_val["v"] = json!(PROTOCOL_VERSION);
+        let payload = body_val.to_string();
 
         for peer in peers {
-            if !self.is_peer_connected(&peer.endpoint_id).await {
+            if !self.is_peer_connected(&peer.device_id).await {
                 continue;
             }
             let gw = Arc::clone(self);
@@ -1297,18 +1541,22 @@ impl Gateway {
                     Some(peer.relay_url.as_str())
                 };
                 let _ = gw
-                    .send_rpc(&peer.endpoint_id, relay, &body_str, &[], MAX_RPC_BODY_BYTES)
+                    .send_rpc(&peer.device_id, relay, &body_str, &[], MAX_RPC_BODY_BYTES)
                     .await;
             });
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Lazy Binary Asset Fetching (Covers, Fonts, Books)
+    // -------------------------------------------------------------------------
 
     async fn fetch_cover_from_peer(self: &Arc<Self>, peer_id: &str, content_hash: &str) {
         let relay = {
             let store = self.store.lock().await;
             store
                 .state()
-                .peers
+                .devices
                 .get(peer_id)
                 .map(|p| p.relay_url.clone())
                 .unwrap_or_default()
@@ -1323,7 +1571,12 @@ impl Gateway {
             .send_rpc(
                 peer_id,
                 relay_opt,
-                &json!({ "type": "GET_COVER", "contentHash": content_hash }).to_string(),
+                &json!({
+                    "type": "GET_COVER",
+                    "v": PROTOCOL_VERSION,
+                    "contentHash": content_hash,
+                })
+                .to_string(),
                 &[],
                 MAX_RPC_BODY_BYTES,
             )
@@ -1353,31 +1606,71 @@ impl Gateway {
                 .get("mimeType")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            book.cover_updated_at = header
-                .get("coverUpdatedAt")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(now_ms);
+            if let Some(hlc) = header
+                .get("coverHlc")
+                .and_then(|v| serde_json::from_value::<Hlc>(v.clone()).ok())
+            {
+                book.cover_hlc = hlc;
+            }
             let _ = store.save_state();
         }
     }
 
-    async fn download_missing_books(self: &Arc<Self>) {
-        let missing: Vec<String> = {
+    async fn fetch_font_from_peer(self: &Arc<Self>, peer_id: &str, blob_hash: &str) {
+        let relay = {
             let store = self.store.lock().await;
+            if store.has_font_on_disk(blob_hash) {
+                return;
+            }
             store
                 .state()
-                .books
-                .values()
-                .filter(|b| !b.has_file && !b.hidden_locally)
-                .map(|b| b.content_hash.clone())
-                .collect()
+                .devices
+                .get(peer_id)
+                .map(|p| p.relay_url.clone())
+                .unwrap_or_default()
+        };
+        let relay_opt = if relay.is_empty() {
+            None
+        } else {
+            Some(relay.as_str())
         };
 
-        for hash in missing {
-            let gw = Arc::clone(self);
-            tokio::spawn(async move {
-                gw.download_book_if_needed(None, &hash).await;
-            });
+        let Ok((resp_header, bytes)) = self
+            .send_rpc(
+                peer_id,
+                relay_opt,
+                &json!({
+                    "type": "GET_FONT",
+                    "v": PROTOCOL_VERSION,
+                    "blobHash": blob_hash,
+                })
+                .to_string(),
+                &[],
+                MAX_RPC_BODY_BYTES,
+            )
+            .await
+        else {
+            return;
+        };
+
+        let Ok(header) = serde_json::from_str::<Value>(&resp_header) else {
+            return;
+        };
+        if !header.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) || bytes.is_empty() {
+            return;
+        }
+
+        let actual_hash = sha256_hex(&bytes);
+        if actual_hash != blob_hash {
+            warn!("Font blob SHA-256 mismatch for {blob_hash} (got {actual_hash})");
+            return;
+        }
+
+        let store = self.store.lock().await;
+        if let Err(e) = store.write_font_file(blob_hash, &bytes) {
+            warn!("Failed to write font blob {blob_hash}: {e}");
+        } else {
+            info!("Cached font blob {blob_hash} ({} bytes)", fmt_bytes(bytes.len()));
         }
     }
 
@@ -1417,42 +1710,41 @@ impl Gateway {
         preferred_peer: Option<&str>,
         content_hash: &str,
     ) -> bool {
-        let peers: Vec<PeerRecord> = {
+        let peers: Vec<DeviceRecord> = {
             let store = self.store.lock().await;
             store
                 .state()
-                .peers
+                .devices
                 .values()
-                .filter(|p| p.is_active())
+                .filter(|d| d.is_active() && d.device_id != self.endpoint_id)
                 .cloned()
                 .collect()
         };
 
         let avail = self.peer_available_files.lock().await.clone();
 
-        // Order candidates: preferred peer first, then peers known to have the book, then others
         let mut ordered = Vec::new();
         if let Some(pref) = preferred_peer {
-            if let Some(p) = peers.iter().find(|p| p.endpoint_id == pref) {
+            if let Some(p) = peers.iter().find(|p| p.device_id == pref) {
                 ordered.push(p.clone());
             }
         }
         for p in &peers {
-            if ordered.iter().any(|x| x.endpoint_id == p.endpoint_id) {
+            if ordered.iter().any(|x| x.device_id == p.device_id) {
                 continue;
             }
             if avail
-                .get(&p.endpoint_id)
+                .get(&p.device_id)
                 .is_some_and(|s| s.contains(content_hash))
             {
                 ordered.push(p.clone());
             }
         }
         for p in &peers {
-            if ordered.iter().any(|x| x.endpoint_id == p.endpoint_id) {
+            if ordered.iter().any(|x| x.device_id == p.device_id) {
                 continue;
             }
-            if self.is_peer_connected(&p.endpoint_id).await {
+            if self.is_peer_connected(&p.device_id).await {
                 ordered.push(p.clone());
             }
         }
@@ -1477,7 +1769,7 @@ impl Gateway {
                 .map(|m| m.len() as usize)
                 .unwrap_or(0);
 
-            let Ok(conn) = self.get_or_connect(&peer.endpoint_id, relay).await else {
+            let Ok(conn) = self.get_or_connect(&peer.device_id, relay).await else {
                 continue;
             };
             let Ok((mut send, mut recv)) = conn.open_bi().await else {
@@ -1485,6 +1777,7 @@ impl Gateway {
             };
             let req_header = json!({
                 "type": "GET_BOOK",
+                "v": PROTOCOL_VERSION,
                 "contentHash": content_hash,
                 "offset": existing_len,
             })
@@ -1618,31 +1911,33 @@ impl Gateway {
     }
 
     async fn broadcast_available_files(self: &Arc<Self>) {
-        let (device_name, local_file_hashes, peers) = {
+        let (local_file_hashes, state_hashes, peers) = {
             let store = self.store.lock().await;
             let hashes = store.local_file_hashes();
-            let active: Vec<PeerRecord> = store
+            let sh = Self::compute_hashes_locked(&store);
+            let active: Vec<DeviceRecord> = store
                 .state()
-                .peers
+                .devices
                 .values()
-                .filter(|p| p.is_active())
+                .filter(|d| d.is_active() && d.device_id != self.endpoint_id)
                 .cloned()
                 .collect();
-            (store.device_name().to_string(), hashes, active)
+            (hashes, sh, active)
         };
 
         let payload = json!({
-            "type": "HELLO",
-            "protocolVersion": 1,
-            "deviceName": device_name,
+            "type": "SYNC_HELLO",
+            "v": PROTOCOL_VERSION,
             "relayUrl": self.relay_url(),
             "isGateway": true,
+            "rootHash": state_hashes.root_hash,
+            "hashes": state_hashes.hashes,
             "localFileHashes": local_file_hashes,
         })
         .to_string();
 
         for peer in peers {
-            if !self.is_peer_connected(&peer.endpoint_id).await {
+            if !self.is_peer_connected(&peer.device_id).await {
                 continue;
             }
             let gw = Arc::clone(self);
@@ -1654,7 +1949,7 @@ impl Gateway {
                     Some(peer.relay_url.as_str())
                 };
                 let _ = gw
-                    .send_rpc(&peer.endpoint_id, relay, &body_str, &[], MAX_RPC_BODY_BYTES)
+                    .send_rpc(&peer.device_id, relay, &body_str, &[], MAX_RPC_BODY_BYTES)
                     .await;
             });
         }

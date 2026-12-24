@@ -1,27 +1,50 @@
 /**
- * Pure sync data model, HLC clock, CRDT merge rules, and bounded pre-sync
- * position recovery snapshots. Zero DOM dependencies so it is unit-testable.
+ * Sync Protocol v2 pure data model, HLC clock, normalized CRDT merge rules,
+ * deterministic collection/per-book hashing, and bounded pre-sync position
+ * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
+export const PROTOCOL_VERSION = 2
 export const MAX_POSITION_HISTORY = 10
 
+const TEXT_ENCODER = new TextEncoder()
+
 export async function sha256Hex(bufferOrBytes) {
-    const bytes = bufferOrBytes instanceof Uint8Array
-        ? bufferOrBytes
-        : new Uint8Array(bufferOrBytes)
+    const bytes = typeof bufferOrBytes === 'string'
+        ? TEXT_ENCODER.encode(bufferOrBytes)
+        : bufferOrBytes instanceof Uint8Array
+            ? bufferOrBytes
+            : new Uint8Array(bufferOrBytes)
     const digest = await crypto.subtle.digest('SHA-256', bytes)
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
 }
 
+export async function shortHash(str) {
+    return (await sha256Hex(str)).slice(0, 16)
+}
+
+function cmpStr(a, b) {
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
+// -----------------------------------------------------------------------------
+// HLC Clock
+// -----------------------------------------------------------------------------
+
 export function hlcCompare(a, b) {
-    if (!a && !b) return 0
-    if (!a) return -1
-    if (!b) return 1
-    if ((a.wall || 0) !== (b.wall || 0)) return (a.wall || 0) - (b.wall || 0)
-    if ((a.counter || 0) !== (b.counter || 0)) return (a.counter || 0) - (b.counter || 0)
-    const na = a.node || ''
-    const nb = b.node || ''
-    return na < nb ? -1 : na > nb ? 1 : 0
+    const aw = a?.wall || 0
+    const bw = b?.wall || 0
+    if (aw !== bw) return aw - bw
+    const ac = a?.counter || 0
+    const bc = b?.counter || 0
+    if (ac !== bc) return ac - bc
+    const an = a?.node || ''
+    const bn = b?.node || ''
+    return an < bn ? -1 : an > bn ? 1 : 0
+}
+
+export function hlcStr(h) {
+    return `${h?.wall || 0}:${h?.counter || 0}:${h?.node || ''}`
 }
 
 export function hlcTick(prevHlc, nodeId, now = Date.now()) {
@@ -44,233 +67,359 @@ export function hlcBumpAbove(hlcs, nodeId, now = Date.now()) {
     return hlcTick(maxHlc, nodeId, now)
 }
 
-export function getAllHlcs(book) {
-    const hlcs = []
-    if (book?.activeHlc) hlcs.push(book.activeHlc)
-    for (const st of Object.values(book?.deviceStates || {})) {
-        if (st?.hlc) hlcs.push(st.hlc)
-    }
-    return hlcs
+// -----------------------------------------------------------------------------
+// Entity 1: Devices (Self + Peers + Gateways)
+// -----------------------------------------------------------------------------
+
+export function isDeviceActive(device) {
+    return (device?.addedAt || 0) > (device?.removedAt || 0)
 }
 
-export function getBestDeviceState(deviceStates) {
-    let best = null
-    for (const st of Object.values(deviceStates || {})) {
-        if (!st || !st.cfi) continue
-        if (!best || hlcCompare(st.hlc, best.hlc) > 0) {
-            best = st
+export function mergeDeviceRecord(local, remote) {
+    if (!remote?.deviceId) return { record: local, changed: false }
+    if (!local) {
+        return {
+            record: {
+                deviceId: remote.deviceId,
+                addedAt: remote.addedAt || 0,
+                removedAt: remote.removedAt || 0,
+                name: remote.name || 'Paired Device',
+                color: remote.color || '',
+                profileHlc: remote.profileHlc || { wall: remote.addedAt || 0, counter: 0, node: remote.deviceId },
+                relayUrl: remote.relayUrl || '',
+                relayUpdatedAt: remote.relayUpdatedAt || 0,
+                isGateway: Boolean(remote.isGateway),
+                lastSeenAt: 0,
+            },
+            changed: true,
         }
+    }
+
+    let changed = false
+    const next = { ...local }
+
+    const nextAdded = Math.max(local.addedAt || 0, remote.addedAt || 0)
+    const nextRemoved = Math.max(local.removedAt || 0, remote.removedAt || 0)
+    if (nextAdded !== (local.addedAt || 0)) { next.addedAt = nextAdded; changed = true }
+    if (nextRemoved !== (local.removedAt || 0)) { next.removedAt = nextRemoved; changed = true }
+
+    const nextGateway = Boolean(local.isGateway || remote.isGateway)
+    if (nextGateway !== Boolean(local.isGateway)) { next.isGateway = nextGateway; changed = true }
+
+    if (remote.profileHlc && hlcCompare(remote.profileHlc, local.profileHlc) > 0) {
+        next.name = remote.name || local.name || 'Paired Device'
+        next.color = remote.color ?? local.color ?? ''
+        next.profileHlc = remote.profileHlc
+        changed = true
+    } else if (!local.name && remote.name) {
+        next.name = remote.name
+        changed = true
+    }
+
+    if ((remote.relayUpdatedAt || 0) > (local.relayUpdatedAt || 0) && remote.relayUrl) {
+        next.relayUrl = remote.relayUrl
+        next.relayUpdatedAt = remote.relayUpdatedAt
+        changed = true
+    } else if (!local.relayUrl && remote.relayUrl) {
+        next.relayUrl = remote.relayUrl
+        next.relayUpdatedAt = Math.max(local.relayUpdatedAt || 0, remote.relayUpdatedAt || 0)
+        changed = true
+    }
+
+    return { record: next, changed }
+}
+
+export function serializeDeviceForSync(d) {
+    return {
+        deviceId: d.deviceId,
+        addedAt: d.addedAt || 0,
+        removedAt: d.removedAt || 0,
+        name: d.name || 'Paired Device',
+        color: d.color || '',
+        profileHlc: d.profileHlc || { wall: 0, counter: 0, node: '' },
+        relayUrl: d.relayUrl || '',
+        relayUpdatedAt: d.relayUpdatedAt || 0,
+        isGateway: Boolean(d.isGateway),
+    }
+}
+
+export function deviceCanonicalStr(d) {
+    return `${d.deviceId}|${d.addedAt || 0}|${d.removedAt || 0}|${hlcStr(d.profileHlc)}|${d.relayUpdatedAt || 0}|${d.isGateway ? 1 : 0}`
+}
+
+// -----------------------------------------------------------------------------
+// Entity 2: Books (Metadata, Completion, Cover, Deletion Consensus)
+// -----------------------------------------------------------------------------
+
+export function normalizeDeleteState(ds) {
+    if (!ds || (!ds.proposedAt && !ds.cancelledAt)) return null
+    const proposedAt = ds.proposedAt || 0
+    const ackedBy = proposedAt > 0
+        ? [...new Set((ds.ackedBy || []).filter(Boolean))].sort(cmpStr)
+        : []
+    return {
+        proposedBy: ds.proposedBy || '',
+        proposedAt,
+        cancelledAt: ds.cancelledAt || 0,
+        ackedBy,
+    }
+}
+
+export function isBookGloballyDeleted(book) {
+    const ds = book?.deleteState
+    if (!ds) return false
+    return (ds.proposedAt || 0) > 0 && ds.proposedAt > (ds.cancelledAt || 0)
+}
+
+export function deleteProposalKey(deleteState) {
+    if (!deleteState?.proposedAt) return ''
+    return `${deleteState.proposedBy || ''}:${deleteState.proposedAt}`
+}
+
+export function canPurgeDeletedBook(book, activeDeviceIds) {
+    if (!isBookGloballyDeleted(book)) return false
+    if (!book.hiddenLocally || book.hasFile) return false
+    const ds = book.deleteState
+    const ackSet = new Set(ds.ackedBy || [])
+    if (!activeDeviceIds.length) return false
+    return activeDeviceIds.every(id => id === ds.proposedBy || ackSet.has(id))
+}
+
+export function mergeDeleteState(localDs, remoteDs) {
+    const l = normalizeDeleteState(localDs)
+    const r = normalizeDeleteState(remoteDs)
+    if (!r) return { deleteState: l, changed: false }
+    if (!l) return { deleteState: r, changed: true }
+
+    const cancelledAt = Math.max(l.cancelledAt, r.cancelledAt)
+    let proposedBy = l.proposedBy
+    let proposedAt = l.proposedAt
+    let ackedBy = l.ackedBy
+
+    if (r.proposedAt > l.proposedAt) {
+        proposedBy = r.proposedBy
+        proposedAt = r.proposedAt
+        ackedBy = [...r.ackedBy]
+    } else if (r.proposedAt === l.proposedAt && r.proposedAt > 0) {
+        ackedBy = [...new Set([...l.ackedBy, ...r.ackedBy])].sort(cmpStr)
+        if (!proposedBy && r.proposedBy) proposedBy = r.proposedBy
+    }
+
+    const next = normalizeDeleteState({ proposedBy, proposedAt, cancelledAt, ackedBy })
+    const changed = deleteStateCanonicalStr(next) !== deleteStateCanonicalStr(l)
+    return { deleteState: next, changed }
+}
+
+export function deleteStateCanonicalStr(ds) {
+    const n = normalizeDeleteState(ds)
+    if (!n) return ''
+    return `${n.proposedBy}:${n.proposedAt}:${n.cancelledAt}:${n.ackedBy.join(',')}`
+}
+
+export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = Date.now() }) {
+    if (!remoteBook?.contentHash) {
+        return { book: localBook, changed: false, needsCover: false, incomingDeleteProposal: null, ackAdded: false }
+    }
+
+    const isNew = !localBook
+    let changed = isNew
+    const base = isNew
+        ? {
+            id: remoteBook.contentHash,
+            contentHash: remoteBook.contentHash,
+            title: remoteBook.title || 'Untitled',
+            author: remoteBook.author || '',
+            fileName: remoteBook.fileName || 'book.epub',
+            fileSize: remoteBook.fileSize || 0,
+            mimeType: remoteBook.mimeType || '',
+            addedAt: remoteBook.addedAt || now,
+            lastOpenedAt: remoteBook.addedAt || now,
+            metaHlc: remoteBook.metaHlc || { wall: remoteBook.addedAt || now, counter: 0, node: '' },
+            completed: Boolean(remoteBook.completed),
+            completedHlc: remoteBook.completedHlc || { wall: 0, counter: 0, node: '' },
+            coverHash: null,
+            coverHlc: { wall: 0, counter: 0, node: '' },
+            coverDataUrl: null,
+            hasFile: false,
+            hiddenLocally: false,
+            deleteState: null,
+            progressFraction: 0,
+            lastCfi: null,
+            lastChapter: '',
+            locationLabel: '',
+            activeHlc: null,
+            activeSource: null,
+            positionHistory: [],
+            syncNoticeShownAt: 0,
+            dismissedDeleteProposals: {},
+        }
+        : {
+            ...localBook,
+            positionHistory: Array.isArray(localBook.positionHistory) ? localBook.positionHistory : [],
+            dismissedDeleteProposals: localBook.dismissedDeleteProposals || {},
+        }
+
+    // 1. Metadata LWW
+    if (!isNew && hlcCompare(remoteBook.metaHlc, base.metaHlc) > 0) {
+        base.title = remoteBook.title || base.title
+        base.author = remoteBook.author ?? base.author
+        base.fileName = remoteBook.fileName || base.fileName
+        if (remoteBook.fileSize) base.fileSize = remoteBook.fileSize
+        if (remoteBook.mimeType) base.mimeType = remoteBook.mimeType
+        base.metaHlc = remoteBook.metaHlc
+        changed = true
+    } else if (!base.fileSize && remoteBook.fileSize) {
+        base.fileSize = remoteBook.fileSize
+        changed = true
+    }
+
+    // 2. Completed LWW
+    if (hlcCompare(remoteBook.completedHlc, base.completedHlc) > 0) {
+        base.completed = Boolean(remoteBook.completed)
+        base.completedHlc = remoteBook.completedHlc
+        changed = true
+    }
+
+    // 3. Cover check
+    let needsCover = false
+    if (remoteBook.coverHash && !base.hiddenLocally) {
+        const localMissing = !base.coverDataUrl
+        const remoteNewer = remoteBook.coverHash !== base.coverHash
+            && hlcCompare(remoteBook.coverHlc, base.coverHlc) > 0
+        if (localMissing || remoteNewer) {
+            needsCover = true
+        }
+    }
+
+    // 4. Delete consensus merge
+    const delMerge = mergeDeleteState(base.deleteState, remoteBook.deleteState)
+    if (delMerge.changed) {
+        base.deleteState = delMerge.deleteState
+        changed = true
+    }
+
+    let incomingDeleteProposal = null
+    let ackAdded = false
+    const ds = base.deleteState
+    const activeDelete = isBookGloballyDeleted(base)
+
+    // Brand-new book that is already globally deleted: keep hidden & auto-ack
+    if (isNew && activeDelete) {
+        base.hiddenLocally = true
+        if (myDeviceId && !(ds.ackedBy || []).includes(myDeviceId)) {
+            base.deleteState = normalizeDeleteState({
+                ...ds,
+                ackedBy: [...(ds.ackedBy || []), myDeviceId],
+            })
+            ackAdded = true
+            changed = true
+        }
+        return { book: base, changed: true, needsCover: false, incomingDeleteProposal: null, ackAdded }
+    }
+
+    if (activeDelete) {
+        const key = deleteProposalKey(ds)
+        const alreadyHandled = Boolean(base.dismissedDeleteProposals?.[key])
+        if (base.hiddenLocally && myDeviceId && !(ds.ackedBy || []).includes(myDeviceId)) {
+            base.deleteState = normalizeDeleteState({
+                ...ds,
+                ackedBy: [...(ds.ackedBy || []), myDeviceId],
+            })
+            ackAdded = true
+            changed = true
+        }
+        if (!isNew && !base.hiddenLocally && ds.proposedBy !== myDeviceId && !alreadyHandled) {
+            incomingDeleteProposal = {
+                contentHash: base.contentHash,
+                bookId: base.id,
+                title: base.title,
+                author: base.author,
+                hasFile: Boolean(base.hasFile),
+                deviceId: ds.proposedBy,
+                proposedAt: ds.proposedAt,
+                key,
+            }
+        }
+    }
+
+    return { book: base, changed, needsCover, incomingDeleteProposal, ackAdded }
+}
+
+export function serializeBookMetaForSync(book) {
+    return {
+        contentHash: book.contentHash,
+        title: book.title || 'Untitled',
+        author: book.author || '',
+        fileName: book.fileName || 'book.epub',
+        fileSize: book.fileSize || 0,
+        mimeType: book.mimeType || '',
+        addedAt: book.addedAt || 0,
+        metaHlc: book.metaHlc || { wall: book.addedAt || 0, counter: 0, node: '' },
+        completed: Boolean(book.completed),
+        completedHlc: book.completedHlc || { wall: 0, counter: 0, node: '' },
+        coverHash: book.coverHash || null,
+        coverHlc: book.coverHlc || { wall: 0, counter: 0, node: '' },
+        deleteState: normalizeDeleteState(book.deleteState),
+    }
+}
+
+export function bookMetaCanonicalStr(b) {
+    return `${b.contentHash}|${hlcStr(b.metaHlc)}|${hlcStr(b.completedHlc)}|${hlcStr(b.coverHlc)}|${b.coverHash || ''}|${deleteStateCanonicalStr(b.deleteState)}`
+}
+
+// -----------------------------------------------------------------------------
+// Entity 3: Positions (Per-Book, Per-Device)
+// -----------------------------------------------------------------------------
+
+export function mergePositionRecord(local, remote) {
+    if (!remote?.contentHash || !remote?.deviceId || !remote?.cfi) {
+        return { record: local, changed: false }
+    }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                key: `${remote.contentHash}:${remote.deviceId}`,
+                contentHash: remote.contentHash,
+                deviceId: remote.deviceId,
+                cfi: remote.cfi,
+                ...(remote.topLineCfi ? { topLineCfi: remote.topLineCfi } : {}),
+                fraction: remote.fraction || 0,
+                chapter: remote.chapter || '',
+                locationLabel: remote.locationLabel || '',
+                readAt: remote.readAt || remote.hlc?.wall || Date.now(),
+                hlc: remote.hlc || { wall: remote.readAt || 0, counter: 0, node: remote.deviceId },
+            },
+            changed: true,
+        }
+    }
+    return { record: local, changed: false }
+}
+
+export function serializePositionForSync(p) {
+    return {
+        contentHash: p.contentHash,
+        deviceId: p.deviceId,
+        cfi: p.cfi,
+        ...(p.topLineCfi ? { topLineCfi: p.topLineCfi } : {}),
+        fraction: p.fraction || 0,
+        chapter: p.chapter || '',
+        locationLabel: p.locationLabel || '',
+        readAt: p.readAt || 0,
+        hlc: p.hlc || { wall: 0, counter: 0, node: '' },
+    }
+}
+
+export function positionCanonicalStr(p) {
+    return `P|${p.contentHash}|${p.deviceId}|${hlcStr(p.hlc)}`
+}
+
+export function getBestPosition(positions) {
+    let best = null
+    for (const p of positions || []) {
+        if (!p?.cfi) continue
+        if (!best || hlcCompare(p.hlc, best.hlc) > 0) best = p
     }
     return best
-}
-
-/**
- * Seed a legacy book record with an initial deviceStates entry if it already
- * has a saved reading position.
- */
-export function ensureBookSyncFields(book, { deviceId, deviceName }) {
-    const deviceStates = { ...(book.deviceStates || {}) }
-    let activeHlc = book.activeHlc || null
-    let activeSource = book.activeSource || null
-
-    if (deviceId && deviceId !== 'local' && deviceStates.local && !deviceStates[deviceId]) {
-        const prevLocal = deviceStates.local
-        delete deviceStates.local
-        deviceStates[deviceId] = {
-            ...prevLocal,
-            deviceId,
-            deviceName: deviceName || prevLocal.deviceName || 'This device',
-            hlc: prevLocal.hlc ? { ...prevLocal.hlc, node: deviceId } : prevLocal.hlc,
-        }
-        if (activeSource?.type === 'local' && activeSource.deviceId === 'local') {
-            activeSource = { ...activeSource, deviceId, deviceName: deviceStates[deviceId].deviceName }
-        }
-    }
-
-    const isLegacyLocalPosition = Boolean(
-        deviceId
-        && book.lastCfi
-        && !deviceStates[deviceId]
-        && book.activeSource?.type !== 'synced'
-        && Object.keys(deviceStates).length === 0
-    )
-
-    if (isLegacyLocalPosition) {
-        const ts = book.lastOpenedAt || book.addedAt || Date.now()
-        const hlc = { wall: ts, counter: 0, node: deviceId }
-        deviceStates[deviceId] = {
-            deviceId,
-            deviceName: deviceName || 'This device',
-            cfi: book.lastCfi,
-            fraction: book.progressFraction || 0,
-            chapter: book.lastChapter || '',
-            locationLabel: book.locationLabel || '',
-            updatedAt: ts,
-            hlc,
-            seq: 1,
-        }
-        if (!activeHlc) activeHlc = hlc
-        if (!activeSource) {
-            activeSource = { type: 'local', deviceId, deviceName: deviceName || 'This device', updatedAt: ts }
-        }
-    }
-
-    return {
-        ...book,
-        hasFile: book.hasFile !== undefined ? book.hasFile : Boolean(book.fileBlob),
-        hiddenLocally: Boolean(book.hiddenLocally),
-        metaUpdatedAt: book.metaUpdatedAt || book.addedAt || Date.now(),
-        completedUpdatedAt: book.completedUpdatedAt || (book.completed ? (book.lastOpenedAt || Date.now()) : 0),
-        deviceStates,
-        activeHlc,
-        activeSource,
-        positionHistory: Array.isArray(book.positionHistory) ? book.positionHistory : [],
-        bookmarks: Array.isArray(book.bookmarks) ? book.bookmarks : [],
-        bookmarkTombstones: book.bookmarkTombstones || {},
-        dismissedDeleteProposals: book.dismissedDeleteProposals || {},
-    }
-}
-
-/**
- * Update this device's authored reading position when the user navigates.
- * Does NOT add entries to `positionHistory` (zero page-turn bloat).
- */
-export function recordLocalNavigation(book, {
-    deviceId,
-    deviceName,
-    deviceColor = '',
-    cfi,
-    topLineCfi = null,
-    fraction = 0,
-    chapter = '',
-    locationLabel = '',
-    atEnd = false,
-    now = Date.now(),
-}) {
-    const next = ensureBookSyncFields(book, { deviceId, deviceName })
-    const prevDevice = next.deviceStates[deviceId]
-    const hlc = hlcBumpAbove(getAllHlcs(next), deviceId, now)
-    const seq = (prevDevice?.seq || 0) + 1
-    const resolvedColor = deviceColor || prevDevice?.deviceColor || ''
-
-    const deviceState = {
-        deviceId,
-        deviceName: deviceName || prevDevice?.deviceName || 'This device',
-        ...(resolvedColor ? { deviceColor: resolvedColor } : {}),
-        cfi,
-        ...(topLineCfi ? { topLineCfi } : {}),
-        fraction,
-        chapter,
-        locationLabel,
-        updatedAt: now,
-        hlc,
-        seq,
-    }
-
-    next.deviceStates = { ...next.deviceStates, [deviceId]: deviceState }
-    next.lastCfi = cfi
-    next.progressFraction = fraction
-    next.lastChapter = chapter
-    next.locationLabel = locationLabel
-    next.lastOpenedAt = now
-    next.activeHlc = hlc
-    next.activeSource = {
-        type: 'local',
-        deviceId,
-        deviceName: deviceState.deviceName,
-        updatedAt: now,
-    }
-    if (atEnd && !next.completed) {
-        next.completed = true
-        next.completedUpdatedAt = now
-    }
-    return next
-}
-
-/**
- * Restore a previous position (from Undo toast, device state list, or pre-sync
- * snapshot). Bumps HLC above all known peer HLCs so the restored position
- * becomes authoritative and syncs out cleanly.
- */
-export function restoreBookPosition(book, {
-    deviceId,
-    deviceName,
-    deviceColor = '',
-    cfi,
-    topLineCfi = null,
-    fraction = 0,
-    chapter = '',
-    locationLabel = '',
-    now = Date.now(),
-}) {
-    return recordLocalNavigation(book, {
-        deviceId,
-        deviceName,
-        deviceColor,
-        cfi,
-        topLineCfi,
-        fraction,
-        chapter,
-        locationLabel,
-        atEnd: false,
-        now,
-    })
-}
-
-/**
- * Update this device's name and/or color on an existing book's deviceStates entry,
- * bumping HLC and seq so the change propagates to peers and the gateway.
- */
-export function updateLocalDeviceProfile(book, {
-    deviceId,
-    deviceName,
-    deviceColor,
-    now = Date.now(),
-}) {
-    const prev = book?.deviceStates?.[deviceId]
-    if (!prev) return null
-    const next = ensureBookSyncFields(book, { deviceId, deviceName })
-    const hlc = hlcBumpAbove(getAllHlcs(next), deviceId, now)
-    const seq = (prev.seq || 0) + 1
-    const updatedState = {
-        ...prev,
-        ...(deviceName !== undefined ? { deviceName: deviceName || prev.deviceName || 'This device' } : {}),
-        ...(deviceColor !== undefined ? { deviceColor } : {}),
-        hlc,
-        seq,
-    }
-    if (!updatedState.deviceColor) delete updatedState.deviceColor
-    next.deviceStates = { ...next.deviceStates, [deviceId]: updatedState }
-    return next
-}
-
-export function mergeBookmarks(localBookmarks, localTombstones, remoteBookmarks, remoteTombstones) {
-    const tombstones = { ...(localTombstones || {}) }
-    for (const [cfi, ts] of Object.entries(remoteTombstones || {})) {
-        if (!tombstones[cfi] || ts > tombstones[cfi]) {
-            tombstones[cfi] = ts
-        }
-    }
-
-    const byCfi = new Map()
-    for (const bm of [...(localBookmarks || []), ...(remoteBookmarks || [])]) {
-        if (!bm?.cfi) continue
-        const existing = byCfi.get(bm.cfi)
-        if (!existing || (bm.createdAt || 0) > (existing.createdAt || 0)) {
-            byCfi.set(bm.cfi, bm)
-        }
-    }
-
-    const active = []
-    for (const [cfi, bm] of byCfi.entries()) {
-        const delTs = tombstones[cfi] || 0
-        if ((bm.createdAt || 0) > delTs) {
-            active.push(bm)
-        }
-    }
-    active.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-
-    return { bookmarks: active, bookmarkTombstones: tombstones }
 }
 
 function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) {
@@ -285,397 +434,389 @@ function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) 
     return list.slice(0, Math.max(0, Math.floor(maxHistory)))
 }
 
-export function isBookGloballyDeleted(book) {
-    const proposedAt = book?.deleteProposal?.proposedAt || 0
-    const cancelledAt = book?.deleteCancelledAt || 0
-    return proposedAt > 0 && proposedAt > cancelledAt
-}
+/**
+ * Create a new local PositionRecord and updated book header fields when the
+ * user navigates or restores a position on this device.
+ */
+export function buildLocalNavigationUpdate(book, allPositionsForBook, {
+    deviceId,
+    cfi,
+    topLineCfi = null,
+    fraction = 0,
+    chapter = '',
+    locationLabel = '',
+    atEnd = false,
+    now = Date.now(),
+}) {
+    const hlcs = []
+    if (book?.activeHlc) hlcs.push(book.activeHlc)
+    for (const p of allPositionsForBook || []) {
+        if (p?.hlc) hlcs.push(p.hlc)
+    }
+    const hlc = hlcBumpAbove(hlcs, deviceId, now)
+    const contentHash = book.contentHash || book.id
 
-export function canPurgeDeletedBook(book, activePeerIds, myDeviceId) {
-    if (!isBookGloballyDeleted(book)) return false
-    if (!book.hiddenLocally || book.hasFile) return false
-    const proposedAt = book.deleteProposal.proposedAt
-    const proposerId = book.deleteProposal.deviceId
-    const acks = book.deleteAckedBy || {}
-    const requiredIds = myDeviceId ? [myDeviceId, ...activePeerIds] : [...activePeerIds]
-    if (!requiredIds.length) return false
-    return requiredIds.every(id => id === proposerId || (acks[id] || 0) >= proposedAt)
-}
+    const position = {
+        key: `${contentHash}:${deviceId}`,
+        contentHash,
+        deviceId,
+        cfi,
+        ...(topLineCfi ? { topLineCfi } : {}),
+        fraction,
+        chapter,
+        locationLabel,
+        readAt: now,
+        hlc,
+    }
 
-export function deleteProposalKey(proposal) {
-    if (!proposal) return ''
-    return `${proposal.deviceId}:${proposal.proposedAt}`
+    const bookPatch = {
+        lastCfi: cfi,
+        progressFraction: fraction,
+        lastChapter: chapter,
+        locationLabel,
+        lastOpenedAt: now,
+        activeHlc: hlc,
+        activeSource: {
+            type: 'local',
+            deviceId,
+            updatedAt: now,
+        },
+    }
+    if (atEnd && !book.completed) {
+        bookPatch.completed = true
+        bookPatch.completedHlc = hlcTick(book.completedHlc, deviceId, now)
+    }
+    return { position, bookPatch }
 }
 
 /**
- * Merge an incoming remote book record into our local book record (or create a
- * new remote-only stub if we don't have the book yet).
- *
- * Returns:
- *   {
- *     book,                    // merged book record to save
- *     changed,                 // true if anything in local book changed
- *     positionChanged,         // true if active reading position auto-updated
- *     displacedPosition,       // pre-sync snapshot (if this device had a position)
- *     appliedFrom,             // winning remote DeviceBookState (if positionChanged)
- *     needsCover,              // true if we should request the cover from the peer
- *     incomingDeleteProposal,  // non-null if user should be prompted via checkbox dialog
- *   }
+ * Reconcile a book's active reading position against all known device positions.
+ * Only pushes to `positionHistory` when displacing a position turned to on this
+ * device itself (not subsequent live page turns from another device).
  */
-export function mergeRemoteBookState(localBook, remoteBook, {
+export function reconcileBookActivePosition(book, allPositionsForBook, {
     myDeviceId,
-    myDeviceName,
     now = Date.now(),
     maxPositionHistory = MAX_POSITION_HISTORY,
 }) {
-    if (!remoteBook?.contentHash) {
-        return {
-            book: localBook,
-            changed: false,
-            positionChanged: false,
-            displacedPosition: null,
-            appliedFrom: null,
-            needsCover: false,
-            incomingDeleteProposal: null,
-        }
+    const best = getBestPosition(allPositionsForBook)
+    if (!best || best.deviceId === myDeviceId || hlcCompare(best.hlc, book.activeHlc) <= 0) {
+        return { changed: false, positionChanged: false, bookPatch: null, displacedPosition: null, appliedFrom: null }
     }
 
-    const isNew = !localBook
-    let changed = isNew
-    const base = isNew
-        ? ensureBookSyncFields({
-            id: remoteBook.contentHash,
-            contentHash: remoteBook.contentHash,
-            title: remoteBook.title || 'Untitled',
-            author: remoteBook.author || '',
-            fileName: remoteBook.fileName || 'book.epub',
-            fileSize: remoteBook.fileSize || 0,
-            mimeType: remoteBook.mimeType || '',
-            coverDataUrl: null,
-            coverHash: null,
-            coverUpdatedAt: 0,
-            hasFile: false,
-            fileBlob: null,
-            addedAt: remoteBook.addedAt || now,
-            lastOpenedAt: remoteBook.lastOpenedAt || remoteBook.addedAt || now,
-            progressFraction: 0,
-            lastCfi: null,
-            lastChapter: '',
-            locationLabel: '',
-            completed: Boolean(remoteBook.completed),
-            metaUpdatedAt: remoteBook.metaUpdatedAt || remoteBook.addedAt || now,
-            completedUpdatedAt: remoteBook.completedUpdatedAt || 0,
-            hiddenLocally: false,
-        }, { deviceId: myDeviceId, deviceName: myDeviceName })
-        : ensureBookSyncFields(localBook, { deviceId: myDeviceId, deviceName: myDeviceName })
-
-    // If this is a brand-new record that already carries a deleteProposal and no one holds a live copy,
-    // keep it hidden locally and immediately ack the delete so it can be purged.
-    if (isNew && remoteBook.deleteProposal && remoteBook.hiddenLocally) {
-        base.hiddenLocally = true
-        base.deleteProposal = remoteBook.deleteProposal
-        base.deleteCancelledAt = remoteBook.deleteCancelledAt || 0
-        const acks = { ...(remoteBook.deleteAckedBy || {}) }
-        let ackAdded = false
-        const proposedAt = remoteBook.deleteProposal.proposedAt || 0
-        if (myDeviceId && proposedAt > (base.deleteCancelledAt || 0) && (acks[myDeviceId] || 0) < proposedAt) {
-            acks[myDeviceId] = proposedAt
-            ackAdded = true
-        }
-        base.deleteAckedBy = acks
-        return {
-            book: base,
-            changed: true,
-            positionChanged: false,
-            displacedPosition: null,
-            appliedFrom: null,
-            needsCover: false,
-            incomingDeleteProposal: null,
-            ackAdded,
-        }
-    }
-
-    // 1. Metadata LWW
-    if (!isNew && (remoteBook.metaUpdatedAt || 0) > (base.metaUpdatedAt || 0)) {
-        base.title = remoteBook.title || base.title
-        base.author = remoteBook.author ?? base.author
-        base.fileName = remoteBook.fileName || base.fileName
-        if (remoteBook.fileSize) base.fileSize = remoteBook.fileSize
-        if (remoteBook.mimeType) base.mimeType = remoteBook.mimeType
-        base.metaUpdatedAt = remoteBook.metaUpdatedAt
-        changed = true
-    } else if (!base.fileSize && remoteBook.fileSize) {
-        base.fileSize = remoteBook.fileSize
-        changed = true
-    }
-
-    // 2. Completed LWW
-    if ((remoteBook.completedUpdatedAt || 0) > (base.completedUpdatedAt || 0)) {
-        base.completed = Boolean(remoteBook.completed)
-        base.completedUpdatedAt = remoteBook.completedUpdatedAt
-        changed = true
-    }
-
-    // 3. Cover check
-    let needsCover = false
-    if (remoteBook.coverHash && !base.hiddenLocally) {
-        const localMissingCover = !base.coverDataUrl
-        const remoteNewerCover = remoteBook.coverHash !== base.coverHash
-            && (remoteBook.coverUpdatedAt || 0) > (base.coverUpdatedAt || 0)
-        if (localMissingCover || remoteNewerCover) {
-            needsCover = true
-        }
-    }
-
-    // 4. Bookmarks merge (LWW-Element-Set)
-    const prevBmSig = JSON.stringify([base.bookmarks, base.bookmarkTombstones])
-    const mergedBm = mergeBookmarks(
-        base.bookmarks,
-        base.bookmarkTombstones,
-        remoteBook.bookmarks,
-        remoteBook.bookmarkTombstones,
-    )
-    if (JSON.stringify([mergedBm.bookmarks, mergedBm.bookmarkTombstones]) !== prevBmSig) {
-        base.bookmarks = mergedBm.bookmarks
-        base.bookmarkTombstones = mergedBm.bookmarkTombstones
-        changed = true
-    }
-
-    // 5. Per-device states merge (state-based CRDT map)
-    const mergedStates = { ...base.deviceStates }
-    for (const [devId, remoteSt] of Object.entries(remoteBook.deviceStates || {})) {
-        if (!remoteSt || !devId) continue
-        const localSt = mergedStates[devId]
-        const isNewer = !localSt
-            || (remoteSt.seq || 0) > (localSt.seq || 0)
-            || ((remoteSt.seq || 0) === (localSt.seq || 0) && hlcCompare(remoteSt.hlc, localSt.hlc) > 0)
-        if (isNewer) {
-            mergedStates[devId] = { ...remoteSt, deviceId: devId }
-            changed = true
-        }
-    }
-    base.deviceStates = mergedStates
-
-    // 6. Auto-update active reading position if a remote device has a newer state
-    let positionChanged = false
-    let displacedPosition = null
-    let appliedFrom = null
-
-    const best = getBestDeviceState(base.deviceStates)
-    if (best && best.deviceId !== myDeviceId && hlcCompare(best.hlc, base.activeHlc) > 0) {
-        if (best.cfi && best.cfi !== base.lastCfi) {
-            if (base.lastCfi && base.activeSource?.type !== 'synced') {
-                const positionAt = base.activeSource?.updatedAt
-                    || base.activeHlc?.wall
-                    || base.lastOpenedAt
-                    || now
-                displacedPosition = {
-                    cfi: base.lastCfi,
-                    fraction: base.progressFraction || 0,
-                    chapter: base.lastChapter || '',
-                    locationLabel: base.locationLabel || '',
-                    savedAt: positionAt,
-                    previousSource: base.activeSource || {
-                        type: 'local',
-                        deviceId: myDeviceId,
-                        deviceName: myDeviceName || 'This device',
-                    },
-                    replacedBy: {
-                        deviceId: best.deviceId,
-                        deviceName: best.deviceName || 'Other device',
-                        cfi: best.cfi,
-                        fraction: best.fraction || 0,
-                        chapter: best.chapter || '',
-                        locationLabel: best.locationLabel || '',
-                        updatedAt: best.updatedAt || now,
-                    },
-                }
-                base.positionHistory = pushPositionHistory(base.positionHistory, displacedPosition, maxPositionHistory)
+    if (best.cfi && best.cfi !== book.lastCfi) {
+        let displacedPosition = null
+        let positionHistory = Array.isArray(book.positionHistory) ? book.positionHistory : []
+        if (book.lastCfi && book.activeSource?.type !== 'synced') {
+            const positionAt = book.activeSource?.updatedAt
+                || book.activeHlc?.wall
+                || book.lastOpenedAt
+                || now
+            displacedPosition = {
+                cfi: book.lastCfi,
+                fraction: book.progressFraction || 0,
+                chapter: book.lastChapter || '',
+                locationLabel: book.locationLabel || '',
+                savedAt: positionAt,
+                previousSource: book.activeSource || { type: 'local', deviceId: myDeviceId },
+                replacedBy: {
+                    deviceId: best.deviceId,
+                    cfi: best.cfi,
+                    fraction: best.fraction || 0,
+                    chapter: best.chapter || '',
+                    locationLabel: best.locationLabel || '',
+                    readAt: best.readAt || now,
+                },
             }
-            base.lastCfi = best.cfi
-            base.progressFraction = best.fraction || 0
-            base.lastChapter = best.chapter || ''
-            base.locationLabel = best.locationLabel || ''
-            base.lastOpenedAt = Math.max(base.lastOpenedAt || 0, best.updatedAt || now)
-            base.activeHlc = best.hlc
-            base.activeSource = {
+            positionHistory = pushPositionHistory(positionHistory, displacedPosition, maxPositionHistory)
+        }
+
+        const bookPatch = {
+            lastCfi: best.cfi,
+            progressFraction: best.fraction || 0,
+            lastChapter: best.chapter || '',
+            locationLabel: best.locationLabel || '',
+            lastOpenedAt: Math.max(book.lastOpenedAt || 0, best.readAt || now),
+            activeHlc: best.hlc,
+            activeSource: {
                 type: 'synced',
                 deviceId: best.deviceId,
-                deviceName: best.deviceName || 'Other device',
                 syncedAt: now,
-                remoteUpdatedAt: best.updatedAt || now,
-            }
-            base.syncNoticeShownAt = 0
-            positionChanged = true
-            appliedFrom = best
-            changed = true
-        } else if (hlcCompare(best.hlc, base.activeHlc) > 0) {
-            // Same CFI, just advance activeHlc so we stay converged
-            base.activeHlc = best.hlc
-            changed = true
+                remoteUpdatedAt: best.readAt || now,
+            },
+            syncNoticeShownAt: 0,
+            positionHistory,
         }
+        return { changed: true, positionChanged: true, bookPatch, displacedPosition, appliedFrom: best }
     }
 
-    // 7. Delete cancellation, acks & delete proposal handling
-    if ((remoteBook.deleteCancelledAt || 0) > (base.deleteCancelledAt || 0)) {
-        base.deleteCancelledAt = remoteBook.deleteCancelledAt
-        changed = true
-    }
-
-    const mergedAcks = { ...(base.deleteAckedBy || {}) }
-    for (const [devId, ts] of Object.entries(remoteBook.deleteAckedBy || {})) {
-        if (!devId || !ts) continue
-        if ((mergedAcks[devId] || 0) < ts) {
-            mergedAcks[devId] = ts
-            changed = true
-        }
-    }
-    base.deleteAckedBy = mergedAcks
-
-    let incomingDeleteProposal = null
-    let ackAdded = false
-    const rp = remoteBook.deleteProposal
-    if (rp && rp.deviceId && rp.proposedAt) {
-        if (!base.deleteProposal || rp.proposedAt > (base.deleteProposal.proposedAt || 0)) {
-            base.deleteProposal = rp
-            changed = true
-        }
-        const key = deleteProposalKey(rp)
-        const alreadyHandled = Boolean(base.dismissedDeleteProposals?.[key])
-        const activeProposal = rp.proposedAt > (base.deleteCancelledAt || 0)
-        if (base.hiddenLocally && activeProposal && myDeviceId && (base.deleteAckedBy[myDeviceId] || 0) < rp.proposedAt) {
-            base.deleteAckedBy[myDeviceId] = rp.proposedAt
-            ackAdded = true
-            changed = true
-        }
-        if (!isNew && !base.hiddenLocally && activeProposal && rp.deviceId !== myDeviceId && !alreadyHandled) {
-            incomingDeleteProposal = {
-                contentHash: base.contentHash,
-                bookId: base.id,
-                title: base.title,
-                author: base.author,
-                hasFile: Boolean(base.hasFile),
-                ...rp,
-                key,
-            }
-        }
-    }
-
+    // Same CFI, just advance activeHlc so we stay converged
     return {
-        book: base,
-        changed,
-        positionChanged,
-        displacedPosition,
-        appliedFrom,
-        needsCover,
-        incomingDeleteProposal,
-        ackAdded,
+        changed: true,
+        positionChanged: false,
+        bookPatch: { activeHlc: best.hlc },
+        displacedPosition: null,
+        appliedFrom: null,
     }
 }
 
-/**
- * Build a compact sync digest for STATE_SUMMARY exchange.
- */
-export function buildBookDigest(book) {
-    const deviceSeqs = {}
-    for (const [devId, st] of Object.entries(book.deviceStates || {})) {
-        deviceSeqs[devId] = { seq: st.seq || 0, wall: st.hlc?.wall || 0, counter: st.hlc?.counter || 0 }
-    }
-    let maxBmTs = 0
-    for (const bm of book.bookmarks || []) {
-        if ((bm.createdAt || 0) > maxBmTs) maxBmTs = bm.createdAt
-    }
-    for (const ts of Object.values(book.bookmarkTombstones || {})) {
-        if ((ts || 0) > maxBmTs) maxBmTs = ts
-    }
-    const deleteProposedAt = book.deleteProposal?.proposedAt || 0
-    const deleteAckCount = deleteProposedAt > 0
-        ? Object.values(book.deleteAckedBy || {}).filter(ts => ts >= deleteProposedAt).length
-        : 0
-    return {
-        contentHash: book.contentHash,
-        metaUpdatedAt: book.metaUpdatedAt || 0,
-        completedUpdatedAt: book.completedUpdatedAt || 0,
-        coverHash: book.coverHash || null,
-        coverUpdatedAt: book.coverUpdatedAt || 0,
-        hasFile: Boolean(book.hasFile),
-        deviceSeqs,
-        bmCount: (book.bookmarks || []).length,
-        tombstoneCount: Object.keys(book.bookmarkTombstones || {}).length,
-        maxBmTs,
-        deleteProposedAt,
-        deleteCancelledAt: book.deleteCancelledAt || 0,
-        deleteAckCount,
-        hiddenLocally: Boolean(book.hiddenLocally),
-    }
-}
+// -----------------------------------------------------------------------------
+// Entity 4: Bookmarks (Per-Book, Per-CFI LWW-Element-Set)
+// -----------------------------------------------------------------------------
 
-/**
- * Decide whether our local book has updates the peer does not yet have,
- * based on the peer's digest for this book.
- */
-export function peerNeedsBookDelta(localBook, peerDigest) {
-    if (!localBook?.contentHash) return false
-    if (!peerDigest) {
-        // Don't push a locally hidden book that has no deleteProposal to a peer that doesn't have it
-        if (localBook.hiddenLocally && !localBook.deleteProposal) return false
-        return true
-    }
-    if ((localBook.metaUpdatedAt || 0) > (peerDigest.metaUpdatedAt || 0)) return true
-    if ((localBook.completedUpdatedAt || 0) > (peerDigest.completedUpdatedAt || 0)) return true
-    if (localBook.coverHash && localBook.coverHash !== peerDigest.coverHash
-        && (localBook.coverUpdatedAt || 0) > (peerDigest.coverUpdatedAt || 0)) return true
-    if ((localBook.deleteProposal?.proposedAt || 0) > (peerDigest.deleteProposedAt || 0)) return true
-    if ((localBook.deleteCancelledAt || 0) > (peerDigest.deleteCancelledAt || 0)) return true
-    const localDelTs = localBook.deleteProposal?.proposedAt || 0
-    if (localDelTs > 0) {
-        const localAckCount = Object.values(localBook.deleteAckedBy || {}).filter(ts => ts >= localDelTs).length
-        if (localAckCount > (peerDigest.deleteAckCount || 0)) return true
-    }
-
-    for (const [devId, st] of Object.entries(localBook.deviceStates || {})) {
-        const pd = peerDigest.deviceSeqs?.[devId]
-        if (!pd || (st.seq || 0) > (pd.seq || 0)
-            || ((st.seq || 0) === (pd.seq || 0) && (st.hlc?.wall || 0) > (pd.wall || 0))) {
-            return true
+export function mergeBookmarkRecord(local, remote) {
+    if (!remote?.contentHash || !remote?.cfi) return { record: local, changed: false }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                key: `${remote.contentHash}:${remote.cfi}`,
+                contentHash: remote.contentHash,
+                cfi: remote.cfi,
+                label: remote.label || '',
+                chapter: remote.chapter || '',
+                fraction: remote.fraction || 0,
+                createdAt: remote.createdAt || remote.hlc?.wall || Date.now(),
+                hlc: remote.hlc || { wall: remote.createdAt || 0, counter: 0, node: '' },
+                deleted: Boolean(remote.deleted),
+            },
+            changed: true,
         }
     }
-
-    const localDigest = buildBookDigest(localBook)
-    if (localDigest.bmCount !== peerDigest.bmCount
-        || localDigest.tombstoneCount !== peerDigest.tombstoneCount
-        || localDigest.maxBmTs > peerDigest.maxBmTs) {
-        return true
-    }
-
-    return false
+    return { record: local, changed: false }
 }
 
-/**
- * Strip heavy local-only fields (fileBlob, coverDataUrl, local positionHistory)
- * before transmitting a book state delta over the wire.
- */
-export function serializeBookForSync(book) {
+export function serializeBookmarkForSync(bm) {
     return {
-        contentHash: book.contentHash,
-        title: book.title,
-        author: book.author,
-        fileName: book.fileName,
-        fileSize: book.fileSize || 0,
-        mimeType: book.mimeType || '',
-        addedAt: book.addedAt || 0,
-        lastOpenedAt: book.lastOpenedAt || 0,
-        completed: Boolean(book.completed),
-        metaUpdatedAt: book.metaUpdatedAt || 0,
-        completedUpdatedAt: book.completedUpdatedAt || 0,
-        coverHash: book.coverHash || null,
-        coverUpdatedAt: book.coverUpdatedAt || 0,
-        deviceStates: book.deviceStates || {},
-        bookmarks: book.bookmarks || [],
-        bookmarkTombstones: book.bookmarkTombstones || {},
-        deleteProposal: book.deleteProposal || null,
-        deleteCancelledAt: book.deleteCancelledAt || 0,
-        deleteAckedBy: book.deleteAckedBy || {},
-        hiddenLocally: Boolean(book.hiddenLocally),
+        contentHash: bm.contentHash,
+        cfi: bm.cfi,
+        label: bm.label || '',
+        chapter: bm.chapter || '',
+        fraction: bm.fraction || 0,
+        createdAt: bm.createdAt || 0,
+        hlc: bm.hlc || { wall: 0, counter: 0, node: '' },
+        deleted: Boolean(bm.deleted),
+    }
+}
+
+export function bookmarkCanonicalStr(bm) {
+    return `B|${bm.contentHash}|${bm.cfi}|${hlcStr(bm.hlc)}|${bm.deleted ? 1 : 0}`
+}
+
+// -----------------------------------------------------------------------------
+// Entity 5: Shared Custom Themes
+// -----------------------------------------------------------------------------
+
+export function mergeThemeRecord(local, remote) {
+    if (!remote?.id) return { record: local, changed: false }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                id: remote.id,
+                name: remote.name || 'Custom',
+                bg: remote.bg || '#f4ecd8',
+                fg: remote.fg || '#3b2f2f',
+                menuBg: remote.menuBg || remote.bg || '#f8f2e2',
+                menuFg: remote.menuFg || remote.fg || '#3b2f2f',
+                accent: remote.accent || '#2e7d32',
+                accentText: remote.accentText || '#ffffff',
+                hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
+                deleted: Boolean(remote.deleted),
+            },
+            changed: true,
+        }
+    }
+    return { record: local, changed: false }
+}
+
+export function serializeThemeForSync(t) {
+    return {
+        id: t.id,
+        name: t.name || 'Custom',
+        bg: t.bg || '#f4ecd8',
+        fg: t.fg || '#3b2f2f',
+        menuBg: t.menuBg || t.bg || '#f8f2e2',
+        menuFg: t.menuFg || t.fg || '#3b2f2f',
+        accent: t.accent || '#2e7d32',
+        accentText: t.accentText || '#ffffff',
+        hlc: t.hlc || { wall: 0, counter: 0, node: '' },
+        deleted: Boolean(t.deleted),
+    }
+}
+
+export function themeCanonicalStr(t) {
+    return `${t.id}|${hlcStr(t.hlc)}|${t.deleted ? 1 : 0}`
+}
+
+// -----------------------------------------------------------------------------
+// Entity 6: Shared Custom Fonts (metadata synced; payload fetched via GET_FONT)
+// -----------------------------------------------------------------------------
+
+export function mergeFontRecord(local, remote) {
+    if (!remote?.id) return { record: local, changed: false }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                id: remote.id,
+                name: remote.name || 'Custom Font',
+                kind: remote.kind === 'css' ? 'css' : 'file',
+                blobHash: remote.blobHash || '',
+                blobSize: remote.blobSize || 0,
+                hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
+                deleted: Boolean(remote.deleted),
+            },
+            changed: true,
+        }
+    }
+    return { record: local, changed: false }
+}
+
+export function serializeFontForSync(f) {
+    return {
+        id: f.id,
+        name: f.name || 'Custom Font',
+        kind: f.kind === 'css' ? 'css' : 'file',
+        blobHash: f.blobHash || '',
+        blobSize: f.blobSize || 0,
+        hlc: f.hlc || { wall: 0, counter: 0, node: '' },
+        deleted: Boolean(f.deleted),
+    }
+}
+
+export function fontCanonicalStr(f) {
+    return `${f.id}|${hlcStr(f.hlc)}|${f.deleted ? 1 : 0}`
+}
+
+// -----------------------------------------------------------------------------
+// Entity 7: Per-Device Reader Settings (synced per deviceId, not auto-applied)
+// -----------------------------------------------------------------------------
+
+const LOCAL_ONLY_SETTINGS_KEYS = new Set([
+    'customThemes',
+    'customFonts',
+    'customDraft',
+    'customFontDataUrl',
+    'customFontCSS',
+    'askPersistentStorage',
+    '_fontsMigrated',
+])
+
+export function extractSyncableReaderSettings(settings) {
+    const out = {}
+    for (const [k, v] of Object.entries(settings || {})) {
+        if (LOCAL_ONLY_SETTINGS_KEYS.has(k)) continue
+        out[k] = v
+    }
+    return out
+}
+
+export function mergeDeviceSettingsRecord(local, remote) {
+    if (!remote?.deviceId) return { record: local, changed: false }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                deviceId: remote.deviceId,
+                settings: remote.settings && typeof remote.settings === 'object' ? remote.settings : {},
+                hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
+            },
+            changed: true,
+        }
+    }
+    return { record: local, changed: false }
+}
+
+export function serializeDeviceSettingsForSync(s) {
+    return {
+        deviceId: s.deviceId,
+        settings: s.settings || {},
+        hlc: s.hlc || { wall: 0, counter: 0, node: '' },
+    }
+}
+
+export function deviceSettingsCanonicalStr(s) {
+    return `${s.deviceId}|${hlcStr(s.hlc)}`
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Collection & Root Hashes (Identical in JS and Rust)
+// -----------------------------------------------------------------------------
+
+export async function computeStateHashes({
+    devices = [],
+    books = [],
+    positions = [],
+    bookmarks = [],
+    themes = [],
+    fonts = [],
+    deviceSettings = [],
+}) {
+    const devicesHash = await shortHash(
+        devices.map(deviceCanonicalStr).sort(cmpStr).join('\n'),
+    )
+
+    // Group positions & bookmarks by contentHash
+    const posByBook = new Map()
+    for (const p of positions) {
+        if (!p?.contentHash) continue
+        let list = posByBook.get(p.contentHash)
+        if (!list) { list = []; posByBook.set(p.contentHash, list) }
+        list.push(p)
+    }
+    const bmByBook = new Map()
+    for (const bm of bookmarks) {
+        if (!bm?.contentHash) continue
+        let list = bmByBook.get(bm.contentHash)
+        if (!list) { list = []; bmByBook.set(bm.contentHash, list) }
+        list.push(bm)
+    }
+
+    const perBookHashes = {}
+    const bookKeys = []
+    for (const b of books) {
+        if (!b?.contentHash) continue
+        // Skip locally hidden books that have no active/historical deleteState
+        if (b.hiddenLocally && !b.deleteState) continue
+        bookKeys.push(b.contentHash)
+    }
+    bookKeys.sort(cmpStr)
+
+    const bookByHash = new Map(books.filter(b => b?.contentHash).map(b => [b.contentHash, b]))
+    const bookEntries = []
+    for (const ch of bookKeys) {
+        const b = bookByHash.get(ch)
+        const lines = [
+            bookMetaCanonicalStr(b),
+            ...(posByBook.get(ch) || []).map(positionCanonicalStr).sort(cmpStr),
+            ...(bmByBook.get(ch) || []).map(bookmarkCanonicalStr).sort(cmpStr),
+        ]
+        const h = await shortHash(lines.join('\n'))
+        perBookHashes[ch] = h
+        bookEntries.push(`${ch}=${h}`)
+    }
+    const booksHash = await shortHash(bookEntries.join('\n'))
+
+    const themesHash = await shortHash(
+        themes.map(themeCanonicalStr).sort(cmpStr).join('\n'),
+    )
+    const fontsHash = await shortHash(
+        fonts.map(fontCanonicalStr).sort(cmpStr).join('\n'),
+    )
+    const settingsHash = await shortHash(
+        deviceSettings.map(deviceSettingsCanonicalStr).sort(cmpStr).join('\n'),
+    )
+
+    const rootHash = await shortHash(
+        `${devicesHash}|${booksHash}|${themesHash}|${fontsHash}|${settingsHash}`,
+    )
+
+    return {
+        rootHash,
+        hashes: {
+            devices: devicesHash,
+            books: booksHash,
+            themes: themesHash,
+            fonts: fontsHash,
+            settings: settingsHash,
+        },
+        perBookHashes,
     }
 }
