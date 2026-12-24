@@ -643,8 +643,10 @@
     </section>
 
     <div id="book-context-menu" class="context-menu" role="menu" aria-hidden="true">
+        <div id="ctx-added-date" class="context-menu-meta hidden"></div>
         <button id="ctx-completed-btn" class="context-menu-item" role="menuitem">Mark as completed</button>
         <button id="ctx-download-btn" class="context-menu-item hidden" role="menuitem">Download book</button>
+        <button id="ctx-export-btn" class="context-menu-item hidden" role="menuitem">Export book</button>
         <button id="ctx-delete-status-btn" class="context-menu-item hidden" role="menuitem">Delete status</button>
         <button id="ctx-undelete-btn" class="context-menu-item hidden" role="menuitem">Undelete</button>
         <button id="ctx-remove-btn" class="context-menu-item danger" role="menuitem">Remove from library</button>
@@ -797,6 +799,7 @@
         <input id="app-modal-input" type="text" class="custom-name-input app-modal-input hidden">
         <div class="about-actions sync-dialog-actions">
             <button id="app-modal-cancel-btn" type="button" class="btn-small btn-secondary hidden">Cancel</button>
+            <button id="app-modal-alt-btn" type="button" class="btn-small btn-secondary hidden"></button>
             <button id="app-modal-ok-btn" type="button" class="btn-primary">OK</button>
         </div>
     </dialog>

@@ -1541,6 +1541,15 @@ foliate-view {
     margin-top: 4px;
 }
 
+.context-menu-meta {
+    padding: 6px 12px 8px;
+    font-size: 0.76rem;
+    color: var(--menu-muted);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 4px;
+    white-space: nowrap;
+}
+
 /* Toast */
 .toast {
     position: fixed;

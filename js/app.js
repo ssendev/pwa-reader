@@ -1667,6 +1667,12 @@ class FoliatePWA {
             if (!book) return
             this.openDownloadDialog(book)
         })
+        $('#ctx-export-btn')?.addEventListener('click', async () => {
+            const book = this.contextBook
+            this.closeContextMenu()
+            if (!book) return
+            await this.exportBookFile(book)
+        })
         $('#ctx-delete-status-btn')?.addEventListener('click', async () => {
             const book = this.contextBook
             this.closeContextMenu()
@@ -1776,8 +1782,23 @@ class FoliatePWA {
         this.contextBook = book
         const isRemoteOnly = !book.hasFile
         const isGloballyDeleted = isBookGloballyDeleted(book)
+        const addedEl = $('#ctx-added-date')
+        if (addedEl) {
+            if (book.addedAt) {
+                const dateStr = new Date(book.addedAt).toLocaleDateString(undefined, {
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric',
+                })
+                addedEl.textContent = `Added ${dateStr}`
+                addedEl.classList.remove('hidden')
+            } else {
+                addedEl.classList.add('hidden')
+            }
+        }
         $('#ctx-completed-btn').textContent = book.completed ? 'Mark as unread' : 'Mark as completed'
         $('#ctx-download-btn')?.classList.toggle('hidden', !isRemoteOnly)
+        $('#ctx-export-btn')?.classList.toggle('hidden', isRemoteOnly)
         $('#ctx-delete-status-btn')?.classList.toggle('hidden', !isGloballyDeleted)
         $('#ctx-undelete-btn')?.classList.toggle('hidden', !book.hiddenLocally && !isGloballyDeleted)
         $('#ctx-remove-btn').textContent = isRemoteOnly
@@ -2653,12 +2674,13 @@ class FoliatePWA {
         }
     }
 
-    openAppModal({ mode = 'alert', title = '', message = '', defaultValue = '', okLabel = 'OK', cancelLabel = 'Cancel', danger = false } = {}) {
+    openAppModal({ mode = 'alert', title = '', message = '', defaultValue = '', okLabel = 'OK', cancelLabel = 'Cancel', altLabel = '', danger = false } = {}) {
         const dialog = $('#app-modal-dialog')
         const titleEl = $('#app-modal-title')
         const msgEl = $('#app-modal-message')
         const inputEl = $('#app-modal-input')
         const cancelBtn = $('#app-modal-cancel-btn')
+        const altBtn = $('#app-modal-alt-btn')
         const okBtn = $('#app-modal-ok-btn')
 
         if (title) {
@@ -2671,11 +2693,14 @@ class FoliatePWA {
         msgEl.textContent = message || ''
 
         const isPrompt = mode === 'prompt'
-        const hasCancel = mode === 'confirm' || isPrompt
+        const isChoice = mode === 'choice'
+        const hasCancel = mode === 'confirm' || isPrompt || isChoice
         inputEl.classList.toggle('hidden', !isPrompt)
         inputEl.value = isPrompt ? String(defaultValue ?? '') : ''
         cancelBtn.classList.toggle('hidden', !hasCancel)
         cancelBtn.textContent = cancelLabel
+        altBtn.classList.toggle('hidden', !altLabel)
+        altBtn.textContent = altLabel || ''
         okBtn.textContent = okLabel
         okBtn.classList.toggle('btn-small', Boolean(danger))
         okBtn.classList.toggle('btn-danger', Boolean(danger))
@@ -2687,6 +2712,7 @@ class FoliatePWA {
                 if (settled) return
                 settled = true
                 okBtn.removeEventListener('click', onOk)
+                altBtn.removeEventListener('click', onAlt)
                 cancelBtn.removeEventListener('click', onCancel)
                 dialog.removeEventListener('cancel', onDialogCancel)
                 dialog.removeEventListener('click', onBackdropClick)
@@ -2694,8 +2720,9 @@ class FoliatePWA {
                 if (dialog.open) dialog.close()
                 resolve(val)
             }
-            const onOk = () => finish(isPrompt ? inputEl.value : (mode === 'confirm' ? true : undefined))
-            const onCancel = () => finish(isPrompt ? null : (mode === 'confirm' ? false : undefined))
+            const onOk = () => finish(isPrompt ? inputEl.value : (isChoice ? 'ok' : (mode === 'confirm' ? true : undefined)))
+            const onAlt = () => finish('alt')
+            const onCancel = () => finish(isPrompt || isChoice ? null : (mode === 'confirm' ? false : undefined))
             const onDialogCancel = e => {
                 e.preventDefault()
                 onCancel()
@@ -2711,6 +2738,7 @@ class FoliatePWA {
             }
 
             okBtn.addEventListener('click', onOk)
+            altBtn.addEventListener('click', onAlt)
             cancelBtn.addEventListener('click', onCancel)
             dialog.addEventListener('cancel', onDialogCancel)
             dialog.addEventListener('click', onBackdropClick)
@@ -4576,23 +4604,46 @@ class FoliatePWA {
             return
         }
 
-        // Not downloaded locally (synced stub): ask whether to propose deleting on all devices
-        if (!await this.showConfirm(`Remove "${book.title}" from your library?`, { danger: true, okLabel: 'Remove' })) return
+        // Not downloaded locally (synced stub): single modal to choose local-only vs all devices
         if (hasPeers && !isBookGloballyDeleted(book)) {
-            const onAll = await this.showConfirm(
-                `Also ask your other synced devices to delete "${book.title}"?`,
-                { okLabel: 'All devices', cancelLabel: 'This device only', danger: true }
-            )
-            if (onAll) {
+            const choice = await this.openAppModal({
+                mode: 'choice',
+                message: `Remove "${book.title}" from your library?\n\nYou can remove it on this device only, or also ask your other synced devices to delete it.`,
+                cancelLabel: 'Cancel',
+                altLabel: 'This device only',
+                okLabel: 'All devices',
+                danger: true,
+            })
+            if (!choice) return
+            if (choice === 'ok') {
                 await this.sync.proposeDeleteOnAllDevices(book)
                 await this.renderLibrary()
                 this.showToast('Removed here & sent delete request to synced devices')
                 return
             }
+        } else {
+            if (!await this.showConfirm(`Remove "${book.title}" from your library?`, { danger: true, okLabel: 'Remove' })) return
         }
         await this.sync.removeBookLocally(book)
         await this.renderLibrary()
         this.showToast(`Removed "${book.title}" on this device`)
+    }
+
+    async exportBookFile(book) {
+        if (!book?.id) return
+        const blob = await getBookFile(book.id)
+        if (!blob) {
+            this.showToast('Book file is not downloaded locally')
+            return
+        }
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = book.fileName || `${(book.title || 'book').replace(/[\\/:*?"<>|]+/g, '_')}.epub`
+        document.body.append(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
 
     openDeleteProposalsDialog(proposals) {
