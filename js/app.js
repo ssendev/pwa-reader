@@ -3714,10 +3714,11 @@ class FoliatePWA {
             const dev = appliedFrom.deviceName || 'another device'
             const when = appliedFrom.updatedAt ? formatRelativeTime(appliedFrom.updatedAt) : ''
             const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
-            if (displacedPosition?.cfi) {
+            const undoSnap = displacedPosition?.cfi ? displacedPosition : updated?.positionHistory?.[0]
+            if (undoSnap?.cfi) {
                 this.showToast(msg, {
                     actionLabel: 'Undo',
-                    onAction: () => this.restoreToPosition(bookId, displacedPosition),
+                    onAction: () => this.restoreToPosition(bookId, undoSnap),
                     dismissOnClick: true,
                 })
             } else {
