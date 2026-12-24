@@ -1,6 +1,7 @@
 mod gateway;
 mod model;
 mod storage;
+mod webrtc_transfer;
 mod wire;
 
 use std::path::PathBuf;

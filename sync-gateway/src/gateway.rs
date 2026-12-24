@@ -538,6 +538,7 @@ impl Gateway {
             "GET_COVER" => self.handle_get_cover(&msg, send).await,
             "GET_FONT" => self.handle_get_font(&msg, send).await,
             "GET_BOOK" => self.handle_get_book(&msg, send).await,
+            "WEBRTC_GET_BOOK" => self.handle_webrtc_get_book(&msg, send).await,
             other => {
                 Self::reply(
                     send,
@@ -972,6 +973,92 @@ impl Gateway {
             (meta, bytes[offset..].to_vec())
         };
         Self::reply(send, &meta, &slice_bytes).await;
+    }
+
+    async fn handle_webrtc_get_book(&self, msg: &Value, send: SendStream) {
+        let Some(offer_sdp) = msg.get("sdp").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            Self::reply(
+                send,
+                &json!({ "ok": false, "fallback": true, "error": "Missing SDP offer" }),
+                &[],
+            )
+            .await;
+            return;
+        };
+        let content_hash = msg.get("contentHash").and_then(|v| v.as_str()).unwrap_or("");
+        let req_offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let (meta_base, slice_bytes) = {
+            let store = self.store.lock().await;
+            let Some(book) = store.state().books.get(content_hash) else {
+                drop(store);
+                Self::reply(
+                    send,
+                    &json!({ "ok": false, "error": "Not downloaded on gateway" }),
+                    &[],
+                )
+                .await;
+                return;
+            };
+            if !book.has_file {
+                drop(store);
+                Self::reply(
+                    send,
+                    &json!({ "ok": false, "error": "Not downloaded on gateway" }),
+                    &[],
+                )
+                .await;
+                return;
+            }
+            let Ok(bytes) = store.read_book_file(content_hash) else {
+                drop(store);
+                Self::reply(
+                    send,
+                    &json!({ "ok": false, "error": "Book file missing on disk" }),
+                    &[],
+                )
+                .await;
+                return;
+            };
+            let offset = if req_offset <= bytes.len() { req_offset } else { 0 };
+            let meta = (
+                book.content_hash.clone(),
+                book.file_name.clone(),
+                bytes.len(),
+                offset,
+                book.mime_type.clone(),
+            );
+            (meta, bytes[offset..].to_vec())
+        };
+
+        match crate::webrtc_transfer::serve_book_over_webrtc(offer_sdp.to_string(), slice_bytes).await {
+            Ok(answer_sdp) => {
+                let (hash, file_name, file_size, offset, mime_type) = meta_base;
+                Self::reply(
+                    send,
+                    &json!({
+                        "ok": true,
+                        "v": PROTOCOL_VERSION,
+                        "contentHash": hash,
+                        "fileName": file_name,
+                        "fileSize": file_size,
+                        "offset": offset,
+                        "mimeType": mime_type,
+                        "sdp": answer_sdp,
+                    }),
+                    &[],
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!("WebRTC book transfer setup failed: {err:#}");
+                Self::reply(
+                    send,
+                    &json!({ "ok": false, "fallback": true, "error": format!("{err}") }),
+                    &[],
+                )
+                .await;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

@@ -1173,6 +1173,9 @@ export class SyncManager {
             case 'GET_BOOK':
                 await this._handleGetBook(peerId, msg, responder)
                 break
+            case 'WEBRTC_GET_BOOK':
+                await this._handleWebRtcGetBook(peerId, msg, responder)
+                break
             default:
                 await responder.reply(JSON.stringify({ ok: false, error: `Unknown message type: ${msg.type}` }), null)
         }
@@ -1412,6 +1415,270 @@ export class SyncManager {
             blobHash,
             blobSize: bytes.byteLength,
         }), bytes)
+    }
+
+    _waitForIceGathering(pc, timeoutMs = 1500) {
+        if (pc.iceGatheringState === 'complete') return Promise.resolve()
+        return new Promise(resolve => {
+            let done = false
+            const finish = () => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                pc.removeEventListener('icegatheringstatechange', onState)
+                resolve()
+            }
+            const onState = () => {
+                if (pc.iceGatheringState === 'complete') finish()
+            }
+            const timer = setTimeout(finish, timeoutMs)
+            pc.addEventListener('icegatheringstatechange', onState)
+        })
+    }
+
+    async _handleWebRtcGetBook(peerId, msg, responder) {
+        if (typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
+            await responder.reply(JSON.stringify({ ok: false, fallback: true, error: 'WebRTC unavailable' }), null)
+            return
+        }
+        if (!this.canUploadNow()) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Uploads disabled on this device' }), null)
+            return
+        }
+        const book = await getBookByContentHash(msg.contentHash)
+        const fileBlob = book ? await getBookFile(book.id) : null
+        if (!book || !book.hasFile || !fileBlob) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
+            return
+        }
+
+        const peer = await getPeer(peerId)
+        const buf = await fileBlob.arrayBuffer()
+        const bytes = new Uint8Array(buf)
+        const reqOffset = Number(msg.offset) || 0
+        const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
+        const slice = offset > 0 ? bytes.subarray(offset) : bytes
+
+        const pc = new RTCPeerConnection({
+            iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun.cloudflare.com:3478' },
+            ],
+        })
+
+        let finished = false
+        let transferId = null
+        const cleanup = () => {
+            if (finished) return
+            finished = true
+            clearTimeout(idleTimer)
+            if (transferId != null) {
+                this.activeTransfers.delete(transferId)
+                this.activeUploads = Math.max(0, this.activeUploads - 1)
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                this._emitTransfers(true)
+                transferId = null
+            }
+            try { pc.close() } catch {}
+        }
+        const idleTimer = setTimeout(cleanup, 15000)
+
+        pc.ondatachannel = ev => {
+            const dc = ev.channel
+            dc.binaryType = 'arraybuffer'
+            dc.bufferedAmountLowThreshold = 256 * 1024
+            const sendAll = async () => {
+                clearTimeout(idleTimer)
+                transferId = ++this._transferSeq
+                this.activeUploads++
+                this.activeTransfers.set(transferId, {
+                    id: transferId,
+                    direction: 'upload',
+                    title: book.title || book.fileName || 'Book',
+                    peerName: peer?.name || 'Peer',
+                    received: offset,
+                    total: bytes.byteLength,
+                })
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                this._emitTransfers(true)
+
+                const CHUNK = 64 * 1024
+                const HIGH_WATER = 512 * 1024
+                try {
+                    for (let pos = 0; pos < slice.byteLength; pos += CHUNK) {
+                        if (finished || dc.readyState !== 'open') break
+                        if (dc.bufferedAmount > HIGH_WATER) {
+                            await new Promise(resolve => {
+                                const onLow = () => {
+                                    dc.removeEventListener('bufferedamountlow', onLow)
+                                    dc.removeEventListener('close', onLow)
+                                    resolve()
+                                }
+                                dc.addEventListener('bufferedamountlow', onLow)
+                                dc.addEventListener('close', onLow)
+                            })
+                        }
+                        if (finished || dc.readyState !== 'open') break
+                        const end = Math.min(pos + CHUNK, slice.byteLength)
+                        dc.send(slice.subarray(pos, end))
+                        const cur = this.activeTransfers.get(transferId)
+                        if (cur) {
+                            cur.received = offset + end
+                            this._emitTransfers(false)
+                        }
+                    }
+                    // Wait briefly for buffered data to flush before closing
+                    while (!finished && dc.readyState === 'open' && dc.bufferedAmount > 0) {
+                        await new Promise(r => setTimeout(r, 25))
+                    }
+                } catch {}
+                try { dc.close() } catch {}
+                cleanup()
+            }
+            if (dc.readyState === 'open') sendAll()
+            else dc.onopen = sendAll
+            dc.onclose = cleanup
+            dc.onerror = cleanup
+        }
+        pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') cleanup()
+        }
+
+        try {
+            await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp })
+            const answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+            await this._waitForIceGathering(pc, 1500)
+            await responder.reply(JSON.stringify({
+                ok: true,
+                v: PROTOCOL_VERSION,
+                contentHash: book.contentHash,
+                fileName: book.fileName || 'book.epub',
+                fileSize: bytes.byteLength,
+                offset,
+                mimeType: book.mimeType || fileBlob.type || '',
+                sdp: pc.localDescription?.sdp || answer.sdp,
+            }), null)
+        } catch (err) {
+            cleanup()
+            await responder.reply(JSON.stringify({ ok: false, fallback: true, error: String(err?.message || err) }), null)
+        }
+    }
+
+    async _downloadBookViaWebRTC(peer, contentHash, reqOffset, onProgress) {
+        if (typeof RTCPeerConnection === 'undefined') return null
+        const pc = new RTCPeerConnection({
+            iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun.cloudflare.com:3478' },
+            ],
+        })
+        const dc = pc.createDataChannel('book', { ordered: true })
+        dc.binaryType = 'arraybuffer'
+
+        try {
+            const offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            await this._waitForIceGathering(pc, 1500)
+            const offerSdp = pc.localDescription?.sdp || offer.sdp
+
+            const rawResp = await this.node.rpc(
+                peer.deviceId,
+                peer.relayUrl || null,
+                JSON.stringify({
+                    type: 'WEBRTC_GET_BOOK',
+                    v: PROTOCOL_VERSION,
+                    contentHash,
+                    offset: reqOffset,
+                    sdp: offerSdp,
+                }),
+                null,
+            )
+            const header = JSON.parse(rawResp.headerJson)
+            if (!header.ok) {
+                try { pc.close() } catch {}
+                if (header.fallback || /Unknown message type/i.test(header.error || '')) return null
+                return { headerJson: rawResp.headerJson, body: new Uint8Array(0), complete: true }
+            }
+            if (!header.sdp) {
+                try { pc.close() } catch {}
+                return null
+            }
+
+            const expectedBytes = Math.max(0, (Number(header.fileSize) || 0) - (Number(header.offset) || 0))
+            await pc.setRemoteDescription({ type: 'answer', sdp: header.sdp })
+
+            const body = await new Promise((resolve, reject) => {
+                const chunks = []
+                let received = 0
+                let settled = false
+                const finish = (err, data) => {
+                    if (settled) return
+                    settled = true
+                    clearTimeout(connectTimer)
+                    try { dc.close() } catch {}
+                    try { pc.close() } catch {}
+                    if (err) reject(err)
+                    else resolve(data)
+                }
+                const assemble = () => {
+                    const out = new Uint8Array(received)
+                    let pos = 0
+                    for (const c of chunks) {
+                        out.set(c, pos)
+                        pos += c.byteLength
+                    }
+                    return out
+                }
+                const connectTimer = setTimeout(() => {
+                    finish(new Error('WebRTC connect timeout'))
+                }, 5000)
+
+                dc.onopen = () => {
+                    clearTimeout(connectTimer)
+                    if (expectedBytes === 0) finish(null, new Uint8Array(0))
+                }
+                dc.onmessage = ev => {
+                    clearTimeout(connectTimer)
+                    const arr = ev.data instanceof ArrayBuffer
+                        ? new Uint8Array(ev.data)
+                        : new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+                    chunks.push(arr)
+                    received += arr.byteLength
+                    onProgress?.(received, expectedBytes)
+                    if (expectedBytes > 0 && received >= expectedBytes) {
+                        finish(null, assemble())
+                    }
+                }
+                dc.onclose = () => {
+                    if (expectedBytes > 0 && received >= expectedBytes) {
+                        finish(null, assemble())
+                    } else if (received > 0) {
+                        finish(null, { partial: true, data: assemble() })
+                    } else {
+                        finish(new Error('WebRTC channel closed before transfer'))
+                    }
+                }
+                dc.onerror = () => finish(new Error('WebRTC channel error'))
+                pc.onconnectionstatechange = () => {
+                    if (pc.connectionState === 'failed') finish(new Error('WebRTC connection failed'))
+                }
+            })
+
+            if (body && body.partial) {
+                return {
+                    headerJson: rawResp.headerJson,
+                    body: body.data,
+                    complete: false,
+                    error: 'WebRTC transfer interrupted (partial progress saved)',
+                }
+            }
+            return { headerJson: rawResp.headerJson, body, complete: true }
+        } catch (err) {
+            try { pc.close() } catch {}
+            console.info('[Sync] WebRTC download unavailable, falling back to Iroh:', err?.message || err)
+            return null
+        }
     }
 
     async _handleGetBook(peerId, msg, responder) {
@@ -2143,22 +2410,26 @@ export class SyncManager {
                     this._emitTransfers(true)
                 }
                 try {
-                    const resp = await this.node.download_blob(
-                        peer.deviceId,
-                        peer.relayUrl || null,
-                        JSON.stringify({ type: 'GET_BOOK', v: PROTOCOL_VERSION, contentHash, offset: reqOffset }),
-                        (received, total) => {
-                            const cur = this.activeTransfers.get(transferId)
-                            const absReceived = reqOffset + received
-                            const absTotal = total > 0 ? reqOffset + total : (cur?.total || 0)
-                            if (cur) {
-                                cur.received = absReceived
-                                if (absTotal > 0) cur.total = absTotal
-                                this._emitTransfers(false)
-                            }
-                            onProgress?.(absReceived, absTotal)
-                        },
-                    )
+                    const handleProgress = (received, total) => {
+                        const cur = this.activeTransfers.get(transferId)
+                        const absReceived = reqOffset + received
+                        const absTotal = total > 0 ? reqOffset + total : (cur?.total || 0)
+                        if (cur) {
+                            cur.received = absReceived
+                            if (absTotal > 0) cur.total = absTotal
+                            this._emitTransfers(false)
+                        }
+                        onProgress?.(absReceived, absTotal)
+                    }
+                    let resp = await this._downloadBookViaWebRTC(peer, contentHash, reqOffset, handleProgress)
+                    if (!resp) {
+                        resp = await this.node.download_blob(
+                            peer.deviceId,
+                            peer.relayUrl || null,
+                            JSON.stringify({ type: 'GET_BOOK', v: PROTOCOL_VERSION, contentHash, offset: reqOffset }),
+                            handleProgress,
+                        )
+                    }
                     reachedAnyPeer = true
                     const header = JSON.parse(resp.headerJson)
                     if (!header.ok) {
