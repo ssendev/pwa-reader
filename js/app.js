@@ -2558,15 +2558,17 @@ class FoliatePWA {
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
             const prevSnap = record.positionHistory?.[0]
             const dev = record.activeSource.deviceName || 'another device'
+            const when = record.activeSource.remoteUpdatedAt ? formatRelativeTime(record.activeSource.remoteUpdatedAt) : ''
+            const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
             await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
             if (prevSnap?.cfi) {
-                this.showToast(`Synced from ${dev}`, {
+                this.showToast(msg, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(id, prevSnap),
                     dismissOnClick: true,
                 })
             } else {
-                this.showToast(`Synced from ${dev}`, { dismissOnClick: true })
+                this.showToast(msg, { dismissOnClick: true })
             }
         }
 
@@ -3710,14 +3712,16 @@ class FoliatePWA {
                 this.refreshDevicePositionHighlights(updated)
             }
             const dev = appliedFrom.deviceName || 'another device'
+            const when = appliedFrom.updatedAt ? formatRelativeTime(appliedFrom.updatedAt) : ''
+            const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
             if (displacedPosition?.cfi) {
-                this.showToast(`Synced from ${dev}`, {
+                this.showToast(msg, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(bookId, displacedPosition),
                     dismissOnClick: true,
                 })
             } else {
-                this.showToast(`Synced from ${dev}`, { dismissOnClick: true })
+                this.showToast(msg, { dismissOnClick: true })
             }
         }
     }
