@@ -2939,10 +2939,11 @@ class FoliatePWA {
 
     async refreshDevicePositionHighlights(bookRecord = null) {
         if (!this.view || !this.currentBookId) return
+        const myId = this.sync?.deviceId
+        if (!myId) return
         const book = bookRecord || await getBook(this.currentBookId)
         if (!book || this.currentBookId !== book.id || !this.view) return
 
-        const myId = this.sync?.deviceId || 'local'
         const contentHash = book.contentHash || book.id
         const [allDevices, peers, positions] = await Promise.all([
             getAllDeviceRecords(),
@@ -2976,7 +2977,9 @@ class FoliatePWA {
         for (const ann of desired.values()) {
             try {
                 await this.view.addAnnotation(ann)
-            } catch {}
+            } catch (err) {
+                console.warn('Could not add device position highlight:', ann, err)
+            }
         }
     }
 
@@ -3536,6 +3539,10 @@ class FoliatePWA {
     }
 
     onSyncStatusChange(status) {
+        if (this.currentBookId && this.sync?.deviceId && this.lastHighlightSyncDeviceId !== this.sync.deviceId) {
+            this.lastHighlightSyncDeviceId = this.sync.deviceId
+            this.refreshDevicePositionHighlights()
+        }
         for (const dot of [$('#library-sync-dot'), $('#reader-sync-dot')]) {
             if (!dot) continue
             dot.classList.toggle('hidden', !status.enabled)

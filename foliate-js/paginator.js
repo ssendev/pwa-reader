@@ -411,6 +411,22 @@ class View {
     set overlayer(overlayer) {
         this.#overlayer = overlayer
         this.#element.append(overlayer.element)
+        if (this.document) {
+            const side = this.#vertical ? 'height' : 'width'
+            if (this.#column) {
+                overlayer.element.style.margin = '0'
+                overlayer.element.style.left = this.#vertical ? '0' : `${this.#size}px`
+                overlayer.element.style.top = this.#vertical ? `${this.#size}px` : '0'
+                overlayer.element.style[side] = this.#iframe.style[side]
+            } else {
+                const { margin } = this.#layout
+                const padding = this.#vertical ? `0 ${margin}px` : `${margin}px 0`
+                overlayer.element.style.margin = padding
+                overlayer.element.style.left = '0'
+                overlayer.element.style.top = '0'
+                overlayer.element.style[side] = this.#iframe.style[side]
+            }
+        }
     }
     get overlayer() {
         return this.#overlayer
