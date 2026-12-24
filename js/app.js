@@ -3679,6 +3679,13 @@ class FoliatePWA {
             this.renderSyncDialog()
         })
 
+        $('#sync-webrtc-picker')?.addEventListener('click', e => {
+            const btn = e.target.closest('[data-webrtc-mode]')
+            if (!btn) return
+            this.sync.setWebRtcEnabled(btn.dataset.webrtcMode === 'on')
+            this.renderSyncDialog()
+        })
+
         $('#sync-name-save-btn').addEventListener('click', async () => {
             const name = $('#sync-device-name').value.trim()
             const color = $('#sync-device-color')?.value || ''
@@ -3860,6 +3867,10 @@ class FoliatePWA {
         })
         document.querySelectorAll('#sync-upload-picker [data-upload-mode]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.uploadMode === st.uploadMode)
+        })
+        const webrtcMode = this.sync.webrtcEnabled ? 'on' : 'off'
+        document.querySelectorAll('#sync-webrtc-picker [data-webrtc-mode]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.webrtcMode === webrtcMode)
         })
 
         const badge = $('#sync-status-badge')

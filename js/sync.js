@@ -1417,7 +1417,21 @@ export class SyncManager {
         }), bytes)
     }
 
-    _waitForIceGathering(pc, timeoutMs = 1500) {
+    get webrtcEnabled() {
+        try {
+            return localStorage.getItem('foliate-sync-webrtc') !== 'false'
+        } catch {
+            return true
+        }
+    }
+
+    setWebRtcEnabled(enabled) {
+        try {
+            localStorage.setItem('foliate-sync-webrtc', enabled ? 'true' : 'false')
+        } catch {}
+    }
+
+    _waitForIceGathering(pc, timeoutMs = 3000) {
         if (pc.iceGatheringState === 'complete') return Promise.resolve()
         return new Promise(resolve => {
             let done = false
@@ -1426,18 +1440,23 @@ export class SyncManager {
                 done = true
                 clearTimeout(timer)
                 pc.removeEventListener('icegatheringstatechange', onState)
+                pc.removeEventListener('icecandidate', onCand)
                 resolve()
             }
             const onState = () => {
                 if (pc.iceGatheringState === 'complete') finish()
             }
+            const onCand = e => {
+                if (!e.candidate) finish()
+            }
             const timer = setTimeout(finish, timeoutMs)
             pc.addEventListener('icegatheringstatechange', onState)
+            pc.addEventListener('icecandidate', onCand)
         })
     }
 
     async _handleWebRtcGetBook(peerId, msg, responder) {
-        if (typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
+        if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
             await responder.reply(JSON.stringify({ ok: false, fallback: true, error: 'WebRTC unavailable' }), null)
             return
         }
@@ -1503,8 +1522,8 @@ export class SyncManager {
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
                 this._emitTransfers(true)
 
-                const CHUNK = 64 * 1024
-                const HIGH_WATER = 512 * 1024
+                const CHUNK = 16 * 1024
+                const HIGH_WATER = 256 * 1024
                 try {
                     for (let pos = 0; pos < slice.byteLength; pos += CHUNK) {
                         if (finished || dc.readyState !== 'open') break
@@ -1549,7 +1568,7 @@ export class SyncManager {
             await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp })
             const answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
-            await this._waitForIceGathering(pc, 1500)
+            await this._waitForIceGathering(pc, 3000)
             await responder.reply(JSON.stringify({
                 ok: true,
                 v: PROTOCOL_VERSION,
@@ -1567,7 +1586,7 @@ export class SyncManager {
     }
 
     async _downloadBookViaWebRTC(peer, contentHash, reqOffset, onProgress) {
-        if (typeof RTCPeerConnection === 'undefined') return null
+        if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined') return null
         const pc = new RTCPeerConnection({
             iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
@@ -1580,10 +1599,10 @@ export class SyncManager {
         try {
             const offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
-            await this._waitForIceGathering(pc, 1500)
+            await this._waitForIceGathering(pc, 3000)
             const offerSdp = pc.localDescription?.sdp || offer.sdp
 
-            const rawResp = await this.node.rpc(
+            const rawResp = await this.node.send_rpc(
                 peer.deviceId,
                 peer.relayUrl || null,
                 JSON.stringify({
@@ -1632,8 +1651,8 @@ export class SyncManager {
                     return out
                 }
                 const connectTimer = setTimeout(() => {
-                    finish(new Error('WebRTC connect timeout'))
-                }, 5000)
+                    finish(new Error(`WebRTC connect timeout (ice=${pc.iceConnectionState}, conn=${pc.connectionState})`))
+                }, 7000)
 
                 dc.onopen = () => {
                     clearTimeout(connectTimer)
