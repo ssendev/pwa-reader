@@ -3912,15 +3912,16 @@ class FoliatePWA {
             const metaEl = document.createElement('span')
             metaEl.className = 'sync-transfer-meta'
             const isUpload = t.direction === 'upload'
+            const via = t.transport ? ` via ${t.transport}` : ''
             if (t.total > 0) {
                 const pct = Math.min(100, Math.round((t.received / t.total) * 100))
                 metaEl.textContent = isUpload
-                    ? `To ${t.peerName} · ${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)`
-                    : `${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)`
+                    ? `To ${t.peerName}${via} · ${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)`
+                    : `${formatBytes(t.received)} / ${formatBytes(t.total)} (${pct}%)${via}`
             } else {
                 metaEl.textContent = isUpload
-                    ? `Uploading to ${t.peerName}…`
-                    : `${formatBytes(t.received)}…`
+                    ? `Uploading to ${t.peerName}${via}…`
+                    : `${formatBytes(t.received)}${via}…`
             }
             header.append(titleEl, metaEl)
 
@@ -4585,13 +4586,14 @@ class FoliatePWA {
 
         try {
             const bookId = await this.sync.downloadBookFromPeer(book.contentHash, {
-                onProgress: (received, total) => {
+                onProgress: (received, total, transport) => {
                     if (this.downloadBookTarget?.contentHash !== book.contentHash) return
                     const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
                     progFill.style.width = `${pct}%`
+                    const via = transport ? ` via ${transport}` : ''
                     progText.textContent = total > 0
-                        ? `Downloading… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`
-                        : `Downloading… ${formatBytes(received)}`
+                        ? `Downloading${via}… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`
+                        : `Downloading${via}… ${formatBytes(received)}`
                 },
             })
             this.isDownloadingBook = false

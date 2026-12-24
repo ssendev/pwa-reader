@@ -1494,6 +1494,7 @@ export class SyncManager {
                 this.activeTransfers.set(transferId, {
                     id: transferId,
                     direction: 'upload',
+                    transport: 'WebRTC',
                     title: book.title || book.fileName || 'Book',
                     peerName: peer?.name || 'Peer',
                     received: offset,
@@ -1698,6 +1699,7 @@ export class SyncManager {
         this.activeTransfers.set(transferId, {
             id: transferId,
             direction: 'upload',
+            transport: 'Iroh',
             title: book.title || book.fileName || 'Book',
             peerName: peer?.name || 'Peer',
             received: 0,
@@ -2410,24 +2412,25 @@ export class SyncManager {
                     this._emitTransfers(true)
                 }
                 try {
-                    const handleProgress = (received, total) => {
+                    const makeProgress = transport => (received, total) => {
                         const cur = this.activeTransfers.get(transferId)
                         const absReceived = reqOffset + received
                         const absTotal = total > 0 ? reqOffset + total : (cur?.total || 0)
                         if (cur) {
+                            cur.transport = transport
                             cur.received = absReceived
                             if (absTotal > 0) cur.total = absTotal
                             this._emitTransfers(false)
                         }
-                        onProgress?.(absReceived, absTotal)
+                        onProgress?.(absReceived, absTotal, transport)
                     }
-                    let resp = await this._downloadBookViaWebRTC(peer, contentHash, reqOffset, handleProgress)
+                    let resp = await this._downloadBookViaWebRTC(peer, contentHash, reqOffset, makeProgress('WebRTC'))
                     if (!resp) {
                         resp = await this.node.download_blob(
                             peer.deviceId,
                             peer.relayUrl || null,
                             JSON.stringify({ type: 'GET_BOOK', v: PROTOCOL_VERSION, contentHash, offset: reqOffset }),
-                            handleProgress,
+                            makeProgress('Iroh'),
                         )
                     }
                     reachedAnyPeer = true
