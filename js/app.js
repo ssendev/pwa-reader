@@ -4160,7 +4160,12 @@ class FoliatePWA {
         btn.disabled = true
         statusEl.textContent = 'Connecting via Iroh…'
         try {
-            const peer = await this.sync.pairWithCode(code)
+            const peer = await this.sync.pairWithCode(code, {
+                confirmRelaySwitch: (oldUrl, newUrl) => this.showConfirm(
+                    `This pairing code uses a different Iroh relay.\n\nCurrent: ${oldUrl}\nNew: ${newUrl}\n\nSwitch to the new relay?`,
+                    { title: 'Switch Iroh Relay?', okLabel: 'Use New Relay', cancelLabel: 'Keep Current' },
+                ),
+            })
             $('#sync-paste-input').value = ''
             $('#sync-join-panel').classList.add('hidden')
             statusEl.textContent = ''

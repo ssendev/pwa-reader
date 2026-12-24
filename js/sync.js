@@ -195,6 +195,10 @@ export function parsePairingCode(raw) {
     }
 }
 
+function normalizeRelayUrl(url) {
+    return String(url || '').trim().replace(/\/+$/, '')
+}
+
 function isDefaultN0Relay(url) {
     try {
         const host = new URL(url).hostname.toLowerCase()
@@ -987,20 +991,33 @@ export class SyncManager {
         this.activePairing = null
     }
 
-    async pairWithCode(rawCode) {
+    async pairWithCode(rawCode, { confirmRelaySwitch } = {}) {
         const ticket = parsePairingCode(rawCode)
 
-        // If the pairing code carries a custom (non-n0) relay URL and this device
-        // doesn't have a custom relay configured yet, adopt it BEFORE starting the
-        // node so the new device never contacts n0 and never needs manual setup.
+        // If the pairing code carries a custom (non-n0) relay URL:
+        // - If this device has no custom relay set, adopt it automatically before
+        //   starting the node so the new device never contacts n0.
+        // - If this device already has a different custom relay set, ask whether
+        //   to switch to the new relay URL.
         const ticketRelay = (ticket.relayUrl || '').trim()
-        if (ticketRelay && !(this.settings.relayUrl || '').trim() && !isDefaultN0Relay(ticketRelay)) {
-            this.settings = { ...this.settings, relayUrl: ticketRelay }
-            await saveSyncSettings(this.settings)
-            if (this.node) {
-                await this.stop()
+        const currentRelay = (this.settings.relayUrl || '').trim()
+        if (ticketRelay && !isDefaultN0Relay(ticketRelay)) {
+            let shouldAdopt = false
+            if (!currentRelay) {
+                shouldAdopt = true
+            } else if (normalizeRelayUrl(currentRelay) !== normalizeRelayUrl(ticketRelay)) {
+                shouldAdopt = confirmRelaySwitch
+                    ? Boolean(await confirmRelaySwitch(currentRelay, ticketRelay))
+                    : false
             }
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            if (shouldAdopt) {
+                this.settings = { ...this.settings, relayUrl: ticketRelay }
+                await saveSyncSettings(this.settings)
+                if (this.node) {
+                    await this.stop()
+                }
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            }
         }
 
         if (!this.settings.enabled) {
