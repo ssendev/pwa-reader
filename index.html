@@ -791,15 +791,27 @@
         </div>
     </dialog>
 
+    <dialog id="app-modal-dialog" class="about-dialog app-modal-dialog">
+        <h2 id="app-modal-title" class="hidden"></h2>
+        <p id="app-modal-message" class="app-modal-message"></p>
+        <input id="app-modal-input" type="text" class="custom-name-input app-modal-input hidden">
+        <div class="about-actions sync-dialog-actions">
+            <button id="app-modal-cancel-btn" type="button" class="btn-small btn-secondary hidden">Cancel</button>
+            <button id="app-modal-ok-btn" type="button" class="btn-primary">OK</button>
+        </div>
+    </dialog>
+
     <dialog id="about-dialog" class="about-dialog">
-        <h2>About Reader</h2>
+        <div class="sync-dialog-header">
+            <h2>About Reader</h2>
+            <button id="about-close-btn" class="icon-btn" aria-label="Close about dialog" title="Close">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+        </div>
         <p>An offline-first e-book reader PWA supporting EPUB, MOBI, AZW3, FB2, and CBZ.</p>
         <p class="about-credit">
             Powered by <a href="https://github.com/johnfactotum/foliate-js" target="_blank" rel="noopener">foliate-js</a> and <a href="https://iroh.computer" target="_blank" rel="noopener">iroh</a>.
         </p>
-        <div class="about-actions">
-            <button id="about-close-btn" class="btn-primary">Close</button>
-        </div>
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite">

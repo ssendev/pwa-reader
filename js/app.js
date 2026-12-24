@@ -777,7 +777,7 @@ class FoliatePWA {
         $('#library-settings-btn').addEventListener('click', () => this.openSheet())
         this.bindSyncEvents()
         $('#reset-settings-btn').addEventListener('click', async () => {
-            if (!confirm('Reset all settings to defaults?')) return
+            if (!await this.showConfirm('Reset all settings to defaults?', { danger: true, okLabel: 'Reset' })) return
             await this.updateSettings({
                 ...DEFAULT_SETTINGS,
                 customThemes: this.settings.customThemes || [],
@@ -967,11 +967,11 @@ class FoliatePWA {
             }
         })
 
-        $('#custom-delete-btn').addEventListener('click', () => {
+        $('#custom-delete-btn').addEventListener('click', async () => {
             if (!this.settings.theme?.startsWith('custom:')) return
             const id = this.settings.theme.slice(7)
             const target = (this.settings.customThemes || []).find(t => t.id === id)
-            if (!confirm(`Delete theme "${target?.name || 'Custom'}"?`)) return
+            if (!await this.showConfirm(`Delete theme "${target?.name || 'Custom'}"?`, { danger: true, okLabel: 'Delete' })) return
             const list = (this.settings.customThemes || []).filter(t => t.id !== id)
             this.updateSettings({ theme: 'system', customThemes: list })
             this.sync?.deleteAndSyncTheme(id)
@@ -1311,14 +1311,14 @@ class FoliatePWA {
             })
         })
 
-        $('#saved-font-delete-btn').addEventListener('click', () => {
+        $('#saved-font-delete-btn').addEventListener('click', async () => {
             const val = fontSelect.value
             if (!val.startsWith('saved:')) return
             const id = val.slice(6)
             const list = this.settings.customFonts || []
             const target = list.find(f => f.id === id)
             if (!target) return
-            if (!confirm(`Delete saved font "${target.name}"?`)) return
+            if (!await this.showConfirm(`Delete saved font "${target.name}"?`, { danger: true, okLabel: 'Delete' })) return
             const nextList = list.filter(f => f.id !== id)
             this.sync?.deleteAndSyncFont(id)
             this.updateSettings({
@@ -2558,10 +2558,95 @@ class FoliatePWA {
         }
     }
 
+    openAppModal({ mode = 'alert', title = '', message = '', defaultValue = '', okLabel = 'OK', cancelLabel = 'Cancel', danger = false } = {}) {
+        const dialog = $('#app-modal-dialog')
+        const titleEl = $('#app-modal-title')
+        const msgEl = $('#app-modal-message')
+        const inputEl = $('#app-modal-input')
+        const cancelBtn = $('#app-modal-cancel-btn')
+        const okBtn = $('#app-modal-ok-btn')
+
+        if (title) {
+            titleEl.textContent = title
+            titleEl.classList.remove('hidden')
+        } else {
+            titleEl.textContent = ''
+            titleEl.classList.add('hidden')
+        }
+        msgEl.textContent = message || ''
+
+        const isPrompt = mode === 'prompt'
+        const hasCancel = mode === 'confirm' || isPrompt
+        inputEl.classList.toggle('hidden', !isPrompt)
+        inputEl.value = isPrompt ? String(defaultValue ?? '') : ''
+        cancelBtn.classList.toggle('hidden', !hasCancel)
+        cancelBtn.textContent = cancelLabel
+        okBtn.textContent = okLabel
+        okBtn.classList.toggle('btn-small', Boolean(danger))
+        okBtn.classList.toggle('btn-danger', Boolean(danger))
+        okBtn.classList.toggle('btn-primary', !danger)
+
+        return new Promise(resolve => {
+            let settled = false
+            const finish = val => {
+                if (settled) return
+                settled = true
+                okBtn.removeEventListener('click', onOk)
+                cancelBtn.removeEventListener('click', onCancel)
+                dialog.removeEventListener('cancel', onDialogCancel)
+                dialog.removeEventListener('click', onBackdropClick)
+                inputEl.removeEventListener('keydown', onInputKeydown)
+                if (dialog.open) dialog.close()
+                resolve(val)
+            }
+            const onOk = () => finish(isPrompt ? inputEl.value : (mode === 'confirm' ? true : undefined))
+            const onCancel = () => finish(isPrompt ? null : (mode === 'confirm' ? false : undefined))
+            const onDialogCancel = e => {
+                e.preventDefault()
+                onCancel()
+            }
+            const onBackdropClick = e => {
+                if (e.target === dialog) onCancel()
+            }
+            const onInputKeydown = e => {
+                if (e.key === 'Enter') {
+                    e.preventDefault()
+                    onOk()
+                }
+            }
+
+            okBtn.addEventListener('click', onOk)
+            cancelBtn.addEventListener('click', onCancel)
+            dialog.addEventListener('cancel', onDialogCancel)
+            dialog.addEventListener('click', onBackdropClick)
+            inputEl.addEventListener('keydown', onInputKeydown)
+
+            dialog.showModal()
+            if (isPrompt) {
+                inputEl.focus()
+                inputEl.select()
+            } else {
+                okBtn.focus()
+            }
+        })
+    }
+
+    showAlert(message, opts = {}) {
+        return this.openAppModal({ mode: 'alert', message, ...opts })
+    }
+
+    showConfirm(message, opts = {}) {
+        return this.openAppModal({ mode: 'confirm', message, ...opts })
+    }
+
+    showPrompt(message, defaultValue = '', opts = {}) {
+        return this.openAppModal({ mode: 'prompt', message, defaultValue, okLabel: 'Save', ...opts })
+    }
+
     async showDeleteStatus(book) {
         const isGloballyDeleted = isBookGloballyDeleted(book)
         if (!isGloballyDeleted) {
-            alert(`"${book.title}" is only deleted locally on this device.\n\nRight-click → Undelete to restore it.`)
+            await this.showAlert(`"${book.title}" is only deleted locally on this device.\n\nRight-click → Undelete to restore it.`, { title: 'Delete Status' })
             return
         }
         const myId = this.sync?.deviceId || ''
@@ -2591,7 +2676,7 @@ class FoliatePWA {
         if (waiting.length) {
             lines.push('', `Waiting on (${waiting.length}):`, ...waiting)
         }
-        alert(lines.join('\n'))
+        await this.showAlert(lines.join('\n'), { title: 'Delete Status' })
     }
 
     async openBook(id, { updateHash = true } = {}) {
@@ -3047,7 +3132,7 @@ class FoliatePWA {
         const deviceId = this.sync?.deviceId || 'local'
         const prev = await getBookmark(contentHash, this.currentCfi)
         if (idx >= 0) {
-            if (!confirm('Remove this bookmark?')) return
+            if (!await this.showConfirm('Remove this bookmark?', { danger: true, okLabel: 'Remove' })) return
             const removed = this.currentBookmarks.splice(idx, 1)[0]
             await saveBookmark({
                 contentHash,
@@ -3106,7 +3191,7 @@ class FoliatePWA {
             del.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>'
             del.addEventListener('click', async e => {
                 e.stopPropagation()
-                if (!confirm(`Remove bookmark "${baseText}"?`)) return
+                if (!await this.showConfirm(`Remove bookmark "${baseText}"?`, { danger: true, okLabel: 'Remove' })) return
                 const now = Date.now()
                 const book = await getBook(this.currentBookId)
                 const contentHash = book?.contentHash || this.currentBookId
@@ -3471,7 +3556,7 @@ class FoliatePWA {
         })
 
         $('#sync-remove-self-btn').addEventListener('click', async () => {
-            if (!confirm('Remove this device from the sync group? It will unpair from all other devices.')) return
+            if (!await this.showConfirm('Remove this device from the sync group? It will unpair from all other devices.', { danger: true, okLabel: 'Remove' })) return
             await this.sync.removeSelf()
             this.renderSyncPeers()
             this.showToast('Removed this device from sync')
@@ -3701,7 +3786,7 @@ class FoliatePWA {
             editNameBtn.setAttribute('aria-label', 'Rename device')
             editNameBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>'
             editNameBtn.addEventListener('click', async () => {
-                const next = prompt('Device name:', displayName)
+                const next = await this.showPrompt('Device name:', displayName, { title: 'Rename Device' })
                 if (next === null) return
                 const trimmed = next.trim()
                 if (!trimmed || trimmed === displayName) return
@@ -3768,10 +3853,10 @@ class FoliatePWA {
             })
 
             const rmBtn = document.createElement('button')
-            rmBtn.className = 'btn-small btn-danger'
+            rmBtn.className = 'btn-small btn-danger sync-peer-remove-btn'
             rmBtn.textContent = 'Remove'
             rmBtn.addEventListener('click', async () => {
-                if (!confirm(`Unpair "${displayName}"?`)) return
+                if (!await this.showConfirm(`Unpair "${displayName}"?`, { danger: true, okLabel: 'Unpair' })) return
                 await this.sync.removePeer(peer.deviceId)
                 this.renderSyncPeers()
                 this.showToast(`Removed ${displayName}`)
@@ -4184,7 +4269,7 @@ class FoliatePWA {
             clearBtn.className = 'positions-clear-btn'
             clearBtn.textContent = 'Clear'
             clearBtn.addEventListener('click', async () => {
-                if (!confirm('Clear all previous positions for this book?')) return
+                if (!await this.showConfirm('Clear all previous positions for this book?', { danger: true, okLabel: 'Clear' })) return
                 const updated = await updateBookProgress(book.id, { positionHistory: [] })
                 if (updated) this.renderPositions(updated)
             })
@@ -4219,7 +4304,7 @@ class FoliatePWA {
                     `Before syncing from ${byDev} · ${formatRelativeTime(snap.savedAt)}`
                 card.querySelector('.position-del-btn').addEventListener('click', async e => {
                     e.stopPropagation()
-                    if (!confirm('Delete this previous position?')) return
+                    if (!await this.showConfirm('Delete this previous position?', { danger: true, okLabel: 'Delete' })) return
                     const updated = await updateBookProgress(book.id, existing => {
                         const nextHist = [...(existing.positionHistory || [])]
                         nextHist.splice(idx, 1)
@@ -4341,7 +4426,7 @@ class FoliatePWA {
             const promptMsg = hasPeers
                 ? `Remove local copy of "${book.title}"? (Synced devices will keep their copies.)`
                 : `Remove "${book.title}" from your library?`
-            if (!confirm(promptMsg)) return
+            if (!await this.showConfirm(promptMsg, { danger: true, okLabel: 'Remove' })) return
             const outcome = await this.sync.removeBookLocally(book)
             await this.renderLibrary()
             if (outcome === 'offloaded') {
@@ -4354,7 +4439,7 @@ class FoliatePWA {
 
         // Already hidden/deleted locally (e.g. in "Show deleted" mode): permanently purge local record
         if (book.hiddenLocally) {
-            if (!confirm(`Permanently delete "${book.title}" from this device?`)) return
+            if (!await this.showConfirm(`Permanently delete "${book.title}" from this device?`, { danger: true, okLabel: 'Delete' })) return
             await deleteBook(book.id)
             await this.renderLibrary()
             this.showToast(`Permanently deleted "${book.title}"`)
@@ -4362,10 +4447,11 @@ class FoliatePWA {
         }
 
         // Not downloaded locally (synced stub): ask whether to propose deleting on all devices
-        if (!confirm(`Remove "${book.title}" from your library?`)) return
+        if (!await this.showConfirm(`Remove "${book.title}" from your library?`, { danger: true, okLabel: 'Remove' })) return
         if (hasPeers && !isBookGloballyDeleted(book)) {
-            const onAll = confirm(
-                `Also ask your other synced devices to delete "${book.title}"?\n\nOK = Ask all devices to delete\nCancel = Remove on this device only`
+            const onAll = await this.showConfirm(
+                `Also ask your other synced devices to delete "${book.title}"?`,
+                { okLabel: 'All devices', cancelLabel: 'This device only', danger: true }
             )
             if (onAll) {
                 await this.sync.proposeDeleteOnAllDevices(book)

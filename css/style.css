@@ -1532,6 +1532,15 @@ foliate-view {
     margin-top: 16px;
 }
 
+.app-modal-message {
+    white-space: pre-line;
+}
+
+.app-modal-input {
+    width: 100%;
+    margin-top: 4px;
+}
+
 /* Toast */
 .toast {
     position: fixed;
@@ -2016,6 +2025,10 @@ foliate-view {
     flex-direction: column;
     gap: 8px;
     margin-top: 10px;
+}
+
+#sync-dialog:not(:has(.sync-advanced[open])) .sync-peer-remove-btn {
+    display: none;
 }
 
 .sync-field-label {
