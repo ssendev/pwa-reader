@@ -313,14 +313,11 @@ export class SyncManager {
             ? sharedCfg.stunServers.trim()
             : ''
         let dirty = false
+        if (this.settings.endpointId) {
+            this.endpointId = this.settings.endpointId
+        }
         if (!this.settings.deviceName) {
             this.settings.deviceName = guessDefaultDeviceName()
-            dirty = true
-        }
-        if (!Array.isArray(this.settings.secretKey) || this.settings.secretKey.length !== 32) {
-            const bytes = new Uint8Array(32)
-            crypto.getRandomValues(bytes)
-            this.settings.secretKey = Array.from(bytes)
             dirty = true
         }
         if (!this.settings.syncMode) {
@@ -386,7 +383,7 @@ export class SyncManager {
     }
 
     get deviceId() {
-        return this.endpointId || ''
+        return this.endpointId || this.settings?.endpointId || ''
     }
 
     get deviceName() {
@@ -745,11 +742,21 @@ export class SyncManager {
         this._setStatus('starting')
         try {
             const mod = await loadWasmModule()
+            if (!Array.isArray(this.settings.secretKey) || this.settings.secretKey.length !== 32) {
+                const bytes = new Uint8Array(32)
+                crypto.getRandomValues(bytes)
+                this.settings = { ...this.settings, secretKey: Array.from(bytes) }
+                await saveSyncSettings(this.settings)
+            }
             const secretBytes = new Uint8Array(this.settings.secretKey)
             const customRelay = this.settings.relayUrl?.trim() || null
             const node = await mod.SyncNode.create(secretBytes, customRelay)
             this.node = node
             this.endpointId = node.endpoint_id()
+            if (this.settings.endpointId !== this.endpointId) {
+                this.settings = { ...this.settings, endpointId: this.endpointId }
+                await saveSyncSettings(this.settings)
+            }
 
             await this._ensureSelfDeviceRecord()
 
@@ -1156,7 +1163,33 @@ export class SyncManager {
             this.peerAvailableFiles.delete(peer.deviceId)
             this.node?.disconnect_peer(peer.deviceId)
         }
-        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        // Rotate secret key so this device gets a brand-new Endpoint ID
+        const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
+        if (oldEndpointId) {
+            const oldSelf = await getDeviceRecord(oldEndpointId)
+            if (oldSelf) {
+                await saveDevice({
+                    ...oldSelf,
+                    removedAt: Math.max(now, (oldSelf.addedAt || 0) + 1),
+                })
+            }
+        }
+        if (this.node) {
+            await this.stop()
+        }
+        this.settings = {
+            ...this.settings,
+            enabled: false,
+            syncMode: 'off',
+            secretKey: null,
+            endpointId: '',
+        }
+        await saveSyncSettings(this.settings)
+        this._selfDevice = null
+        this.endpointId = ''
+        this.relayUrl = ''
+        this._setStatus('disabled')
         await this.purgeFullyAckedDeletions()
     }
 

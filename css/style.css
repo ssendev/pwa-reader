@@ -2049,7 +2049,18 @@ foliate-view {
     font-family: ui-monospace, "Roboto Mono", monospace;
     font-size: 0.72rem;
     color: var(--menu-muted);
+    white-space: pre-line;
     word-break: break-all;
+}
+
+.sync-advanced-body .sync-pair-actions {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+.sync-advanced-body .sync-pair-actions:not(:has(> :not(.hidden))) {
+    display: none;
 }
 
 .sync-dialog-actions {
