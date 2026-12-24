@@ -4124,10 +4124,11 @@ class FoliatePWA {
     }
 
     async onBookPositionSynced({ bookId, appliedFrom, displacedPosition }) {
-        if (this.currentBookId === bookId && this.view && appliedFrom?.cfi) {
+        const targetCfi = appliedFrom?.topLineCfi || appliedFrom?.cfi
+        if (this.currentBookId === bookId && this.view && targetCfi) {
             this.isProgrammaticNavigation = true
             try {
-                await this.view.goTo(appliedFrom.cfi)
+                await this.view.goTo(targetCfi)
             } catch (err) {
                 console.warn('Could not navigate to synced CFI:', err)
             } finally {
@@ -4179,10 +4180,11 @@ class FoliatePWA {
         if (updated) {
             this.sync?.notifyPositionChanged(contentHash, { immediate: true })
             if (this.currentBookId === bookId && this.view) {
+                const targetCfi = snapshot.topLineCfi || snapshot.cfi
                 this.isProgrammaticNavigation = true
                 this.lastSavedCfi = snapshot.cfi
                 try {
-                    await this.view.goTo(snapshot.cfi)
+                    await this.view.goTo(targetCfi)
                 } catch (err) {
                     console.error(err)
                 } finally {
