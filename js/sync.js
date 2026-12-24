@@ -325,7 +325,7 @@ export class SyncManager {
             dirty = true
         }
         if (!this.settings.uploadMode) {
-            this.settings.uploadMode = 'on'
+            this.settings.uploadMode = 'wifi'
             dirty = true
         }
         if (dirty) await saveSyncSettings(this.settings)
@@ -399,7 +399,7 @@ export class SyncManager {
     }
 
     get uploadMode() {
-        return this.settings?.uploadMode || 'on'
+        return this.settings?.uploadMode || 'wifi'
     }
 
     get isEnabled() {
