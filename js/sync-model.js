@@ -464,9 +464,8 @@ export function mergeRemoteBookState(localBook, remoteBook, {
     const best = getBestDeviceState(base.deviceStates)
     if (best && best.deviceId !== myDeviceId && hlcCompare(best.hlc, base.activeHlc) > 0) {
         if (best.cfi && best.cfi !== base.lastCfi) {
-            if (base.lastCfi) {
+            if (base.lastCfi && base.activeSource?.type !== 'synced') {
                 const positionAt = base.activeSource?.updatedAt
-                    || base.activeSource?.remoteUpdatedAt
                     || base.activeHlc?.wall
                     || base.lastOpenedAt
                     || now
