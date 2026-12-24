@@ -3719,10 +3719,10 @@ class FoliatePWA {
         // Download book dialog
         const dlDialog = $('#download-book-dialog')
         $('#download-book-cancel-btn').addEventListener('click', () => {
-            if (!this.isDownloadingBook) dlDialog.close()
+            dlDialog.close()
         })
         dlDialog.addEventListener('click', e => {
-            if (e.target === dlDialog && !this.isDownloadingBook) dlDialog.close()
+            if (e.target === dlDialog) dlDialog.close()
         })
         $('#download-book-confirm-btn').addEventListener('click', () => this.confirmDownloadBook())
 
@@ -4568,7 +4568,10 @@ class FoliatePWA {
             confirmBtn.disabled = false
             cancelBtn.disabled = false
             cancelBtn.textContent = 'Cancel'
-            progText.textContent = `Download failed: ${err?.message || err}`
+            const msg = `Download failed: ${err?.message || err}`
+            progText.textContent = msg
+            const wasOpenForBook = dialog.open && this.downloadBookTarget?.contentHash === book.contentHash
+            if (!wasOpenForBook) this.showToast(msg)
         } finally {
             dialog.removeEventListener('click', onBackdropClick)
         }
