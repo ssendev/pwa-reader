@@ -3633,7 +3633,10 @@ class FoliatePWA {
             }
             const metaEl = document.createElement('div')
             metaEl.className = 'sync-peer-meta'
-            metaEl.textContent = `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
+            const peerErr = this.sync.peerErrors?.get(peer.deviceId)
+            metaEl.textContent = peerErr
+                ? `${online ? 'Connected' : 'Offline'} · ${peerErr}`
+                : `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
             info.append(nameEl, metaEl)
 
             let colorInput = null
@@ -3664,7 +3667,10 @@ class FoliatePWA {
             syncBtn.addEventListener('click', async () => {
                 syncBtn.disabled = true
                 const ok = await this.sync.syncWithPeer(peer.deviceId)
-                this.showToast(ok ? `Synced with ${displayName}` : `${displayName} is offline`)
+                const err = !ok && this.sync.peerErrors?.get(peer.deviceId)
+                this.showToast(ok
+                    ? `Synced with ${displayName}`
+                    : (err ? `${displayName}: ${err}` : `${displayName} is offline`))
                 this.renderSyncPeers()
             })
 

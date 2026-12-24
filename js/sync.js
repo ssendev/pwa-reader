@@ -264,6 +264,7 @@ export class SyncManager {
     endpointId = ''
     relayUrl = ''
     onlinePeers = new Set()
+    peerErrors = new Map() // deviceId -> protocol/auth error string
     peerAvailableFiles = new Map() // deviceId -> Set<contentHash>
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
@@ -770,6 +771,7 @@ export class SyncManager {
             this.settingsPushTimer = null
         }
         this.onlinePeers.clear()
+        this.peerErrors.clear()
         this.peerAvailableFiles.clear()
         this.syncingPeers.clear()
 
@@ -1050,6 +1052,7 @@ export class SyncManager {
         }
         await saveDevice(updated)
         this.onlinePeers.delete(deviceId)
+        this.peerErrors.delete(deviceId)
         this.peerAvailableFiles.delete(deviceId)
         this.node?.disconnect_peer(deviceId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
@@ -1106,6 +1109,12 @@ export class SyncManager {
         }
 
         if (msg.v !== PROTOCOL_VERSION) {
+            const incomingV = msg.v || msg.protocolVersion || 1
+            const errMsg = incomingV < PROTOCOL_VERSION
+                ? `Needs update to sync v${PROTOCOL_VERSION}`
+                : `Protocol v${incomingV} — please update this device`
+            this.peerErrors.set(peerId, errMsg)
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             await responder.reply(JSON.stringify({
                 ok: false,
                 error: `Protocol v${PROTOCOL_VERSION} required — please update this device`,
@@ -1497,6 +1506,7 @@ export class SyncManager {
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
 
         try {
+            this.peerErrors.delete(peerId)
             const relayHint = peer.relayUrl || null
             const [localFileHashes, snap] = await Promise.all([
                 this._localFileHashes(),
@@ -1519,7 +1529,15 @@ export class SyncManager {
                 null,
             )
             const helloAck = JSON.parse(helloResp.headerJson)
-            if (!helloAck.ok) throw new Error(helloAck.error || 'SYNC_HELLO rejected')
+            if (!helloAck.ok) {
+                const rawErr = helloAck.error || 'SYNC_HELLO rejected'
+                const friendly = rawErr.includes('Unknown message type: SYNC_HELLO')
+                    ? `Needs update to sync v${PROTOCOL_VERSION}`
+                    : rawErr
+                this.peerErrors.set(peerId, friendly)
+                throw new Error(friendly)
+            }
+            this.peerErrors.delete(peerId)
 
             if (Array.isArray(helloAck.localFileHashes)) {
                 this.peerAvailableFiles.set(peerId, new Set(helloAck.localFileHashes))
@@ -1613,7 +1631,11 @@ export class SyncManager {
             this._markPeerAckedUpTo(peerId, seqAtStart)
             return true
         } catch (err) {
-            console.debug(`Sync with ${peer.name} skipped/failed:`, err)
+            if (!this.peerErrors.has(peerId)) {
+                console.debug(`Sync with ${peer.name} skipped/failed:`, err)
+            } else {
+                console.warn(`Sync with ${peer.name} rejected:`, err?.message || err)
+            }
             return false
         } finally {
             this.syncingPeers.delete(peerId)
