@@ -173,7 +173,7 @@ function getDeviceColorMap(deviceIds, deviceMap = null) {
     return map
 }
 
-function extractFirstVisibleLineRange(pageRange) {
+function extractFirstVisibleLineRange(pageRange, visibleBounds = null) {
     if (!pageRange) return null
     const doc = pageRange.commonAncestorContainer?.ownerDocument || pageRange.commonAncestorContainer
     if (!doc?.createRange || !doc?.createTreeWalker) return null
@@ -200,21 +200,6 @@ function extractFirstVisibleLineRange(pageRange) {
     }
     if (!segments.length) return null
 
-    let firstSegIdx = -1
-    let firstOffset = -1
-    for (let i = 0; i < segments.length; i++) {
-        const { start, end, text } = segments[i]
-        for (let pos = start; pos < end; pos++) {
-            if (!/\s/.test(text[pos])) {
-                firstSegIdx = i
-                firstOffset = pos
-                break
-            }
-        }
-        if (firstSegIdx !== -1) break
-    }
-    if (firstSegIdx === -1) return null
-
     const probe = doc.createRange()
     const getCharRect = (n, offset) => {
         probe.setStart(n, offset)
@@ -225,10 +210,37 @@ function extractFirstVisibleLineRange(pageRange) {
         }
         return null
     }
+    const isInVisiblePage = rect => {
+        if (!rect) return false
+        if (!visibleBounds) return true
+        if (visibleBounds.axis === 'x') {
+            const cx = (rect.left + rect.right) / 2
+            return cx >= visibleBounds.min - 1 && cx <= visibleBounds.max + 1
+        }
+        const cy = (rect.top + rect.bottom) / 2
+        return cy >= visibleBounds.min - 1 && cy <= visibleBounds.max + 1
+    }
+
+    let firstSegIdx = -1
+    let firstOffset = -1
+    let firstRect = null
+    for (let i = 0; i < segments.length; i++) {
+        const { node: segNode, start, end, text } = segments[i]
+        for (let pos = start; pos < end; pos++) {
+            if (/\s/.test(text[pos])) continue
+            const r = getCharRect(segNode, pos)
+            if (r && isInVisiblePage(r)) {
+                firstSegIdx = i
+                firstOffset = pos
+                firstRect = r
+                break
+            }
+        }
+        if (firstSegIdx !== -1) break
+    }
+    if (firstSegIdx === -1 || !firstRect) return null
 
     const firstSeg = segments[firstSegIdx]
-    const firstRect = getCharRect(firstSeg.node, firstOffset)
-    if (!firstRect) return null
 
     const win = doc.defaultView
     const writingMode = win?.getComputedStyle?.(firstSeg.node.parentElement || doc.body)?.writingMode || ''
@@ -236,6 +248,7 @@ function extractFirstVisibleLineRange(pageRange) {
 
     const isSameLine = rect => {
         if (!rect) return true
+        if (!isInVisiblePage(rect)) return false
         if (isVertical) {
             const mid = (rect.left + rect.right) / 2
             const tol = Math.max(2, firstRect.width * 0.35)
@@ -3007,10 +3020,22 @@ class FoliatePWA {
         }
     }
 
+    getVisiblePageBounds() {
+        const r = this.view?.renderer
+        if (!r || typeof r.start !== 'number' || typeof r.end !== 'number') return null
+        if (r.scrolled) {
+            return { axis: r.vertical ? 'x' : 'y', min: r.start, max: r.end }
+        }
+        const size = r.rtl ? -r.size : r.size
+        const a = r.start - size
+        const b = r.end - size
+        return { axis: r.vertical ? 'y' : 'x', min: Math.min(a, b), max: Math.max(a, b) }
+    }
+
     getTopLineCfi(detail) {
         if (!this.view || !detail?.range) return null
         try {
-            const lineRange = extractFirstVisibleLineRange(detail.range)
+            const lineRange = extractFirstVisibleLineRange(detail.range, this.getVisiblePageBounds())
             if (!lineRange) return null
             const doc = detail.range.commonAncestorContainer?.ownerDocument || detail.range.commonAncestorContainer
             const content = this.view.renderer?.getContents?.()?.find(x => x.doc === doc)
