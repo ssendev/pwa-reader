@@ -303,11 +303,11 @@ function extractFirstVisibleLineRange(pageRange) {
 }
 
 const THEMES = {
-    light: { bg: '#ffffff', fg: '#1a1a1a', pageMuted: '#666666', menuBg: '#f5f5f5', menuMuted: '#666666', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dcfce7', okText: '#166534', error: '#fee2e2', errorText: '#991b1b', link: '#1a73e8', scheme: 'light' },
-    sepia: { bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuMuted: '#6e5c4f', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b', link: '#8b4513', scheme: 'light' },
-    dark: { bg: '#1e1e1e', fg: '#e4e4e4', pageMuted: '#a0a0a0', menuBg: '#2c2c2c', menuMuted: '#a0a0a0', accent: '#4caf50', accentMenu: '#4caf50', ok: '#1b3a24', okText: '#86efac', error: '#451a1a', errorText: '#fca5a5', link: '#8ab4f8', scheme: 'dark' },
-    'warm-dark': { bg: '#1d1a16', fg: '#dcd2c0', pageMuted: '#a69984', menuBg: '#2c2721', menuMuted: '#a69984', accent: '#66bb6a', accentMenu: '#66bb6a', ok: '#223824', okText: '#a5d6a7', error: '#421f1c', errorText: '#ef9a9a', link: '#d4a373', scheme: 'dark' },
-    amoled: { bg: '#000000', fg: '#e0e0e0', pageMuted: '#8a8a8a', menuBg: '#181818', menuMuted: '#8a8a8a', accent: '#4caf50', accentMenu: '#4caf50', ok: '#132f1c', okText: '#86efac', error: '#3b1414', errorText: '#fca5a5', link: '#8ab4f8', scheme: 'dark' },
+    light: { bg: '#ffffff', fg: '#1a1a1a', pageMuted: '#666666', menuBg: '#f5f5f5', menuMuted: '#666666', menuActive: '#e6e6e6', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dcfce7', okText: '#166534', error: '#fee2e2', errorText: '#991b1b', syncConnected: '#22c55e', syncOnline: '#b0b0b0', syncOffline: '#ef4444', link: '#1a73e8', scheme: 'light' },
+    sepia: { bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuMuted: '#6e5c4f', menuActive: '#eae1cc', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b', syncConnected: '#2e9e4f', syncOnline: '#b5a695', syncOffline: '#e04f4f', link: '#8b4513', scheme: 'light' },
+    dark: { bg: '#1e1e1e', fg: '#e4e4e4', pageMuted: '#a0a0a0', menuBg: '#2c2c2c', menuMuted: '#a0a0a0', menuActive: '#404040', accent: '#4caf50', accentMenu: '#4caf50', ok: '#1b3a24', okText: '#86efac', error: '#451a1a', errorText: '#fca5a5', syncConnected: '#4ade80', syncOnline: '#6e6e6e', syncOffline: '#f87171', link: '#8ab4f8', scheme: 'dark' },
+    'warm-dark': { bg: '#1d1a16', fg: '#dcd2c0', pageMuted: '#a69984', menuBg: '#2c2721', menuMuted: '#a69984', menuActive: '#3e3830', accent: '#66bb6a', accentMenu: '#66bb6a', ok: '#223824', okText: '#a5d6a7', error: '#421f1c', errorText: '#ef9a9a', syncConnected: '#66bb6a', syncOnline: '#756a5a', syncOffline: '#e57373', link: '#d4a373', scheme: 'dark' },
+    amoled: { bg: '#000000', fg: '#e0e0e0', pageMuted: '#8a8a8a', menuBg: '#181818', menuMuted: '#8a8a8a', menuActive: '#303030', accent: '#4caf50', accentMenu: '#4caf50', ok: '#132f1c', okText: '#86efac', error: '#3b1414', errorText: '#fca5a5', syncConnected: '#4ade80', syncOnline: '#5e5e5e', syncOffline: '#f87171', link: '#8ab4f8', scheme: 'dark' },
 }
 
 const BUILTIN_THEMES = [
@@ -450,12 +450,17 @@ function getThemeColors(settings) {
         const accentMenu = custom.accentMenu || accent
         const dark = isDarkHex(bg)
         const pageMuted = custom.pageMuted || (dark ? '#a0a0a0' : '#666666')
-        const menuMuted = custom.menuMuted || (isDarkHex(menuBg) ? '#a0a0a0' : '#666666')
+        const menuDark = isDarkHex(menuBg)
+        const menuMuted = custom.menuMuted || (menuDark ? '#a0a0a0' : '#666666')
+        const menuActive = custom.menuActive || (menuDark ? '#404040' : '#e6e6e6')
         const ok = custom.ok || (dark ? '#1b3a24' : '#dcfce7')
         const okText = custom.okText || (dark ? '#86efac' : '#166534')
         const error = custom.error || (dark ? '#451a1a' : '#fee2e2')
         const errorText = custom.errorText || (dark ? '#fca5a5' : '#991b1b')
-        return { bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText, link: accent, scheme: dark ? 'dark' : 'light' }
+        const syncConnected = custom.syncConnected || okText
+        const syncOnline = custom.syncOnline || menuMuted
+        const syncOffline = custom.syncOffline || errorText
+        return { bg, fg, pageMuted, menuBg, menuFg, menuMuted, menuActive, accent, accentMenu, ok, okText, error, errorText, syncConnected, syncOnline, syncOffline, link: accent, scheme: dark ? 'dark' : 'light' }
     }
     const base = THEMES[resolveTheme(settings.theme)] || THEMES.sepia
     return { ...base, menuFg: base.fg }
@@ -875,12 +880,16 @@ class FoliatePWA {
                         menuBg: current.menuBg,
                         menuFg: current.menuFg,
                         menuMuted: current.menuMuted,
+                        menuActive: current.menuActive,
                         accent: current.accent,
                         accentMenu: current.accentMenu,
                         ok: current.ok,
                         okText: current.okText,
                         error: current.error,
                         errorText: current.errorText,
+                        syncConnected: current.syncConnected,
+                        syncOnline: current.syncOnline,
+                        syncOffline: current.syncOffline,
                     },
                 })
                 return
@@ -911,12 +920,16 @@ class FoliatePWA {
         $('#custom-menu').addEventListener('input', e => updateActiveCustom({ menuBg: e.target.value }))
         $('#custom-menu-fg').addEventListener('input', e => updateActiveCustom({ menuFg: e.target.value }))
         $('#custom-menu-muted').addEventListener('input', e => updateActiveCustom({ menuMuted: e.target.value }))
+        $('#custom-menu-active').addEventListener('input', e => updateActiveCustom({ menuActive: e.target.value }))
         $('#custom-accent').addEventListener('input', e => updateActiveCustom({ accent: e.target.value }))
         $('#custom-accent-menu').addEventListener('input', e => updateActiveCustom({ accentMenu: e.target.value }))
         $('#custom-ok').addEventListener('input', e => updateActiveCustom({ ok: e.target.value }))
         $('#custom-ok-text').addEventListener('input', e => updateActiveCustom({ okText: e.target.value }))
         $('#custom-error').addEventListener('input', e => updateActiveCustom({ error: e.target.value }))
         $('#custom-error-text').addEventListener('input', e => updateActiveCustom({ errorText: e.target.value }))
+        $('#custom-sync-connected').addEventListener('input', e => updateActiveCustom({ syncConnected: e.target.value }))
+        $('#custom-sync-online').addEventListener('input', e => updateActiveCustom({ syncOnline: e.target.value }))
+        $('#custom-sync-offline').addEventListener('input', e => updateActiveCustom({ syncOffline: e.target.value }))
 
         $('#custom-save-btn').addEventListener('click', () => {
             if (this.settings.theme === 'custom-draft') {
@@ -931,12 +944,16 @@ class FoliatePWA {
                     menuBg: draft.menuBg || draft.bg || '#f8f2e2',
                     menuFg: draft.menuFg || draft.fg || '#3b2f2f',
                     menuMuted: draft.menuMuted || '#6e5c4f',
+                    menuActive: draft.menuActive || '#eae1cc',
                     accent: draft.accent || '#2e7d32',
                     accentMenu: draft.accentMenu || draft.accent || '#2e7d32',
                     ok: draft.ok || '#dfe9cf',
                     okText: draft.okText || '#1b5e20',
                     error: draft.error || '#f5d5cf',
                     errorText: draft.errorText || '#991b1b',
+                    syncConnected: draft.syncConnected || '#2e9e4f',
+                    syncOnline: draft.syncOnline || '#b5a695',
+                    syncOffline: draft.syncOffline || '#e04f4f',
                 }
                 const list = [...(this.settings.customThemes || []), saved]
                 this.updateSettings({ theme: `custom:${id}`, customThemes: list })
@@ -1785,13 +1802,16 @@ class FoliatePWA {
             root.style.setProperty('--page-muted', t.pageMuted)
             root.style.setProperty('--menu-muted', t.menuMuted)
             root.style.setProperty('--border', `color-mix(in srgb, ${t.menuFg} 18%, transparent)`)
-            root.style.setProperty('--active-bg', `color-mix(in srgb, ${t.menuFg} 12%, transparent)`)
+            root.style.setProperty('--active-bg', t.menuActive)
             root.style.setProperty('--accent-page', t.accent)
             root.style.setProperty('--accent-menu', t.accentMenu)
             root.style.setProperty('--ok-bg', t.ok)
             root.style.setProperty('--ok-text', t.okText)
             root.style.setProperty('--error-bg', t.error)
             root.style.setProperty('--error-text', t.errorText)
+            root.style.setProperty('--sync-connected', t.syncConnected)
+            root.style.setProperty('--sync-online', t.syncOnline)
+            root.style.setProperty('--sync-offline', t.syncOffline)
         } else {
             root.dataset.theme = resolveTheme(this.settings.theme)
             root.style.removeProperty('--bg')
@@ -1808,6 +1828,9 @@ class FoliatePWA {
             root.style.removeProperty('--ok-text')
             root.style.removeProperty('--error-bg')
             root.style.removeProperty('--error-text')
+            root.style.removeProperty('--sync-connected')
+            root.style.removeProperty('--sync-online')
+            root.style.removeProperty('--sync-offline')
         }
         const { fontFace, font } = getFontSpec(this.settings)
         root.style.setProperty('--reader-font', font)
@@ -1849,12 +1872,16 @@ class FoliatePWA {
             $('#custom-menu').value = t.menuBg
             $('#custom-menu-fg').value = t.menuFg
             $('#custom-menu-muted').value = t.menuMuted
+            $('#custom-menu-active').value = t.menuActive
             $('#custom-accent').value = t.accent
             $('#custom-accent-menu').value = t.accentMenu
             $('#custom-ok').value = t.ok
             $('#custom-ok-text').value = t.okText
             $('#custom-error').value = t.error
             $('#custom-error-text').value = t.errorText
+            $('#custom-sync-connected').value = t.syncConnected
+            $('#custom-sync-online').value = t.syncOnline
+            $('#custom-sync-offline').value = t.syncOffline
             $('#custom-save-btn').classList.toggle('hidden', this.settings.theme !== 'custom-draft')
             $('#custom-delete-btn').classList.toggle('hidden', this.settings.theme === 'custom-draft')
         }
@@ -1894,13 +1921,16 @@ class FoliatePWA {
             bootVars['--page-muted'] = t.pageMuted
             bootVars['--menu-muted'] = t.menuMuted
             bootVars['--border'] = `color-mix(in srgb, ${t.menuFg} 18%, transparent)`
-            bootVars['--active-bg'] = `color-mix(in srgb, ${t.menuFg} 12%, transparent)`
+            bootVars['--active-bg'] = t.menuActive
             bootVars['--accent-page'] = t.accent
             bootVars['--accent-menu'] = t.accentMenu
             bootVars['--ok-bg'] = t.ok
             bootVars['--ok-text'] = t.okText
             bootVars['--error-bg'] = t.error
             bootVars['--error-text'] = t.errorText
+            bootVars['--sync-connected'] = t.syncConnected
+            bootVars['--sync-online'] = t.syncOnline
+            bootVars['--sync-offline'] = t.syncOffline
         }
         this.updateBootCache({
             theme: root.dataset.theme,

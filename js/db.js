@@ -4,7 +4,7 @@ const DB_VERSION = 3
 export const DEFAULT_SETTINGS = {
     theme: 'system', // system | light | sepia | dark | warm-dark | amoled | custom:<id> | custom-draft
     customThemes: [], // hydrated from `themes` store
-    customDraft: { name: 'Custom', bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuFg: '#3b2f2f', menuMuted: '#6e5c4f', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b' },
+    customDraft: { name: 'Custom', bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuFg: '#3b2f2f', menuMuted: '#6e5c4f', menuActive: '#eae1cc', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b', syncConnected: '#2e9e4f', syncOnline: '#b5a695', syncOffline: '#e04f4f' },
     fontSize: 18,
     uiFontSize: 16,
     bookSize: 8.5,
@@ -300,12 +300,16 @@ function openDB() {
                             menuBg: t.menuBg || t.bg || '#f8f2e2',
                             menuFg: t.menuFg || t.fg || '#3b2f2f',
                             menuMuted: t.menuMuted || '#6e5c4f',
+                            menuActive: t.menuActive || '#eae1cc',
                             accent: t.accent || '#2e7d32',
                             accentMenu: t.accentMenu || t.accent || '#2e7d32',
                             ok: t.ok || '#dfe9cf',
                             okText: t.okText || '#1b5e20',
                             error: t.error || '#f5d5cf',
                             errorText: t.errorText || '#991b1b',
+                            syncConnected: t.syncConnected || t.okText || '#2e9e4f',
+                            syncOnline: t.syncOnline || t.menuMuted || '#b5a695',
+                            syncOffline: t.syncOffline || t.errorText || '#e04f4f',
                             hlc: { wall: now, counter: 0, node: 'local' },
                             deleted: false,
                         })
@@ -665,8 +669,8 @@ export async function getSettings() {
     const record = await withStore('settings', 'readonly', store => store.get('reader'))
     const raw = { ...DEFAULT_SETTINGS, ...(record?.value || {}) }
     const themes = await getActiveThemes()
-    raw.customThemes = themes.map(({ id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText }) => ({
-        id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText,
+    raw.customThemes = themes.map(({ id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, menuActive, accent, accentMenu, ok, okText, error, errorText, syncConnected, syncOnline, syncOffline }) => ({
+        id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, menuActive, accent, accentMenu, ok, okText, error, errorText, syncConnected, syncOnline, syncOffline,
     }))
     const fonts = await getHydratedCustomFonts()
     if (fonts.length > 0 || !Array.isArray(record?.value?.customFonts) || record.value.customFonts.length === 0) {

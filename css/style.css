@@ -12,7 +12,10 @@
     --ok-text: #166534;
     --error-bg: #fee2e2;
     --error-text: #991b1b;
-    --active-bg: rgba(0, 0, 0, 0.06);
+    --sync-connected: #22c55e;
+    --sync-online: #b0b0b0;
+    --sync-offline: #ef4444;
+    --active-bg: #e6e6e6;
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
@@ -28,7 +31,10 @@
     --ok-text: #1b5e20;
     --error-bg: #f5d5cf;
     --error-text: #991b1b;
-    --active-bg: rgba(59, 47, 47, 0.08);
+    --sync-connected: #2e9e4f;
+    --sync-online: #b5a695;
+    --sync-offline: #e04f4f;
+    --active-bg: #eae1cc;
 }
 
 [data-theme="dark"] {
@@ -43,8 +49,11 @@
     --ok-text: #86efac;
     --error-bg: #451a1a;
     --error-text: #fca5a5;
+    --sync-connected: #4ade80;
+    --sync-online: #6e6e6e;
+    --sync-offline: #f87171;
     --border: rgba(255, 255, 255, 0.12);
-    --active-bg: rgba(255, 255, 255, 0.1);
+    --active-bg: #404040;
 }
 
 [data-theme="warm-dark"] {
@@ -59,8 +68,11 @@
     --ok-text: #a5d6a7;
     --error-bg: #421f1c;
     --error-text: #ef9a9a;
+    --sync-connected: #66bb6a;
+    --sync-online: #756a5a;
+    --sync-offline: #e57373;
     --border: rgba(220, 210, 192, 0.14);
-    --active-bg: rgba(220, 210, 192, 0.1);
+    --active-bg: #3e3830;
 }
 
 [data-theme="amoled"] {
@@ -75,8 +87,11 @@
     --ok-text: #86efac;
     --error-bg: #3b1414;
     --error-text: #fca5a5;
+    --sync-connected: #4ade80;
+    --sync-online: #5e5e5e;
+    --sync-offline: #f87171;
     --border: rgba(255, 255, 255, 0.12);
-    --active-bg: rgba(255, 255, 255, 0.12);
+    --active-bg: #303030;
 }
 
 * {
@@ -270,7 +285,7 @@ html, body {
     justify-content: center;
     text-align: center;
     gap: 12px;
-    color: var(--menu-muted);
+    color: var(--page-muted);
     padding: 24px;
 }
 
@@ -338,8 +353,8 @@ html, body {
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    background: var(--accent-page);
-    color: var(--bg);
+    background: var(--menu-bg);
+    color: var(--menu-text);
 }
 
 .book-cover-fallback .fallback-title {
@@ -381,8 +396,9 @@ html, body {
     width: 1.5rem;
     height: 1.5rem;
     border-radius: 50%;
-    background: var(--accent-page);
-    color: var(--bg);
+    background: var(--accent-menu);
+    color: var(--menu-bg);
+    border: none;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -804,7 +820,7 @@ foliate-view {
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    color: var(--menu-muted);
+    color: var(--menu-text);
     padding: 8px 6px;
     font: inherit;
     font-size: 0.85rem;
@@ -870,7 +886,7 @@ foliate-view {
 .bookmark-item.active,
 .search-item.active {
     font-weight: 700;
-    color: var(--accent-menu);
+    color: var(--menu-text);
     background: var(--active-bg);
 }
 
@@ -914,7 +930,7 @@ foliate-view {
 
 .toc-view [aria-current] {
     font-weight: 700;
-    color: var(--accent-menu);
+    color: var(--menu-text);
     background: var(--active-bg);
 }
 
@@ -1157,7 +1173,7 @@ foliate-view {
 }
 
 .theme-preview-chip.preview-menu {
-    background: var(--menu-bg);
+    background: linear-gradient(90deg, transparent 50%, var(--active-bg) 50%), var(--menu-bg);
     color: var(--menu-text);
 }
 
@@ -1171,9 +1187,31 @@ foliate-view {
     color: var(--menu-muted);
 }
 
-.theme-preview-chip.preview-active {
-    background: var(--active-bg);
-    color: var(--menu-text);
+.theme-preview-chip.preview-dots {
+    background: var(--menu-bg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+}
+
+.preview-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.preview-dot.dot-ok {
+    background: var(--sync-connected);
+}
+
+.preview-dot.dot-muted {
+    background: var(--sync-online);
+}
+
+.preview-dot.dot-error {
+    background: var(--sync-offline);
 }
 
 .theme-preview-chip.preview-accent {
@@ -1264,8 +1302,8 @@ foliate-view {
 }
 
 .btn-small.btn-secondary {
-    background: var(--bg);
-    color: var(--text);
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
 }
 
@@ -1380,7 +1418,7 @@ foliate-view {
 
 .segmented {
     display: inline-flex;
-    background: var(--bg);
+    background: var(--menu-bg);
     border-radius: 8px;
     padding: 3px;
     border: 1px solid var(--border);
@@ -1389,8 +1427,7 @@ foliate-view {
 .segmented button {
     border: none;
     background: transparent;
-    color: var(--text);
-    opacity: 0.72;
+    color: var(--menu-text);
     padding: 6px 12px;
     border-radius: 6px;
     font-size: 0.82rem;
@@ -1399,9 +1436,8 @@ foliate-view {
 }
 
 .segmented button.active {
-    background: var(--menu-bg);
+    background: var(--active-bg);
     color: var(--menu-text);
-    opacity: 1;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
 }
 
@@ -1447,6 +1483,7 @@ foliate-view {
 }
 
 .context-menu-item.danger {
+    background: var(--error-bg);
     color: var(--error-text);
     font-weight: 600;
 }
@@ -1633,17 +1670,20 @@ foliate-view {
 }
 
 .sync-status-dot.online {
-    fill: var(--ok-text);
-    opacity: 0.6;
+    fill: var(--sync-online);
+    stroke: none;
+    opacity: 1;
 }
 
 .sync-status-dot.connected {
-    fill: var(--ok-text);
+    fill: var(--sync-connected);
+    stroke: none;
     opacity: 1;
 }
 
 .sync-status-dot.error {
-    fill: var(--error-text);
+    fill: var(--sync-offline);
+    stroke: none;
     opacity: 1;
 }
 
@@ -1670,8 +1710,8 @@ foliate-view {
     width: 1.8rem;
     height: 1.8rem;
     border-radius: 50%;
-    background: rgba(0, 0, 0, 0.72);
-    color: #ffffff;
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1712,7 +1752,7 @@ foliate-view {
     padding: 3px 9px;
     border-radius: 999px;
     background: var(--active-bg);
-    color: var(--menu-muted);
+    color: var(--menu-text);
     white-space: nowrap;
 }
 
@@ -1755,8 +1795,13 @@ foliate-view {
     gap: 10px;
     padding: 12px;
     border-radius: 10px;
-    background: var(--bg);
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
+}
+
+.sync-subpanel .sync-hint {
+    color: var(--menu-muted);
 }
 
 .sync-hint {
@@ -1836,7 +1881,8 @@ foliate-view {
     gap: 8px;
     padding: 8px 10px;
     border-radius: 8px;
-    background: var(--bg);
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
 }
 
@@ -1844,13 +1890,12 @@ foliate-view {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--page-muted);
-    opacity: 0.5;
+    background: var(--sync-offline);
     flex-shrink: 0;
 }
 
 .sync-peer-dot.online {
-    background: var(--ok-text);
+    background: var(--sync-connected);
     opacity: 1;
 }
 
@@ -1879,7 +1924,7 @@ foliate-view {
     height: 24px;
     padding: 0;
     flex-shrink: 0;
-    color: var(--page-muted);
+    color: var(--menu-muted);
 }
 
 .sync-peer-edit-btn .icon {
@@ -1915,6 +1960,7 @@ foliate-view {
     padding: 8px 14px;
     border-radius: 10px;
     background: var(--bg);
+    color: var(--text);
     border: 1px solid var(--border);
     font-size: 0.88rem;
     font-weight: 500;
@@ -1944,7 +1990,7 @@ foliate-view {
 
 .sync-peer-meta {
     font-size: 0.74rem;
-    color: var(--page-muted);
+    color: var(--menu-muted);
 }
 
 .sync-empty {
@@ -1961,7 +2007,7 @@ foliate-view {
 
 .sync-advanced summary {
     cursor: pointer;
-    color: var(--menu-muted);
+    color: var(--menu-text);
     font-weight: 600;
 }
 
@@ -1974,7 +2020,7 @@ foliate-view {
 
 .sync-field-label {
     font-size: 0.78rem;
-    color: var(--menu-muted);
+    color: var(--menu-text);
 }
 
 .sync-endpoint-info {
@@ -2089,7 +2135,7 @@ foliate-view {
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--menu-muted);
+    color: var(--menu-text);
     padding: 4px 8px 6px;
 }
 
@@ -2098,6 +2144,7 @@ foliate-view {
     border-radius: 8px;
     margin-bottom: 6px;
     background: var(--bg);
+    color: var(--text);
     border: 1px solid var(--border);
 }
 
@@ -2106,11 +2153,11 @@ foliate-view {
 }
 
 .position-card.clickable:hover {
-    background: var(--active-bg);
+    background: color-mix(in srgb, var(--text) 8%, var(--bg));
 }
 
 .position-card.current {
-    border-color: var(--accent-menu);
+    border-color: var(--accent-page);
 }
 
 .position-card-top {
@@ -2120,7 +2167,7 @@ foliate-view {
     gap: 8px;
     font-size: 0.86rem;
     font-weight: 600;
-    color: var(--menu-text);
+    color: var(--text);
 }
 
 .position-card-top .device-name-row {
@@ -2143,6 +2190,7 @@ foliate-view {
 .position-card-top .device-label {
     display: inline;
     padding: 0;
+    color: inherit;
 }
 
 .position-card-top .position-delta-badge {
@@ -2150,12 +2198,12 @@ foliate-view {
     padding: 0;
     font-size: 0.75rem;
     font-weight: 600;
-    color: var(--menu-muted);
+    color: var(--page-muted);
     flex-shrink: 0;
 }
 
 .position-card-top .position-delta-badge.ahead {
-    color: var(--accent-menu);
+    color: var(--accent-page);
 }
 
 .positions-timeline {
@@ -2170,7 +2218,7 @@ foliate-view {
     display: flex;
     justify-content: space-between;
     font-size: 0.7rem;
-    color: var(--menu-muted);
+    color: var(--page-muted);
     margin-bottom: 8px;
 }
 
@@ -2221,14 +2269,14 @@ foliate-view {
 .position-card-sub {
     margin-top: 3px;
     font-size: 0.76rem;
-    color: var(--menu-muted);
+    color: var(--page-muted);
     line-height: 1.35;
 }
 
 .position-jump-tag {
     font-size: 0.72rem;
     font-weight: 700;
-    color: var(--accent-menu);
+    color: var(--accent-page);
     flex-shrink: 0;
 }
 
@@ -2242,8 +2290,8 @@ foliate-view {
 
 .positions-clear-btn {
     border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
+    background: var(--menu-bg);
+    color: var(--menu-text);
     font: inherit;
     font-size: 0.82rem;
     font-weight: 600;
@@ -2267,11 +2315,11 @@ foliate-view {
 .position-del-btn {
     width: 1.75rem;
     height: 1.75rem;
-    color: var(--menu-muted);
+    color: var(--page-muted);
 }
 
 .position-del-btn:hover {
-    background: var(--active-bg);
+    background: color-mix(in srgb, var(--text) 10%, var(--bg));
     color: var(--text);
 }
 
