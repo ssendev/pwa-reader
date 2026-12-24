@@ -4,7 +4,7 @@ const DB_VERSION = 3
 export const DEFAULT_SETTINGS = {
     theme: 'system', // system | light | sepia | dark | warm-dark | amoled | custom:<id> | custom-draft
     customThemes: [], // hydrated from `themes` store
-    customDraft: { name: 'Custom', bg: '#f4ecd8', fg: '#3b2f2f', menuBg: '#f8f2e2', menuFg: '#3b2f2f', accent: '#2e7d32', accentText: '#ffffff' },
+    customDraft: { name: 'Custom', bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuFg: '#3b2f2f', menuMuted: '#6e5c4f', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b' },
     fontSize: 18,
     uiFontSize: 16,
     bookSize: 8.5,
@@ -296,10 +296,16 @@ function openDB() {
                             name: t.name || 'Custom',
                             bg: t.bg || '#f4ecd8',
                             fg: t.fg || '#3b2f2f',
+                            pageMuted: t.pageMuted || '#6e5c4f',
                             menuBg: t.menuBg || t.bg || '#f8f2e2',
                             menuFg: t.menuFg || t.fg || '#3b2f2f',
+                            menuMuted: t.menuMuted || '#6e5c4f',
                             accent: t.accent || '#2e7d32',
-                            accentText: t.accentText || '#ffffff',
+                            accentMenu: t.accentMenu || t.accent || '#2e7d32',
+                            ok: t.ok || '#dfe9cf',
+                            okText: t.okText || '#1b5e20',
+                            error: t.error || '#f5d5cf',
+                            errorText: t.errorText || '#991b1b',
                             hlc: { wall: now, counter: 0, node: 'local' },
                             deleted: false,
                         })
@@ -659,8 +665,8 @@ export async function getSettings() {
     const record = await withStore('settings', 'readonly', store => store.get('reader'))
     const raw = { ...DEFAULT_SETTINGS, ...(record?.value || {}) }
     const themes = await getActiveThemes()
-    raw.customThemes = themes.map(({ id, name, bg, fg, menuBg, menuFg, accent, accentText }) => ({
-        id, name, bg, fg, menuBg, menuFg, accent, accentText,
+    raw.customThemes = themes.map(({ id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText }) => ({
+        id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText,
     }))
     const fonts = await getHydratedCustomFonts()
     if (fonts.length > 0 || !Array.isArray(record?.value?.customFonts) || record.value.customFonts.length === 0) {

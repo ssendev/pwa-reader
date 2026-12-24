@@ -303,11 +303,11 @@ function extractFirstVisibleLineRange(pageRange) {
 }
 
 const THEMES = {
-    light: { bg: '#ffffff', fg: '#1a1a1a', menuBg: '#f5f5f5', accent: '#2e7d32', accentText: '#ffffff', link: '#1a73e8', scheme: 'light' },
-    sepia: { bg: '#f4ecd8', fg: '#3b2f2f', menuBg: '#f8f2e2', accent: '#2e7d32', accentText: '#ffffff', link: '#8b4513', scheme: 'light' },
-    dark: { bg: '#1e1e1e', fg: '#e4e4e4', menuBg: '#2c2c2c', accent: '#4caf50', accentText: '#2c2c2c', link: '#8ab4f8', scheme: 'dark' },
-    'warm-dark': { bg: '#1d1a16', fg: '#dcd2c0', menuBg: '#2c2721', accent: '#66bb6a', accentText: '#2c2721', link: '#d4a373', scheme: 'dark' },
-    amoled: { bg: '#000000', fg: '#e0e0e0', menuBg: '#181818', accent: '#4caf50', accentText: '#181818', link: '#8ab4f8', scheme: 'dark' },
+    light: { bg: '#ffffff', fg: '#1a1a1a', pageMuted: '#666666', menuBg: '#f5f5f5', menuMuted: '#666666', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dcfce7', okText: '#166534', error: '#fee2e2', errorText: '#991b1b', link: '#1a73e8', scheme: 'light' },
+    sepia: { bg: '#f4ecd8', fg: '#3b2f2f', pageMuted: '#6e5c4f', menuBg: '#f8f2e2', menuMuted: '#6e5c4f', accent: '#2e7d32', accentMenu: '#2e7d32', ok: '#dfe9cf', okText: '#1b5e20', error: '#f5d5cf', errorText: '#991b1b', link: '#8b4513', scheme: 'light' },
+    dark: { bg: '#1e1e1e', fg: '#e4e4e4', pageMuted: '#a0a0a0', menuBg: '#2c2c2c', menuMuted: '#a0a0a0', accent: '#4caf50', accentMenu: '#4caf50', ok: '#1b3a24', okText: '#86efac', error: '#451a1a', errorText: '#fca5a5', link: '#8ab4f8', scheme: 'dark' },
+    'warm-dark': { bg: '#1d1a16', fg: '#dcd2c0', pageMuted: '#a69984', menuBg: '#2c2721', menuMuted: '#a69984', accent: '#66bb6a', accentMenu: '#66bb6a', ok: '#223824', okText: '#a5d6a7', error: '#421f1c', errorText: '#ef9a9a', link: '#d4a373', scheme: 'dark' },
+    amoled: { bg: '#000000', fg: '#e0e0e0', pageMuted: '#8a8a8a', menuBg: '#181818', menuMuted: '#8a8a8a', accent: '#4caf50', accentMenu: '#4caf50', ok: '#132f1c', okText: '#86efac', error: '#3b1414', errorText: '#fca5a5', link: '#8ab4f8', scheme: 'dark' },
 }
 
 const BUILTIN_THEMES = [
@@ -447,9 +447,15 @@ function getThemeColors(settings) {
         const menuBg = custom.menuBg || bg
         const menuFg = custom.menuFg || fg
         const accent = custom.accent || '#2e7d32'
-        const accentText = custom.accentText || '#ffffff'
+        const accentMenu = custom.accentMenu || accent
         const dark = isDarkHex(bg)
-        return { bg, fg, menuBg, menuFg, accent, accentText, link: accent, scheme: dark ? 'dark' : 'light' }
+        const pageMuted = custom.pageMuted || (dark ? '#a0a0a0' : '#666666')
+        const menuMuted = custom.menuMuted || (isDarkHex(menuBg) ? '#a0a0a0' : '#666666')
+        const ok = custom.ok || (dark ? '#1b3a24' : '#dcfce7')
+        const okText = custom.okText || (dark ? '#86efac' : '#166534')
+        const error = custom.error || (dark ? '#451a1a' : '#fee2e2')
+        const errorText = custom.errorText || (dark ? '#fca5a5' : '#991b1b')
+        return { bg, fg, pageMuted, menuBg, menuFg, menuMuted, accent, accentMenu, ok, okText, error, errorText, link: accent, scheme: dark ? 'dark' : 'light' }
     }
     const base = THEMES[resolveTheme(settings.theme)] || THEMES.sepia
     return { ...base, menuFg: base.fg }
@@ -855,6 +861,7 @@ class FoliatePWA {
             if (!btn) return
             const val = btn.dataset.themeVal
             if (val === 'new-custom') {
+                if (this.settings.theme === 'custom-draft') return
                 const current = getThemeColors(this.settings)
                 const existingCustom = getCustomTheme(this.settings)
                 const prevLabel = existingCustom?.name || THEME_LABELS[resolveTheme(this.settings.theme)] || 'Theme'
@@ -864,10 +871,16 @@ class FoliatePWA {
                         name: `Custom ${prevLabel}`,
                         bg: current.bg,
                         fg: current.fg,
+                        pageMuted: current.pageMuted,
                         menuBg: current.menuBg,
                         menuFg: current.menuFg,
+                        menuMuted: current.menuMuted,
                         accent: current.accent,
-                        accentText: current.accentText,
+                        accentMenu: current.accentMenu,
+                        ok: current.ok,
+                        okText: current.okText,
+                        error: current.error,
+                        errorText: current.errorText,
                     },
                 })
                 return
@@ -894,10 +907,16 @@ class FoliatePWA {
         $('#custom-name').addEventListener('input', e => updateActiveCustom({ name: e.target.value }))
         $('#custom-bg').addEventListener('input', e => updateActiveCustom({ bg: e.target.value }))
         $('#custom-fg').addEventListener('input', e => updateActiveCustom({ fg: e.target.value }))
+        $('#custom-page-muted').addEventListener('input', e => updateActiveCustom({ pageMuted: e.target.value }))
         $('#custom-menu').addEventListener('input', e => updateActiveCustom({ menuBg: e.target.value }))
         $('#custom-menu-fg').addEventListener('input', e => updateActiveCustom({ menuFg: e.target.value }))
+        $('#custom-menu-muted').addEventListener('input', e => updateActiveCustom({ menuMuted: e.target.value }))
         $('#custom-accent').addEventListener('input', e => updateActiveCustom({ accent: e.target.value }))
-        $('#custom-accent-text').addEventListener('input', e => updateActiveCustom({ accentText: e.target.value }))
+        $('#custom-accent-menu').addEventListener('input', e => updateActiveCustom({ accentMenu: e.target.value }))
+        $('#custom-ok').addEventListener('input', e => updateActiveCustom({ ok: e.target.value }))
+        $('#custom-ok-text').addEventListener('input', e => updateActiveCustom({ okText: e.target.value }))
+        $('#custom-error').addEventListener('input', e => updateActiveCustom({ error: e.target.value }))
+        $('#custom-error-text').addEventListener('input', e => updateActiveCustom({ errorText: e.target.value }))
 
         $('#custom-save-btn').addEventListener('click', () => {
             if (this.settings.theme === 'custom-draft') {
@@ -908,10 +927,16 @@ class FoliatePWA {
                     name: (draft.name || '').trim() || 'Custom',
                     bg: draft.bg || '#f4ecd8',
                     fg: draft.fg || '#3b2f2f',
+                    pageMuted: draft.pageMuted || '#6e5c4f',
                     menuBg: draft.menuBg || draft.bg || '#f8f2e2',
                     menuFg: draft.menuFg || draft.fg || '#3b2f2f',
+                    menuMuted: draft.menuMuted || '#6e5c4f',
                     accent: draft.accent || '#2e7d32',
-                    accentText: draft.accentText || '#ffffff',
+                    accentMenu: draft.accentMenu || draft.accent || '#2e7d32',
+                    ok: draft.ok || '#dfe9cf',
+                    okText: draft.okText || '#1b5e20',
+                    error: draft.error || '#f5d5cf',
+                    errorText: draft.errorText || '#991b1b',
                 }
                 const list = [...(this.settings.customThemes || []), saved]
                 this.updateSettings({ theme: `custom:${id}`, customThemes: list })
@@ -1755,26 +1780,34 @@ class FoliatePWA {
             root.dataset.theme = t.scheme === 'dark' ? 'dark' : 'light'
             root.style.setProperty('--bg', t.bg)
             root.style.setProperty('--text', t.fg)
-            root.style.setProperty('--surface-elevated', t.menuBg)
-            root.style.setProperty('--surface', t.bg)
+            root.style.setProperty('--menu-bg', t.menuBg)
             root.style.setProperty('--menu-text', t.menuFg)
-            root.style.setProperty('--text-muted', `color-mix(in srgb, ${t.menuFg} 68%, ${t.menuBg})`)
+            root.style.setProperty('--page-muted', t.pageMuted)
+            root.style.setProperty('--menu-muted', t.menuMuted)
             root.style.setProperty('--border', `color-mix(in srgb, ${t.menuFg} 18%, transparent)`)
             root.style.setProperty('--active-bg', `color-mix(in srgb, ${t.menuFg} 12%, transparent)`)
-            root.style.setProperty('--accent', t.accent)
-            root.style.setProperty('--accent-text', t.accentText)
+            root.style.setProperty('--accent-page', t.accent)
+            root.style.setProperty('--accent-menu', t.accentMenu)
+            root.style.setProperty('--ok-bg', t.ok)
+            root.style.setProperty('--ok-text', t.okText)
+            root.style.setProperty('--error-bg', t.error)
+            root.style.setProperty('--error-text', t.errorText)
         } else {
             root.dataset.theme = resolveTheme(this.settings.theme)
             root.style.removeProperty('--bg')
             root.style.removeProperty('--text')
-            root.style.removeProperty('--surface-elevated')
-            root.style.removeProperty('--surface')
+            root.style.removeProperty('--menu-bg')
             root.style.removeProperty('--menu-text')
-            root.style.removeProperty('--text-muted')
+            root.style.removeProperty('--page-muted')
+            root.style.removeProperty('--menu-muted')
             root.style.removeProperty('--border')
             root.style.removeProperty('--active-bg')
-            root.style.removeProperty('--accent')
-            root.style.removeProperty('--accent-text')
+            root.style.removeProperty('--accent-page')
+            root.style.removeProperty('--accent-menu')
+            root.style.removeProperty('--ok-bg')
+            root.style.removeProperty('--ok-text')
+            root.style.removeProperty('--error-bg')
+            root.style.removeProperty('--error-text')
         }
         const { fontFace, font } = getFontSpec(this.settings)
         root.style.setProperty('--reader-font', font)
@@ -1812,10 +1845,17 @@ class FoliatePWA {
             }
             $('#custom-bg').value = t.bg
             $('#custom-fg').value = t.fg
+            $('#custom-page-muted').value = t.pageMuted
             $('#custom-menu').value = t.menuBg
             $('#custom-menu-fg').value = t.menuFg
+            $('#custom-menu-muted').value = t.menuMuted
             $('#custom-accent').value = t.accent
-            $('#custom-accent-text').value = t.accentText
+            $('#custom-accent-menu').value = t.accentMenu
+            $('#custom-ok').value = t.ok
+            $('#custom-ok-text').value = t.okText
+            $('#custom-error').value = t.error
+            $('#custom-error-text').value = t.errorText
+            $('#custom-save-btn').classList.toggle('hidden', this.settings.theme !== 'custom-draft')
             $('#custom-delete-btn').classList.toggle('hidden', this.settings.theme === 'custom-draft')
         }
         const uiSize = this.settings.uiFontSize || DEFAULT_SETTINGS.uiFontSize
@@ -1827,9 +1867,21 @@ class FoliatePWA {
         root.style.setProperty('--btn-pad-x', btnPadX)
         const bookSize = this.settings.bookSize || DEFAULT_SETTINGS.bookSize
         root.style.setProperty('--book-size', `${bookSize}rem`)
+        const readerFontSize = `${this.settings.fontSize || DEFAULT_SETTINGS.fontSize}px`
+        const readerFontWeight = `${this.settings.fontWeight || DEFAULT_SETTINGS.fontWeight}`
+        const readerLineHeight = `${this.settings.lineHeight || DEFAULT_SETTINGS.lineHeight}`
+        const readerLetterSpacing = `${this.settings.letterSpacing || 0}em`
+        root.style.setProperty('--reader-font-size', readerFontSize)
+        root.style.setProperty('--reader-font-weight', readerFontWeight)
+        root.style.setProperty('--reader-line-height', readerLineHeight)
+        root.style.setProperty('--reader-letter-spacing', readerLetterSpacing)
 
         const bootVars = {
             '--reader-font': font,
+            '--reader-font-size': readerFontSize,
+            '--reader-font-weight': readerFontWeight,
+            '--reader-line-height': readerLineHeight,
+            '--reader-letter-spacing': readerLetterSpacing,
             '--btn-pad-y': btnPadY,
             '--btn-pad-x': btnPadX,
             '--book-size': `${bookSize}rem`,
@@ -1837,14 +1889,18 @@ class FoliatePWA {
         if (isCustom) {
             bootVars['--bg'] = t.bg
             bootVars['--text'] = t.fg
-            bootVars['--surface-elevated'] = t.menuBg
-            bootVars['--surface'] = t.bg
+            bootVars['--menu-bg'] = t.menuBg
             bootVars['--menu-text'] = t.menuFg
-            bootVars['--text-muted'] = `color-mix(in srgb, ${t.menuFg} 68%, ${t.menuBg})`
+            bootVars['--page-muted'] = t.pageMuted
+            bootVars['--menu-muted'] = t.menuMuted
             bootVars['--border'] = `color-mix(in srgb, ${t.menuFg} 18%, transparent)`
             bootVars['--active-bg'] = `color-mix(in srgb, ${t.menuFg} 12%, transparent)`
-            bootVars['--accent'] = t.accent
-            bootVars['--accent-text'] = t.accentText
+            bootVars['--accent-page'] = t.accent
+            bootVars['--accent-menu'] = t.accentMenu
+            bootVars['--ok-bg'] = t.ok
+            bootVars['--ok-text'] = t.okText
+            bootVars['--error-bg'] = t.error
+            bootVars['--error-text'] = t.errorText
         }
         this.updateBootCache({
             theme: root.dataset.theme,
@@ -2396,8 +2452,8 @@ class FoliatePWA {
                 })
                 coverWrap.append(delBadge)
             }
-            delBadge.className = `book-deleted-badge${isGloballyDeleted ? '' : ' local'}`
-            delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted locally'
+            delBadge.className = 'book-deleted-badge'
+            delBadge.textContent = isGloballyDeleted ? 'Deleted' : 'Deleted (local)'
             delBadge.title = isGloballyDeleted
                 ? 'Click to see which devices have acked deletion · Right-click to undelete'
                 : 'Deleted locally (available on another device) · Right-click to undelete'
@@ -2638,7 +2694,7 @@ class FoliatePWA {
             })
             tocContainer.append(this.tocView.element)
         } else {
-            tocContainer.innerHTML = '<p style="padding:12px;color:var(--text-muted)">No table of contents.</p>'
+            tocContainer.innerHTML = '<p style="padding:12px;color:var(--menu-muted)">No table of contents.</p>'
         }
     }
 

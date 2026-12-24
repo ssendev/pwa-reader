@@ -1,12 +1,17 @@
 :root {
     --bg: #ffffff;
-    --surface: #ffffff;
-    --surface-elevated: #f5f5f5;
+    --menu-bg: #f5f5f5;
     --text: #1a1a1a;
-    --text-muted: #666666;
+    --menu-text: var(--text);
+    --page-muted: #666666;
+    --menu-muted: #666666;
     --border: rgba(0, 0, 0, 0.1);
-    --accent: #2e7d32;
-    --accent-text: #ffffff;
+    --accent-page: #2e7d32;
+    --accent-menu: #2e7d32;
+    --ok-bg: #dcfce7;
+    --ok-text: #166534;
+    --error-bg: #fee2e2;
+    --error-text: #991b1b;
     --active-bg: rgba(0, 0, 0, 0.06);
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -14,46 +19,62 @@
 
 [data-theme="sepia"] {
     --bg: #f4ecd8;
-    --surface: #f4ecd8;
-    --surface-elevated: #f8f2e2;
+    --menu-bg: #f8f2e2;
     --text: #3b2f2f;
-    --text-muted: #6e5c4f;
+    --page-muted: #6e5c4f;
+    --menu-muted: #6e5c4f;
     --border: rgba(59, 47, 47, 0.14);
+    --ok-bg: #dfe9cf;
+    --ok-text: #1b5e20;
+    --error-bg: #f5d5cf;
+    --error-text: #991b1b;
     --active-bg: rgba(59, 47, 47, 0.08);
 }
 
 [data-theme="dark"] {
     --bg: #1e1e1e;
-    --surface: #1e1e1e;
-    --surface-elevated: #2c2c2c;
+    --menu-bg: #2c2c2c;
     --text: #e4e4e4;
-    --text-muted: #a0a0a0;
-    --accent: #4caf50;
-    --accent-text: #2c2c2c;
+    --page-muted: #a0a0a0;
+    --menu-muted: #a0a0a0;
+    --accent-page: #4caf50;
+    --accent-menu: #4caf50;
+    --ok-bg: #1b3a24;
+    --ok-text: #86efac;
+    --error-bg: #451a1a;
+    --error-text: #fca5a5;
     --border: rgba(255, 255, 255, 0.12);
     --active-bg: rgba(255, 255, 255, 0.1);
 }
 
 [data-theme="warm-dark"] {
     --bg: #1d1a16;
-    --surface: #1d1a16;
-    --surface-elevated: #2c2721;
+    --menu-bg: #2c2721;
     --text: #dcd2c0;
-    --text-muted: #a69984;
-    --accent: #66bb6a;
-    --accent-text: #2c2721;
+    --page-muted: #a69984;
+    --menu-muted: #a69984;
+    --accent-page: #66bb6a;
+    --accent-menu: #66bb6a;
+    --ok-bg: #223824;
+    --ok-text: #a5d6a7;
+    --error-bg: #421f1c;
+    --error-text: #ef9a9a;
     --border: rgba(220, 210, 192, 0.14);
     --active-bg: rgba(220, 210, 192, 0.1);
 }
 
 [data-theme="amoled"] {
     --bg: #000000;
-    --surface: #000000;
-    --surface-elevated: #181818;
+    --menu-bg: #181818;
     --text: #e0e0e0;
-    --text-muted: #8a8a8a;
-    --accent: #4caf50;
-    --accent-text: #181818;
+    --page-muted: #8a8a8a;
+    --menu-muted: #8a8a8a;
+    --accent-page: #4caf50;
+    --accent-menu: #4caf50;
+    --ok-bg: #132f1c;
+    --ok-text: #86efac;
+    --error-bg: #3b1414;
+    --error-text: #fca5a5;
     --border: rgba(255, 255, 255, 0.12);
     --active-bg: rgba(255, 255, 255, 0.12);
 }
@@ -138,8 +159,8 @@ html, body {
     justify-content: space-between;
     gap: 10px;
     padding: max(10px, var(--safe-top)) 14px 10px;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
     overflow-x: auto;
@@ -155,7 +176,7 @@ html, body {
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
-    color: var(--accent);
+    color: var(--accent-menu);
 }
 
 .app-bar-brand .icon {
@@ -172,7 +193,7 @@ html, body {
     text-box-trim: trim-both;
     text-box-edge: cap alphabetic;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-menu);
     white-space: nowrap;
 }
 
@@ -188,8 +209,8 @@ html, body {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     border: none;
     border-radius: 999px;
     padding: var(--btn-pad-y, 0.38rem) var(--btn-pad-x, 0.75rem);
@@ -249,7 +270,7 @@ html, body {
     justify-content: center;
     text-align: center;
     gap: 12px;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     padding: 24px;
 }
 
@@ -298,7 +319,7 @@ html, body {
     aspect-ratio: 2 / 3;
     border-radius: 8px;
     overflow: hidden;
-    background: var(--surface);
+    background: var(--bg);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
     border: 1px solid var(--border);
 }
@@ -317,8 +338,8 @@ html, body {
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-page);
+    color: var(--bg);
 }
 
 .book-cover-fallback .fallback-title {
@@ -345,12 +366,12 @@ html, body {
     right: 0;
     bottom: 0;
     height: 4px;
-    background: rgba(0, 0, 0, 0.25);
+    background: var(--active-bg);
 }
 
 .book-progress-fill {
     height: 100%;
-    background: var(--accent);
+    background: var(--accent-page);
 }
 
 .book-completed-badge {
@@ -360,8 +381,8 @@ html, body {
     width: 1.5rem;
     height: 1.5rem;
     border-radius: 50%;
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-page);
+    color: var(--bg);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -473,8 +494,8 @@ foliate-view {
     left: 0;
     right: 0;
     z-index: 10;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border-color: var(--border);
     transition: transform 0.22s ease, opacity 0.22s ease;
     opacity: 0;
@@ -526,7 +547,7 @@ foliate-view {
 
 .reader-chapter {
     font-size: 0.75rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -559,7 +580,7 @@ foliate-view {
     display: flex;
     justify-content: space-between;
     font-size: 0.75rem;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
     padding: 0 8px 4px;
 }
 
@@ -572,7 +593,7 @@ foliate-view {
 #progress-slider {
     flex: 1;
     margin: 0;
-    accent-color: var(--accent);
+    accent-color: var(--accent-menu);
     height: 28px;
 }
 
@@ -625,8 +646,8 @@ foliate-view {
     position: fixed;
     z-index: 25;
     pointer-events: none;
-    background: color-mix(in srgb, var(--accent, #2e7d32) 20%, transparent);
-    border: 2px dashed var(--accent, #2e7d32);
+    background: color-mix(in srgb, var(--accent-page) 20%, transparent);
+    border: 2px dashed var(--accent-page);
     border-radius: 6px;
     display: none;
 }
@@ -670,8 +691,8 @@ foliate-view {
     bottom: 0;
     width: min(22rem, 100vw);
     z-index: 30;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     display: flex;
     flex-direction: column;
     transform: translateX(-100%);
@@ -712,7 +733,7 @@ foliate-view {
     height: 72px;
     object-fit: cover;
     border-radius: 4px;
-    background: var(--surface);
+    background: var(--bg);
     flex-shrink: 0;
 }
 
@@ -745,7 +766,7 @@ foliate-view {
     margin: 4px 0 0;
     font-family: var(--reader-font, inherit);
     font-size: 0.8rem;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
@@ -765,8 +786,8 @@ foliate-view {
 }
 
 .icon-btn.bookmarked .icon {
-    fill: var(--accent);
-    stroke: var(--accent);
+    fill: var(--accent-menu);
+    stroke: var(--accent-menu);
 }
 
 .drawer-tabs {
@@ -783,7 +804,7 @@ foliate-view {
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     padding: 8px 6px;
     font: inherit;
     font-size: 0.85rem;
@@ -793,8 +814,8 @@ foliate-view {
 }
 
 .drawer-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
+    color: var(--accent-menu);
+    border-bottom-color: var(--accent-menu);
 }
 
 .drawer-panel {
@@ -821,7 +842,7 @@ foliate-view {
     border-radius: 6px;
     cursor: pointer;
     font-size: 0.88rem;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
 }
 
 .bookmark-item:hover,
@@ -849,13 +870,13 @@ foliate-view {
 .bookmark-item.active,
 .search-item.active {
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-menu);
     background: var(--active-bg);
 }
 
 .search-item mark {
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     border-radius: 3px;
     padding: 0 2px;
 }
@@ -863,7 +884,7 @@ foliate-view {
 .drawer-empty {
     padding: 16px 12px;
     font-size: 0.88rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
 }
 
 .toc-view {
@@ -882,7 +903,7 @@ foliate-view {
     display: block;
     padding: 10px 10px;
     border-radius: 6px;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
     text-decoration: none;
     font-size: 0.9rem;
 }
@@ -893,7 +914,7 @@ foliate-view {
 
 .toc-view [aria-current] {
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-menu);
     background: var(--active-bg);
 }
 
@@ -920,8 +941,8 @@ foliate-view {
     right: 0;
     bottom: 0;
     z-index: 30;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border-radius: 18px 18px 0 0;
     box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.25);
     transform: translateY(100%);
@@ -968,7 +989,7 @@ foliate-view {
 .sheet.sheet-focused .setting-focused {
     visibility: visible;
     pointer-events: auto;
-    background: var(--surface-elevated);
+    background: var(--menu-bg);
     border: 1px solid var(--border);
     border-radius: 12px;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
@@ -997,7 +1018,7 @@ foliate-view {
 .setting-group > label, .setting-row > label {
     font-size: 0.88rem;
     font-weight: 600;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
 }
 
 .setting-row {
@@ -1024,7 +1045,7 @@ foliate-view {
 }
 
 .theme-swatch.active {
-    border-color: var(--accent);
+    border-color: var(--accent-menu);
 }
 
 .theme-system { background: linear-gradient(135deg, #f4ecd8 50%, #1d1a16 50%); color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7); }
@@ -1033,7 +1054,7 @@ foliate-view {
 .theme-dark { background: #1e1e1e; color: #e4e4e4; }
 .theme-warm-dark { background: #1d1a16; color: #dcd2c0; }
 .theme-amoled { background: #000000; color: #e0e0e0; }
-.theme-custom { background: var(--surface); color: var(--text); }
+.theme-custom { background: var(--bg); color: var(--text); }
 
 .custom-colors {
     display: flex;
@@ -1053,7 +1074,7 @@ foliate-view {
     padding: 7px 10px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: var(--surface);
+    background: var(--bg);
     color: var(--text);
     font: inherit;
     font-size: 0.85rem;
@@ -1063,8 +1084,8 @@ foliate-view {
     padding: 7px 10px;
     border-radius: 8px;
     border: none;
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     font-size: 0.82rem;
     font-weight: 600;
     cursor: pointer;
@@ -1073,15 +1094,104 @@ foliate-view {
 }
 
 .btn-small.btn-danger {
-    background: var(--accent-text);
-    color: var(--accent);
-    border: 1px solid var(--accent);
+    background: var(--error-bg);
+    color: var(--error-text);
+    border: 1px solid var(--error-text);
 }
 
 .custom-color-pickers {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
     gap: 8px;
+}
+
+.custom-theme-preview {
+    display: none;
+    grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr));
+    gap: 0.35rem;
+    margin-top: 1rem;
+}
+
+.setting-group.setting-focused .custom-theme-preview {
+    display: grid;
+}
+
+.theme-preview-chip {
+    text-align: center;
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 0.375rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.theme-preview-chip.preview-page {
+    grid-column: 1 / -1;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--reader-font, inherit);
+    font-size: var(--reader-font-size, 18px);
+    font-weight: var(--reader-font-weight, 400);
+    line-height: var(--reader-line-height, 1.5);
+    letter-spacing: var(--reader-letter-spacing, 0em);
+    text-align: left;
+    padding: 6px 8px;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.theme-preview-chip.preview-page .preview-page-accent {
+    color: var(--accent-page);
+    text-decoration: underline;
+}
+
+.theme-preview-chip.preview-page-muted {
+    background: var(--bg);
+    color: var(--page-muted);
+}
+
+.theme-preview-chip.preview-menu {
+    background: var(--menu-bg);
+    color: var(--menu-text);
+}
+
+.theme-preview-chip.preview-menu-accent {
+    background: var(--menu-bg);
+    color: var(--accent-menu);
+}
+
+.theme-preview-chip.preview-menu-muted {
+    background: var(--menu-bg);
+    color: var(--menu-muted);
+}
+
+.theme-preview-chip.preview-active {
+    background: var(--active-bg);
+    color: var(--menu-text);
+}
+
+.theme-preview-chip.preview-accent {
+    background: var(--accent-menu);
+    color: var(--menu-bg);
+    border-color: transparent;
+}
+
+.theme-preview-chip.preview-ok {
+    background: var(--ok-bg);
+    color: var(--ok-text);
+    border-color: var(--ok-text);
+}
+
+.theme-preview-chip.preview-error {
+    background: var(--error-bg);
+    color: var(--error-text);
+    border-color: var(--error-text);
 }
 
 .font-select-wrap {
@@ -1133,8 +1243,8 @@ foliate-view {
     right: 0;
     bottom: calc(100% + 6px);
     min-width: 190px;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 6px;
@@ -1154,7 +1264,7 @@ foliate-view {
 }
 
 .btn-small.btn-secondary {
-    background: var(--surface);
+    background: var(--bg);
     color: var(--text);
     border: 1px solid var(--border);
 }
@@ -1167,7 +1277,7 @@ foliate-view {
     gap: 8px;
     padding: 6px 10px;
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid color-mix(in srgb, var(--text) 25%, transparent);
     font-size: 0.82rem;
     color: var(--text);
@@ -1207,7 +1317,7 @@ foliate-view {
 .range-control input[type="range"] {
     flex: 1;
     min-width: 0;
-    accent-color: var(--accent);
+    accent-color: var(--accent-menu);
 }
 
 .stepper {
@@ -1222,7 +1332,7 @@ foliate-view {
     padding: 0 0.5rem;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: var(--surface);
+    background: var(--bg);
     color: var(--text);
     font-size: 0.9rem;
     font-weight: 600;
@@ -1241,7 +1351,7 @@ foliate-view {
     border-radius: 8px;
     border: 1px solid transparent;
     background: transparent;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
     font: inherit;
     font-size: 0.88rem;
     font-weight: 600;
@@ -1256,21 +1366,21 @@ foliate-view {
 }
 
 .stepper .stepper-input::placeholder {
-    color: var(--text-muted);
+    color: var(--menu-muted);
     opacity: 0.85;
 }
 
 .stepper .stepper-input:hover,
 .stepper .stepper-input:focus {
     border-color: var(--border);
-    background: var(--surface);
+    background: var(--bg);
     color: var(--text);
     outline: none;
 }
 
 .segmented {
     display: inline-flex;
-    background: var(--surface);
+    background: var(--bg);
     border-radius: 8px;
     padding: 3px;
     border: 1px solid var(--border);
@@ -1289,8 +1399,8 @@ foliate-view {
 }
 
 .segmented button.active {
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     opacity: 1;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
 }
@@ -1300,8 +1410,8 @@ foliate-view {
     position: fixed;
     z-index: 60;
     min-width: 180px;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 6px;
@@ -1327,7 +1437,7 @@ foliate-view {
     border-radius: 6px;
     padding: 10px 12px;
     font-size: 0.9rem;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
     cursor: pointer;
 }
 
@@ -1337,7 +1447,7 @@ foliate-view {
 }
 
 .context-menu-item.danger {
-    color: var(--accent);
+    color: var(--error-text);
     font-weight: 600;
 }
 
@@ -1348,8 +1458,8 @@ foliate-view {
     border: 1px solid var(--border);
     border-radius: 14px;
     padding: 20px 22px;
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
 }
 
@@ -1366,11 +1476,11 @@ foliate-view {
     margin: 0 0 10px;
     font-size: 0.9rem;
     line-height: 1.45;
-    color: var(--text-muted);
+    color: var(--menu-muted);
 }
 
 .about-dialog a {
-    color: var(--accent);
+    color: var(--accent-menu);
     text-decoration: none;
     font-weight: 600;
 }
@@ -1391,8 +1501,8 @@ foliate-view {
     left: 50%;
     bottom: calc(24px + var(--safe-bottom));
     transform: translateX(-50%) translateY(20px);
-    background: var(--surface-elevated);
-    color: var(--menu-text, var(--text));
+    background: var(--menu-bg);
+    color: var(--menu-text);
     border: 1px solid var(--border);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
     padding: 10px 18px;
@@ -1423,8 +1533,8 @@ foliate-view {
 .toast-action {
     border: none;
     border-radius: 999px;
-    background: var(--accent);
-    color: var(--accent-text);
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     padding: 4px 10px;
     font: inherit;
     font-size: 0.8rem;
@@ -1495,14 +1605,14 @@ foliate-view {
 .sync-transfer-bar {
     height: 6px;
     border-radius: 999px;
-    background: var(--border, rgba(128, 128, 128, 0.25));
+    background: var(--border);
     overflow: hidden;
 }
 
 .sync-transfer-fill {
     height: 100%;
     border-radius: 999px;
-    background: var(--accent, #2563eb);
+    background: var(--accent-menu);
     transition: width 120ms linear;
 }
 
@@ -1523,17 +1633,17 @@ foliate-view {
 }
 
 .sync-status-dot.online {
-    fill: var(--accent);
-    opacity: 0.3;
+    fill: var(--ok-text);
+    opacity: 0.6;
 }
 
 .sync-status-dot.connected {
-    fill: var(--accent);
+    fill: var(--ok-text);
     opacity: 1;
 }
 
 .sync-status-dot.error {
-    fill: #e53935;
+    fill: var(--error-text);
     opacity: 1;
 }
 
@@ -1550,7 +1660,7 @@ foliate-view {
 
 .sync-summary-text {
     font-size: 0.76rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
 }
 
 .book-remote-badge {
@@ -1575,7 +1685,7 @@ foliate-view {
 
 .book-card.remote-only .book-cover-wrap img,
 .book-card.remote-only .book-cover-fallback {
-    opacity: 0.82;
+    opacity: 0.5;
 }
 
 .sync-dialog {
@@ -1602,18 +1712,20 @@ foliate-view {
     padding: 3px 9px;
     border-radius: 999px;
     background: var(--active-bg);
-    color: var(--text-muted);
+    color: var(--menu-muted);
     white-space: nowrap;
 }
 
 .sync-badge.online {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    color: var(--accent);
+    background: var(--ok-bg);
+    color: var(--ok-text);
+    border: 1px solid var(--ok-text);
 }
 
 .sync-badge.error {
-    background: rgba(229, 57, 53, 0.16);
-    color: #e53935;
+    background: var(--error-bg);
+    color: var(--error-text);
+    border: 1px solid var(--error-text);
 }
 
 .sync-section {
@@ -1643,14 +1755,14 @@ foliate-view {
     gap: 10px;
     padding: 12px;
     border-radius: 10px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
 }
 
 .sync-hint {
     margin: 0;
     font-size: 0.8rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     line-height: 1.4;
 }
 
@@ -1665,7 +1777,7 @@ foliate-view {
     margin: 0 auto;
     border-radius: 10px;
     overflow: hidden;
-    background: #ffffff;
+    background: var(--menu-bg);
     border: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -1724,7 +1836,7 @@ foliate-view {
     gap: 8px;
     padding: 8px 10px;
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
 }
 
@@ -1732,13 +1844,13 @@ foliate-view {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--text-muted);
+    background: var(--page-muted);
     opacity: 0.5;
     flex-shrink: 0;
 }
 
 .sync-peer-dot.online {
-    background: #4caf50;
+    background: var(--ok-text);
     opacity: 1;
 }
 
@@ -1767,7 +1879,7 @@ foliate-view {
     height: 24px;
     padding: 0;
     flex-shrink: 0;
-    color: var(--text-muted);
+    color: var(--page-muted);
 }
 
 .sync-peer-edit-btn .icon {
@@ -1788,8 +1900,8 @@ foliate-view {
     line-height: 1;
     padding: 2px 6px;
     border-radius: 999px;
-    background: var(--accent, #2563eb);
-    color: #fff;
+    background: var(--accent-menu);
+    color: var(--menu-bg);
     letter-spacing: 0.02em;
 }
 
@@ -1802,8 +1914,8 @@ foliate-view {
     margin: 0 auto 14px;
     padding: 8px 14px;
     border-radius: 10px;
-    background: var(--surface, rgba(128, 128, 128, 0.12));
-    border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+    background: var(--bg);
+    border: 1px solid var(--border);
     font-size: 0.88rem;
     font-weight: 500;
 }
@@ -1817,7 +1929,7 @@ foliate-view {
     top: 8px;
     left: 8px;
     z-index: 2;
-    border: none;
+    border: 1px solid var(--error-text);
     cursor: pointer;
     font-family: inherit;
     font-size: 0.68rem;
@@ -1825,23 +1937,19 @@ foliate-view {
     line-height: 1.2;
     padding: 3px 7px;
     border-radius: 999px;
-    background: rgba(185, 28, 28, 0.92);
-    color: #fff;
+    background: var(--error-bg);
+    color: var(--error-text);
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
-}
-
-.book-deleted-badge.local {
-    background: rgba(100, 116, 139, 0.92);
 }
 
 .sync-peer-meta {
     font-size: 0.74rem;
-    color: var(--text-muted);
+    color: var(--page-muted);
 }
 
 .sync-empty {
     font-size: 0.84rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     padding: 6px 0;
 }
 
@@ -1853,7 +1961,7 @@ foliate-view {
 
 .sync-advanced summary {
     cursor: pointer;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     font-weight: 600;
 }
 
@@ -1866,13 +1974,13 @@ foliate-view {
 
 .sync-field-label {
     font-size: 0.78rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
 }
 
 .sync-endpoint-info {
     font-family: ui-monospace, "Roboto Mono", monospace;
     font-size: 0.72rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     word-break: break-all;
 }
 
@@ -1908,7 +2016,7 @@ foliate-view {
 .download-book-title {
     font-weight: 700;
     font-size: 0.96rem;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
 }
 
 .download-progress-wrap {
@@ -1927,7 +2035,7 @@ foliate-view {
 
 .download-progress-fill {
     height: 100%;
-    background: var(--accent);
+    background: var(--accent-menu);
     transition: width 0.15s ease;
 }
 
@@ -1947,14 +2055,14 @@ foliate-view {
     gap: 10px;
     padding: 8px 10px;
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
     cursor: pointer;
 }
 
 .delete-proposal-item input[type="checkbox"] {
     margin-top: 3px;
-    accent-color: var(--accent);
+    accent-color: var(--accent-menu);
     flex-shrink: 0;
 }
 
@@ -1981,7 +2089,7 @@ foliate-view {
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     padding: 4px 8px 6px;
 }
 
@@ -1989,7 +2097,7 @@ foliate-view {
     padding: 9px 10px;
     border-radius: 8px;
     margin-bottom: 6px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
 }
 
@@ -2002,7 +2110,7 @@ foliate-view {
 }
 
 .position-card.current {
-    border-color: var(--accent);
+    border-color: var(--accent-menu);
 }
 
 .position-card-top {
@@ -2012,7 +2120,7 @@ foliate-view {
     gap: 8px;
     font-size: 0.86rem;
     font-weight: 600;
-    color: var(--menu-text, var(--text));
+    color: var(--menu-text);
 }
 
 .position-card-top .device-name-row {
@@ -2042,19 +2150,19 @@ foliate-view {
     padding: 0;
     font-size: 0.75rem;
     font-weight: 600;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     flex-shrink: 0;
 }
 
 .position-card-top .position-delta-badge.ahead {
-    color: var(--accent);
+    color: var(--accent-menu);
 }
 
 .positions-timeline {
     padding: 12px 10px;
     margin-bottom: 8px;
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
 }
 
@@ -2062,7 +2170,7 @@ foliate-view {
     display: flex;
     justify-content: space-between;
     font-size: 0.7rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     margin-bottom: 8px;
 }
 
@@ -2089,13 +2197,13 @@ foliate-view {
     padding: 0;
     border-radius: 50%;
     transform: translate(-50%, -50%);
-    box-shadow: 0 0 0 2px var(--surface);
+    box-shadow: 0 0 0 2px var(--bg);
 }
 
 .positions-timeline-track .positions-timeline-dot.is-me {
     width: 13px;
     height: 13px;
-    box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px currentColor;
+    box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px currentColor;
     z-index: 2;
 }
 
@@ -2105,7 +2213,7 @@ foliate-view {
     padding: 2px;
     border: 1px solid var(--border);
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--bg);
     cursor: pointer;
     flex-shrink: 0;
 }
@@ -2113,14 +2221,14 @@ foliate-view {
 .position-card-sub {
     margin-top: 3px;
     font-size: 0.76rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
     line-height: 1.35;
 }
 
 .position-jump-tag {
     font-size: 0.72rem;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-menu);
     flex-shrink: 0;
 }
 
@@ -2134,7 +2242,7 @@ foliate-view {
 
 .positions-clear-btn {
     border: 1px solid var(--border);
-    background: var(--surface);
+    background: var(--bg);
     color: var(--text);
     font: inherit;
     font-size: 0.82rem;
@@ -2159,7 +2267,7 @@ foliate-view {
 .position-del-btn {
     width: 1.75rem;
     height: 1.75rem;
-    color: var(--text-muted);
+    color: var(--menu-muted);
 }
 
 .position-del-btn:hover {

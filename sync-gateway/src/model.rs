@@ -774,13 +774,25 @@ pub struct ThemeRecord {
     #[serde(default)]
     pub fg: String,
     #[serde(default)]
+    pub page_muted: String,
+    #[serde(default)]
     pub menu_bg: String,
     #[serde(default)]
     pub menu_fg: String,
     #[serde(default)]
+    pub menu_muted: String,
+    #[serde(default)]
     pub accent: String,
     #[serde(default)]
-    pub accent_text: String,
+    pub accent_menu: String,
+    #[serde(default)]
+    pub ok: String,
+    #[serde(default)]
+    pub ok_text: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub error_text: String,
     #[serde(default)]
     pub hlc: Hlc,
     #[serde(default)]
