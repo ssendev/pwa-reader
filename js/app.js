@@ -1490,13 +1490,28 @@ class FoliatePWA {
         const readerHeader = $('#reader-header')
         const readerFooter = $('#reader-footer')
 
+        const clearHoverToolbars = () => {
+            readerHeader.classList.remove('hover-show')
+            readerFooter.classList.remove('hover-show')
+            if (!this.toolbarsVisible) readerFooter.classList.remove('revealed')
+        }
+        this.clearHoverToolbars = clearHoverToolbars
+
         topEdge.addEventListener('pointerenter', e => {
             if (e.pointerType !== 'mouse' || !this.view) return
             readerHeader.classList.add('hover-show')
         })
+        topEdge.addEventListener('pointerleave', e => {
+            if (e.pointerType !== 'mouse') return
+            if (!readerHeader.contains(e.relatedTarget)) {
+                readerHeader.classList.remove('hover-show')
+            }
+        })
         readerHeader.addEventListener('pointerleave', e => {
             if (e.pointerType !== 'mouse') return
-            readerHeader.classList.remove('hover-show')
+            if (!topEdge.contains(e.relatedTarget)) {
+                readerHeader.classList.remove('hover-show')
+            }
         })
 
         bottomEdge.addEventListener('pointerenter', e => {
@@ -1504,11 +1519,23 @@ class FoliatePWA {
             readerFooter.classList.add('hover-show')
             if (this.settings.showProgress) readerFooter.classList.add('revealed')
         })
+        bottomEdge.addEventListener('pointerleave', e => {
+            if (e.pointerType !== 'mouse') return
+            if (!readerFooter.contains(e.relatedTarget)) {
+                readerFooter.classList.remove('hover-show')
+                if (!this.toolbarsVisible) readerFooter.classList.remove('revealed')
+            }
+        })
         readerFooter.addEventListener('pointerleave', e => {
             if (e.pointerType !== 'mouse') return
-            readerFooter.classList.remove('hover-show')
-            if (!this.toolbarsVisible) readerFooter.classList.remove('revealed')
+            if (!bottomEdge.contains(e.relatedTarget)) {
+                readerFooter.classList.remove('hover-show')
+                if (!this.toolbarsVisible) readerFooter.classList.remove('revealed')
+            }
         })
+
+        document.documentElement.addEventListener('pointerleave', clearHoverToolbars)
+        window.addEventListener('blur', clearHoverToolbars)
 
         const leftEdge = $('#left-edge-zone')
         leftEdge.addEventListener('mouseenter', e => {
@@ -2830,7 +2857,11 @@ class FoliatePWA {
         doc.addEventListener('keydown', e => this.handleKeydown(e))
         doc.addEventListener('pointerdown', () => {
             if (this._toastDismissOnClick) this.dismissToast()
+            this.clearHoverToolbars?.()
         }, { capture: true, passive: true })
+        doc.addEventListener('pointerenter', e => {
+            if (e.pointerType === 'mouse') this.clearHoverToolbars?.()
+        }, { passive: true })
 
         // Touch swipe & tap-zone navigation inside the book document
         let touchStartX = 0
