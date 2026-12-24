@@ -515,6 +515,7 @@ export function reconcileBookActivePosition(book, allPositionsForBook, {
                 || now
             displacedPosition = {
                 cfi: book.lastCfi,
+                ...(book.lastTopLineCfi ? { topLineCfi: book.lastTopLineCfi } : {}),
                 fraction: book.progressFraction || 0,
                 chapter: book.lastChapter || '',
                 locationLabel: book.locationLabel || '',
