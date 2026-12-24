@@ -626,7 +626,10 @@ class FoliatePWA {
         this.handleLaunchQueue()
         await this.renderLibrary()
         await this.syncFromHash()
-        this.sync.init().catch(err => console.warn('Sync init failed:', err))
+        this.sync.init().catch(err => {
+            console.warn('Sync init failed:', err)
+            this.showToast(`Sync failed to start: ${err?.message || err}`)
+        })
     }
 
     parseHash() {
@@ -2927,7 +2930,10 @@ class FoliatePWA {
         tocContainer.innerHTML = ''
         if (book.toc?.length) {
             this.tocView = createTOCView(book.toc, href => {
-                this.view.goTo(href).catch(err => console.error(err))
+                this.view.goTo(href).catch(err => {
+                    console.error(err)
+                    this.showToast('Could not jump to section')
+                })
                 this.closeModals()
             })
             tocContainer.append(this.tocView.element)
@@ -3129,7 +3135,10 @@ class FoliatePWA {
                     if (updated && this.lastDrawerTab === 'positions') {
                         this.renderPositions(updated)
                     }
-                })().catch(err => console.warn('Could not save position:', err))
+                })().catch(err => {
+                    console.warn('Could not save position:', err)
+                    this.showToast('Could not save reading position')
+                })
             }
         }
     }
@@ -3354,7 +3363,10 @@ class FoliatePWA {
                 this.renderBookmarks()
             })
             row.addEventListener('click', () => {
-                this.view?.goTo(bm.cfi).catch(err => console.error(err))
+                this.view?.goTo(bm.cfi).catch(err => {
+                    console.error(err)
+                    this.showToast('Could not jump to bookmark')
+                })
                 this.closeModals()
             })
             row.append(label, del)
@@ -3386,7 +3398,10 @@ class FoliatePWA {
                         item.addEventListener('click', () => {
                             container.querySelectorAll('.search-item.active').forEach(el => el.classList.remove('active'))
                             item.classList.add('active')
-                            this.view?.goTo(sub.cfi).catch(err => console.error(err))
+                            this.view?.goTo(sub.cfi).catch(err => {
+                                console.error(err)
+                                this.showToast('Could not jump to search result')
+                            })
                             this.closeModals()
                         })
                         frag.append(item)
@@ -3673,8 +3688,8 @@ class FoliatePWA {
                 this.showToast('Sync code copied')
             } catch {
                 $('#sync-code-display').select()
-                document.execCommand?.('copy')
-                this.showToast('Sync code copied')
+                const ok = document.execCommand?.('copy')
+                this.showToast(ok ? 'Sync code copied' : 'Could not copy sync code')
             }
         })
 
@@ -4159,6 +4174,7 @@ class FoliatePWA {
                 await this.view.goTo(targetCfi)
             } catch (err) {
                 console.warn('Could not navigate to synced CFI:', err)
+                this.showToast('Could not jump to synced position')
             } finally {
                 this.isProgrammaticNavigation = false
                 this.suppressRelocateUntil = Date.now() + 500
@@ -4207,6 +4223,7 @@ class FoliatePWA {
         const updated = await updateBookProgress(bookId, bookPatch)
         if (updated) {
             this.sync?.notifyPositionChanged(contentHash, { immediate: true })
+            let navFailed = false
             if (this.currentBookId === bookId && this.view) {
                 const targetCfi = snapshot.topLineCfi || snapshot.cfi
                 this.isProgrammaticNavigation = true
@@ -4214,7 +4231,9 @@ class FoliatePWA {
                 try {
                     await this.view.goTo(targetCfi)
                 } catch (err) {
+                    navFailed = true
                     console.error(err)
+                    this.showToast('Could not jump to position')
                 } finally {
                     this.isProgrammaticNavigation = false
                     this.suppressRelocateUntil = Date.now() + 500
@@ -4222,7 +4241,7 @@ class FoliatePWA {
                 this.renderPositions(updated)
                 this.refreshDevicePositionHighlights(updated)
             }
-            this.showToast('Restored position')
+            if (!navFailed) this.showToast('Restored position')
         }
     }
 
