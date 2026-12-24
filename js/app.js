@@ -3970,6 +3970,7 @@ class FoliatePWA {
                     this.suppressRelocateUntil = Date.now() + 500
                 }
                 this.renderPositions(updated)
+                this.refreshDevicePositionHighlights(updated)
             }
             this.showToast('Restored position')
         }
