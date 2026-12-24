@@ -53,6 +53,7 @@ export const DEFAULT_SYNC_SETTINGS = {
     deviceColor: '',
     secretKey: null, // Array<number>(32) persisted safely in IndexedDB
     relayUrl: '',
+    stunServers: '',
 }
 
 let dbPromise = null

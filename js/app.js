@@ -3715,6 +3715,18 @@ class FoliatePWA {
             this.renderSyncDialog()
         })
 
+        $('#sync-stun-save-btn').addEventListener('click', async () => {
+            const stunServers = $('#sync-stun-servers').value.trim()
+            await this.sync.updateConfig({ stunServers })
+            const msg = !stunServers
+                ? 'Reset to default STUN servers'
+                : stunServers.toLowerCase() === 'none'
+                    ? 'STUN servers disabled'
+                    : 'Custom STUN servers applied'
+            this.showToast(msg)
+            this.renderSyncDialog()
+        })
+
         $('#sync-show-qr-btn').addEventListener('click', () => this.startHostPairingUI())
         $('#sync-host-cancel-btn').addEventListener('click', () => this.stopHostPairingUI())
         $('#sync-copy-code-btn').addEventListener('click', async () => {
@@ -3905,6 +3917,10 @@ class FoliatePWA {
         const relayInput = $('#sync-relay-url')
         if (document.activeElement !== relayInput) {
             relayInput.value = this.sync.settings?.relayUrl || ''
+        }
+        const stunInput = $('#sync-stun-servers')
+        if (stunInput && document.activeElement !== stunInput) {
+            stunInput.value = this.sync.settings?.stunServers || ''
         }
         $('#sync-endpoint-info').textContent = st.endpointId
             ? `Endpoint ID: ${st.endpointId}${st.relayUrl ? `\nRelay: ${st.relayUrl}` : ''}`

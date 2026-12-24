@@ -559,11 +559,16 @@ export class SyncManager {
         return next
     }
 
-    async updateConfig({ deviceName, deviceColor, relayUrl }) {
+    async updateConfig({ deviceName, deviceColor, relayUrl, stunServers }) {
         const relayChanged = relayUrl !== undefined && relayUrl.trim() !== (this.settings.relayUrl || '').trim()
         if (relayUrl !== undefined) {
             this.settings = { ...this.settings, relayUrl: relayUrl.trim() }
             await saveSyncSettings(this.settings)
+        }
+        if (stunServers !== undefined) {
+            this.settings = { ...this.settings, stunServers: stunServers.trim() }
+            await saveSyncSettings(this.settings)
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         }
 
         if (deviceName !== undefined || deviceColor !== undefined) {
@@ -1496,6 +1501,22 @@ export class SyncManager {
         })
     }
 
+    getIceServers() {
+        const raw = (this.settings.stunServers || '').trim()
+        if (!raw) {
+            return [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun.cloudflare.com:3478' },
+            ]
+        }
+        if (raw.toLowerCase() === 'none') return []
+        return raw
+            .split(/[\s,]+/)
+            .map(s => s.trim())
+            .filter(Boolean)
+            .map(urls => ({ urls }))
+    }
+
     async _handleWebRtcGetBook(peerId, msg, responder) {
         if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
             await responder.reply(JSON.stringify({ ok: false, fallback: true, error: 'WebRTC unavailable' }), null)
@@ -1520,10 +1541,7 @@ export class SyncManager {
         const slice = offset > 0 ? bytes.subarray(offset) : bytes
 
         const pc = new RTCPeerConnection({
-            iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun.cloudflare.com:3478' },
-            ],
+            iceServers: this.getIceServers(),
         })
 
         let finished = false
@@ -1629,10 +1647,7 @@ export class SyncManager {
     async _downloadBookViaWebRTC(peer, contentHash, reqOffset, onProgress) {
         if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined') return null
         const pc = new RTCPeerConnection({
-            iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun.cloudflare.com:3478' },
-            ],
+            iceServers: this.getIceServers(),
         })
         const dc = pc.createDataChannel('book', { ordered: true })
         dc.binaryType = 'arraybuffer'
