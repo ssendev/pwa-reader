@@ -465,12 +465,17 @@ export function mergeRemoteBookState(localBook, remoteBook, {
     if (best && best.deviceId !== myDeviceId && hlcCompare(best.hlc, base.activeHlc) > 0) {
         if (best.cfi && best.cfi !== base.lastCfi) {
             if (base.lastCfi) {
+                const positionAt = base.activeSource?.updatedAt
+                    || base.activeSource?.remoteUpdatedAt
+                    || base.activeHlc?.wall
+                    || base.lastOpenedAt
+                    || now
                 displacedPosition = {
                     cfi: base.lastCfi,
                     fraction: base.progressFraction || 0,
                     chapter: base.lastChapter || '',
                     locationLabel: base.locationLabel || '',
-                    savedAt: now,
+                    savedAt: positionAt,
                     previousSource: base.activeSource || {
                         type: 'local',
                         deviceId: myDeviceId,
