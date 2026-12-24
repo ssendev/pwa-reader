@@ -3757,8 +3757,7 @@ class FoliatePWA {
                 }
                 this.renderPositions(updated)
             }
-            const pctStr = formatSyncPercent(snapshot.fraction, snapshot.locationLabel || updated.locationLabel)
-            this.showToast(`Restored position (${pctStr})`)
+            this.showToast('Restored position')
         }
     }
 
