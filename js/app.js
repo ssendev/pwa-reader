@@ -629,13 +629,40 @@ class FoliatePWA {
         this.sync.init().catch(err => console.warn('Sync init failed:', err))
     }
 
+    parseHash() {
+        const normalizePanel = raw => {
+            if (!raw) return null
+            const p = decodeURIComponent(raw).toLowerCase()
+            if (p === 'contents') return 'toc'
+            if (['toc', 'bookmarks', 'positions', 'search', 'settings', 'about', 'sync'].includes(p)) return p
+            return null
+        }
+        const bookMatch = location.hash.match(/^#\/book\/([^/?#]+)(?:\/([^/?#]+))?/)
+        if (bookMatch) {
+            return { bookId: decodeURIComponent(bookMatch[1]), panel: normalizePanel(bookMatch[2]) }
+        }
+        const rootMatch = location.hash.match(/^#\/([^/?#]+)/)
+        if (rootMatch) {
+            return { bookId: null, panel: normalizePanel(rootMatch[1]) }
+        }
+        return { bookId: null, panel: null }
+    }
+
     getBookIdFromHash() {
-        const match = location.hash.match(/^#\/book\/([^/?#]+)/)
-        return match ? decodeURIComponent(match[1]) : null
+        return this.parseHash().bookId
+    }
+
+    setHashPanel(panel) {
+        const bookId = this.currentBookId
+        const target = bookId
+            ? (panel ? `#/book/${encodeURIComponent(bookId)}/${panel}` : `#/book/${encodeURIComponent(bookId)}`)
+            : (panel ? `#/${panel}` : '')
+        if (location.hash === target) return
+        history.replaceState(null, '', target || (location.pathname + location.search))
     }
 
     async syncFromHash() {
-        const id = this.getBookIdFromHash()
+        const { bookId: id, panel } = this.parseHash()
         if (id) {
             if (this.currentBookId !== id) {
                 const record = await getBook(id)
@@ -643,10 +670,35 @@ class FoliatePWA {
                     await this.openBook(id, { updateHash: false })
                 } else {
                     history.replaceState(null, '', location.pathname + location.search)
+                    return
                 }
             }
         } else if (this.currentBookId) {
             await this.closeReader({ updateHash: false })
+        }
+
+        const aboutDialog = $('#about-dialog')
+        const syncDialog = $('#sync-dialog')
+        if (panel && ['toc', 'bookmarks', 'positions', 'search'].includes(panel) && this.currentBookId) {
+            if (aboutDialog?.open) aboutDialog.close()
+            if (syncDialog?.open) syncDialog.close()
+            this.openDrawer(panel, { updateHash: false })
+        } else if (panel === 'settings') {
+            if (aboutDialog?.open) aboutDialog.close()
+            if (syncDialog?.open) syncDialog.close()
+            this.openSheet({ updateHash: false })
+        } else if (panel === 'about') {
+            this.closeModals({ updateHash: false })
+            if (syncDialog?.open) syncDialog.close()
+            this.openAboutDialog({ updateHash: false })
+        } else if (panel === 'sync') {
+            this.closeModals({ updateHash: false })
+            if (aboutDialog?.open) aboutDialog.close()
+            this.openSyncDialog({ updateHash: false })
+        } else {
+            this.closeModals({ updateHash: false })
+            if (aboutDialog?.open) aboutDialog.close()
+            if (syncDialog?.open) syncDialog.close()
         }
     }
 
@@ -801,12 +853,15 @@ class FoliatePWA {
         })
         const aboutDialog = $('#about-dialog')
         $('#about-btn').addEventListener('click', () => {
-            this.closeModals()
-            aboutDialog.showModal()
+            this.closeModals({ updateHash: false })
+            this.openAboutDialog()
         })
         $('#about-close-btn').addEventListener('click', () => aboutDialog.close())
         aboutDialog.addEventListener('click', e => {
             if (e.target === aboutDialog) aboutDialog.close()
+        })
+        aboutDialog.addEventListener('close', () => {
+            if (this.parseHash().panel === 'about') this.setHashPanel(null)
         })
 
         fileInput.addEventListener('change', async e => {
@@ -3143,11 +3198,14 @@ class FoliatePWA {
         return null
     }
 
-    switchDrawerTab(tabName) {
+    switchDrawerTab(tabName, { updateHash = true } = {}) {
         const prevEl = this.getDrawerScrollEl(this.lastDrawerTab)
         if (prevEl) this.drawerScrollTops[this.lastDrawerTab] = prevEl.scrollTop
 
         this.lastDrawerTab = tabName
+        if (updateHash && $('#toc-drawer')?.classList.contains('show')) {
+            this.setHashPanel(tabName)
+        }
         document.querySelectorAll('.drawer-tab').forEach(btn => {
             const active = btn.dataset.tab === tabName
             btn.classList.toggle('active', active)
@@ -3322,12 +3380,14 @@ class FoliatePWA {
         }
     }
 
-    openDrawer(tab = null) {
+    openDrawer(tab = null, { updateHash = true } = {}) {
         this.drawerOpenedAt = Date.now()
-        this.switchDrawerTab(tab || this.lastDrawerTab || 'toc')
+        const targetTab = tab || this.lastDrawerTab || 'toc'
+        this.switchDrawerTab(targetTab, { updateHash: false })
         $('#overlay').classList.remove('transparent')
         $('#overlay').classList.add('show')
         $('#toc-drawer').classList.add('show')
+        if (updateHash) this.setHashPanel(targetTab)
         requestAnimationFrame(() => this.updateDrawerHeaderClamp())
     }
 
@@ -3366,7 +3426,7 @@ class FoliatePWA {
         this.updateZonePreviews(null)
     }
 
-    openSheet() {
+    openSheet({ updateHash = true } = {}) {
         this.unfocusSetting()
         const maxPosInput = $('#max-pos-history')
         if (maxPosInput && document.activeElement !== maxPosInput) {
@@ -3375,9 +3435,16 @@ class FoliatePWA {
         this.updateStorageStatusUI()
         $('#overlay').classList.add('transparent', 'show')
         $('#settings-sheet').classList.add('show')
+        if (updateHash) this.setHashPanel('settings')
     }
 
-    closeModals() {
+    openAboutDialog({ updateHash = true } = {}) {
+        const dialog = $('#about-dialog')
+        if (!dialog.open) dialog.showModal()
+        if (updateHash) this.setHashPanel('about')
+    }
+
+    closeModals({ updateHash = true } = {}) {
         this.drawerOpenedByHover = false
         const activeEl = this.getDrawerScrollEl(this.lastDrawerTab)
         if (activeEl) this.drawerScrollTops[this.lastDrawerTab] = activeEl.scrollTop
@@ -3385,6 +3452,9 @@ class FoliatePWA {
         $('#overlay').classList.remove('show', 'transparent')
         $('#toc-drawer').classList.remove('show')
         $('#settings-sheet').classList.remove('show')
+        if (updateHash && ['toc', 'bookmarks', 'positions', 'search', 'settings'].includes(this.parseHash().panel)) {
+            this.setHashPanel(null)
+        }
     }
 
     async closeReader({ updateHash = true } = {}) {
@@ -3652,10 +3722,11 @@ class FoliatePWA {
         })
     }
 
-    openSyncDialog() {
+    openSyncDialog({ updateHash = true } = {}) {
         const dialog = $('#sync-dialog')
         this.renderSyncDialog()
         if (!dialog.open) dialog.showModal()
+        if (updateHash) this.setHashPanel('sync')
     }
 
     closeSyncDialog() {
@@ -3666,6 +3737,7 @@ class FoliatePWA {
         this.stopScannerUI()
         this.stopHostPairingUI()
         $('#sync-join-panel').classList.add('hidden')
+        if (this.parseHash().panel === 'sync') this.setHashPanel(null)
     }
 
     async updateSyncHeaderVisibility(status = null) {

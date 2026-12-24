@@ -1,6 +1,6 @@
 # Reader
 
-An offline-first e-book reader Progressive Web App (PWA) powered by [`foliate-js`](https://github.com/johnfactotum/foliate-js), built with vanilla HTML, CSS, and ES modules (no build step required).
+An offline-first e-book reader Progressive Web App (PWA) powered by [`foliate-js`](https://github.com/johnfactotum/foliate-js) and [`iroh`](https://iroh.computer), built with vanilla HTML, CSS, and ES modules (no build step required).
 
 ## Features
 
@@ -58,7 +58,7 @@ Optional global flags:
 
 ## Credits
 
-Powered by [`foliate-js`](https://github.com/johnfactotum/foliate-js).
+Powered by [`foliate-js`](https://github.com/johnfactotum/foliate-js) and [`iroh`](https://iroh.computer).
 
 ## License
 
