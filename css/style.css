@@ -2032,7 +2032,7 @@ foliate-view {
 }
 
 .positions-timeline {
-    padding: 6px 10px 12px;
+    padding: 12px 10px;
     margin-bottom: 8px;
     border-radius: 8px;
     background: var(--surface);

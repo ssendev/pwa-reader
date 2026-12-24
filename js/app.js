@@ -3841,22 +3841,59 @@ class FoliatePWA {
                 if (span > 1e-7) {
                     const timeline = document.createElement('div')
                     timeline.className = 'positions-timeline'
-                    timeline.innerHTML = `
-                        <div class="positions-timeline-labels">
-                            <span>Earlier</span>
-                            <span>Further</span>
-                        </div>
-                        <div class="positions-timeline-track"></div>
-                    `
+                    timeline.innerHTML = `<div class="positions-timeline-track"></div>`
                     const track = timeline.querySelector('.positions-timeline-track')
-                    for (const st of states) {
-                        const pct = ((st.fraction || 0) - minFrac) / span * 100
+                    const COLLISION_PCT = 6
+                    const STAGGER_STEP_PX = 9
+                    const items = states
+                        .map(st => ({ st, pct: ((st.fraction || 0) - minFrac) / span * 100 }))
+                        .sort((a, b) => a.pct - b.pct)
+
+                    // Group horizontally overlapping dots into clusters and stagger vertically
+                    const clusters = []
+                    for (const item of items) {
+                        const lastCluster = clusters[clusters.length - 1]
+                        if (lastCluster && item.pct - lastCluster[lastCluster.length - 1].pct < COLLISION_PCT) {
+                            lastCluster.push(item)
+                        } else {
+                            clusters.push([item])
+                        }
+                    }
+
+                    let maxClusterSlots = 1
+                    for (const cluster of clusters) {
+                        const slotEnds = []
+                        for (const item of cluster) {
+                            let slot = slotEnds.findIndex(endPct => item.pct - endPct >= COLLISION_PCT)
+                            if (slot === -1) {
+                                slot = slotEnds.length
+                                slotEnds.push(item.pct)
+                            } else {
+                                slotEnds[slot] = item.pct
+                            }
+                            item.slot = slot
+                        }
+                        const slotCount = slotEnds.length
+                        if (slotCount > maxClusterSlots) maxClusterSlots = slotCount
+                        for (const item of cluster) {
+                            item.offsetY = (item.slot - (slotCount - 1) / 2) * STAGGER_STEP_PX
+                        }
+                    }
+
+                    if (maxClusterSlots > 1) {
+                        const pad = 12 + Math.ceil(((maxClusterSlots - 1) / 2) * STAGGER_STEP_PX)
+                        timeline.style.paddingTop = `${pad}px`
+                        timeline.style.paddingBottom = `${pad}px`
+                    }
+
+                    for (const { st, pct, offsetY } of items) {
                         const color = colorMap.get(st.deviceId) || DEVICE_POSITION_COLORS[0]
                         const isMe = st.deviceId === myId
                         const delta = isMe ? 'Here' : (deltaMap.get(st.deviceId) || 'Same spot')
                         const dot = document.createElement('span')
                         dot.className = `positions-timeline-dot${isMe ? ' is-me' : ''}`
                         dot.style.left = `${pct}%`
+                        if (offsetY) dot.style.top = `calc(50% + ${offsetY}px)`
                         dot.style.backgroundColor = color
                         dot.style.color = color
                         dot.title = `${st.deviceName || 'Device'} (${delta})`
