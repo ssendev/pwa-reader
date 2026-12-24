@@ -801,7 +801,7 @@ class FoliatePWA {
                 }
             }, 0)
         } else {
-            const ms = duration ?? (actionLabel ? 7000 : 2600)
+            const ms = duration ?? (actionLabel ? 9000 : 4500)
             this._toastTimer = setTimeout(() => {
                 this.dismissToast()
             }, ms)
@@ -4590,7 +4590,7 @@ class FoliatePWA {
             const msg = `Download failed: ${err?.message || err}`
             progText.textContent = msg
             const wasOpenForBook = dialog.open && this.downloadBookTarget?.contentHash === book.contentHash
-            if (!wasOpenForBook) this.showToast(msg)
+            if (!wasOpenForBook) this.showToast(msg, { dismissOnClick: true })
         } finally {
             dialog.removeEventListener('click', onBackdropClick)
         }
