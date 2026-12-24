@@ -195,6 +195,16 @@ export function parsePairingCode(raw) {
     }
 }
 
+function isDefaultN0Relay(url) {
+    try {
+        const host = new URL(url).hostname.toLowerCase()
+        return host === 'iroh.network' || host.endsWith('.iroh.network')
+            || host === 'n0.computer' || host.endsWith('.n0.computer')
+    } catch {
+        return false
+    }
+}
+
 function bytesToDataUrl(bytes, mimeType) {
     return new Promise((resolve, reject) => {
         const blob = new Blob([bytes], { type: mimeType || 'image/jpeg' })
@@ -979,6 +989,20 @@ export class SyncManager {
 
     async pairWithCode(rawCode) {
         const ticket = parsePairingCode(rawCode)
+
+        // If the pairing code carries a custom (non-n0) relay URL and this device
+        // doesn't have a custom relay configured yet, adopt it BEFORE starting the
+        // node so the new device never contacts n0 and never needs manual setup.
+        const ticketRelay = (ticket.relayUrl || '').trim()
+        if (ticketRelay && !(this.settings.relayUrl || '').trim() && !isDefaultN0Relay(ticketRelay)) {
+            this.settings = { ...this.settings, relayUrl: ticketRelay }
+            await saveSyncSettings(this.settings)
+            if (this.node) {
+                await this.stop()
+            }
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        }
+
         if (!this.settings.enabled) {
             await this.setEnabled(true)
         } else if (!this.node) {

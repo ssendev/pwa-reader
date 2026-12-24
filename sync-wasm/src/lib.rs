@@ -308,13 +308,16 @@ fn register_connection(state: Rc<RefCell<SharedState>>, conn: Connection) {
 pub struct SyncNode {
     endpoint: Endpoint,
     state: Rc<RefCell<SharedState>>,
+    custom_relay: Option<RelayUrl>,
 }
 
 #[wasm_bindgen]
 impl SyncNode {
     /// Create and bind an Iroh Endpoint in the browser.
     /// `secret_key_bytes` must be a 32-byte Uint8Array (persisted in IndexedDB).
-    /// `custom_relay_url` is optional; if empty/null, n0's default relays are used.
+    /// `custom_relay_url` is optional; if empty/null, n0's default relays and
+    /// discovery are used. If set, n0 discovery is disabled and only the custom
+    /// relay is used.
     pub async fn create(
         secret_key_bytes: Uint8Array,
         custom_relay_url: Option<String>,
@@ -325,18 +328,22 @@ impl SyncNode {
             .map_err(|_| js_err("secret_key_bytes must be exactly 32 bytes"))?;
         let secret_key = SecretKey::from_bytes(&key_arr);
 
-        let mut builder = Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec()]);
+        let custom_relay = match custom_relay_url.as_deref().map(str::trim) {
+            Some(trimmed) if !trimmed.is_empty() => Some(
+                RelayUrl::from_str(trimmed)
+                    .map_err(|e| js_err(format!("invalid relay URL: {e}")))?,
+            ),
+            _ => None,
+        };
 
-        if let Some(url_str) = custom_relay_url {
-            let trimmed = url_str.trim();
-            if !trimmed.is_empty() {
-                let relay_url = RelayUrl::from_str(trimmed)
-                    .map_err(|e| js_err(format!("invalid relay URL: {e}")))?;
-                builder = builder.relay_mode(RelayMode::Custom(RelayMap::from(relay_url)));
-            }
+        let builder = if let Some(ref relay_url) = custom_relay {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::from(relay_url.clone())))
+        } else {
+            Endpoint::builder(presets::N0)
         }
+        .secret_key(secret_key)
+        .alpns(vec![ALPN.to_vec()]);
 
         let endpoint = builder
             .bind()
@@ -363,7 +370,11 @@ impl SyncNode {
             }
         });
 
-        Ok(SyncNode { endpoint, state })
+        Ok(SyncNode {
+            endpoint,
+            state,
+            custom_relay,
+        })
     }
 
     pub fn endpoint_id(&self) -> String {
@@ -533,7 +544,9 @@ impl SyncNode {
         }
 
         let mut addr = EndpointAddr::new(peer_id);
-        if let Some(r) = relay_url_str {
+        if let Some(ref custom_relay) = self.custom_relay {
+            addr = addr.with_relay_url(custom_relay.clone());
+        } else if let Some(r) = relay_url_str {
             let trimmed = r.trim();
             if !trimmed.is_empty() {
                 if let Ok(relay_url) = RelayUrl::from_str(trimmed) {

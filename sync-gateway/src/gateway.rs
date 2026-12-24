@@ -57,24 +57,29 @@ pub struct Gateway {
     downloading_books: Mutex<HashSet<String>>,
     active_pairing: Mutex<Option<PairingSession>>,
     custom_relay_url: Option<String>,
+    custom_relay: Option<RelayUrl>,
 }
 
 impl Gateway {
     pub async fn start(store: Store, custom_relay_url: Option<String>) -> Result<Arc<Self>> {
         let secret_key = store.load_or_create_secret_key()?;
 
-        let mut builder = Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec()]);
+        let custom_relay = match custom_relay_url.as_deref().map(str::trim) {
+            Some(trimmed) if !trimmed.is_empty() => Some(
+                RelayUrl::from_str(trimmed)
+                    .with_context(|| format!("Invalid relay URL: {trimmed}"))?,
+            ),
+            _ => None,
+        };
 
-        if let Some(ref url_str) = custom_relay_url {
-            let trimmed = url_str.trim();
-            if !trimmed.is_empty() {
-                let relay_url = RelayUrl::from_str(trimmed)
-                    .with_context(|| format!("Invalid relay URL: {trimmed}"))?;
-                builder = builder.relay_mode(RelayMode::Custom(RelayMap::from(relay_url)));
-            }
+        let builder = if let Some(ref relay_url) = custom_relay {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::from(relay_url.clone())))
+        } else {
+            Endpoint::builder(presets::N0)
         }
+        .secret_key(secret_key)
+        .alpns(vec![ALPN.to_vec()]);
 
         let endpoint = builder.bind().await.context("Failed to bind Iroh endpoint")?;
         let endpoint_id = endpoint.id().to_string();
@@ -89,6 +94,7 @@ impl Gateway {
             downloading_books: Mutex::new(HashSet::new()),
             active_pairing: Mutex::new(None),
             custom_relay_url,
+            custom_relay,
         });
 
         // Wait up to 10s for relay connection
@@ -382,7 +388,9 @@ impl Gateway {
         }
 
         let mut addr = EndpointAddr::new(peer_id);
-        if let Some(r) = relay_url_str {
+        if let Some(ref custom_relay) = self.custom_relay {
+            addr = addr.with_relay_url(custom_relay.clone());
+        } else if let Some(r) = relay_url_str {
             let trimmed = r.trim();
             if !trimmed.is_empty() {
                 if let Ok(relay_url) = RelayUrl::from_str(trimmed) {

@@ -190,7 +190,9 @@ export class SyncNode {
     /**
      * Create and bind an Iroh Endpoint in the browser.
      * `secret_key_bytes` must be a 32-byte Uint8Array (persisted in IndexedDB).
-     * `custom_relay_url` is optional; if empty/null, n0's default relays are used.
+     * `custom_relay_url` is optional; if empty/null, n0's default relays and
+     * discovery are used. If set, n0 discovery is disabled and only the custom
+     * relay is used.
      * @param {Uint8Array} secret_key_bytes
      * @param {string | null} [custom_relay_url]
      * @returns {Promise<SyncNode>}
