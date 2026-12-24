@@ -1705,6 +1705,12 @@ class FoliatePWA {
             if (this.currentBookId) this.closeReader()
             await this.renderLibrary()
         })
+        $('#settings-show-deleted-btn')?.addEventListener('click', async () => {
+            this.showDeletedBooks = true
+            this.closeModals()
+            if (this.currentBookId) this.closeReader()
+            await this.renderLibrary()
+        })
         $('#hide-deleted-btn')?.addEventListener('click', async () => {
             this.showDeletedBooks = false
             await this.renderLibrary()
