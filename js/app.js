@@ -2873,8 +2873,9 @@ class FoliatePWA {
         view.renderer.setStyles?.(getReaderCSS(this.settings))
 
         // Restore last reading position or start at beginning
-        if (record.lastCfi) {
-            await view.init({ lastLocation: record.lastCfi })
+        const initLocation = record.lastTopLineCfi || record.lastCfi
+        if (initLocation) {
+            await view.init({ lastLocation: initLocation })
         } else {
             await view.init({})
         }

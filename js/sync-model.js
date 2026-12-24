@@ -471,6 +471,7 @@ export function buildLocalNavigationUpdate(book, allPositionsForBook, {
 
     const bookPatch = {
         lastCfi: cfi,
+        lastTopLineCfi: topLineCfi || null,
         progressFraction: fraction,
         lastChapter: chapter,
         locationLabel,
@@ -533,6 +534,7 @@ export function reconcileBookActivePosition(book, allPositionsForBook, {
 
         const bookPatch = {
             lastCfi: best.cfi,
+            lastTopLineCfi: best.topLineCfi || null,
             progressFraction: best.fraction || 0,
             lastChapter: best.chapter || '',
             locationLabel: best.locationLabel || '',
