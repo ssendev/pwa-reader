@@ -762,9 +762,14 @@
                     <input type="url" id="sync-relay-url" class="custom-name-input sync-mono" placeholder="Default (n0 relays)">
                     <button id="sync-relay-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
-                <label class="sync-field-label" for="sync-stun-servers">Custom STUN Servers (optional, comma-separated, or "none")</label>
+                <label class="sync-field-label" for="sync-shared-stun-servers">Shared STUN Servers (synced across devices, or "none")</label>
                 <div class="sync-code-row">
-                    <input type="text" id="sync-stun-servers" class="custom-name-input sync-mono" placeholder="Default (Google + Cloudflare)">
+                    <input type="text" id="sync-shared-stun-servers" class="custom-name-input sync-mono" placeholder="Default (Google + Cloudflare)">
+                    <button id="sync-shared-stun-save-btn" class="btn-small btn-secondary">Apply</button>
+                </div>
+                <label class="sync-field-label" for="sync-stun-servers">Local STUN Override (this device only, optional)</label>
+                <div class="sync-code-row">
+                    <input type="text" id="sync-stun-servers" class="custom-name-input sync-mono" placeholder="Use shared setting — or enter URL / &quot;none&quot;">
                     <button id="sync-stun-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
                 <div id="sync-endpoint-info" class="sync-endpoint-info"></div>

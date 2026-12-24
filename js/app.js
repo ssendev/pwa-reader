@@ -3715,14 +3715,26 @@ class FoliatePWA {
             this.renderSyncDialog()
         })
 
+        $('#sync-shared-stun-save-btn')?.addEventListener('click', async () => {
+            const stunServers = $('#sync-shared-stun-servers').value.trim()
+            await this.sync.setSharedStunServers(stunServers)
+            const msg = !stunServers
+                ? 'Shared STUN reset to default'
+                : stunServers.toLowerCase() === 'none'
+                    ? 'Shared STUN disabled'
+                    : 'Shared STUN servers saved & synced'
+            this.showToast(msg)
+            this.renderSyncDialog()
+        })
+
         $('#sync-stun-save-btn').addEventListener('click', async () => {
             const stunServers = $('#sync-stun-servers').value.trim()
             await this.sync.updateConfig({ stunServers })
             const msg = !stunServers
-                ? 'Reset to default STUN servers'
+                ? 'Local STUN override cleared'
                 : stunServers.toLowerCase() === 'none'
-                    ? 'STUN servers disabled'
-                    : 'Custom STUN servers applied'
+                    ? 'Local STUN disabled'
+                    : 'Local STUN override applied'
             this.showToast(msg)
             this.renderSyncDialog()
         })
@@ -3917,6 +3929,10 @@ class FoliatePWA {
         const relayInput = $('#sync-relay-url')
         if (document.activeElement !== relayInput) {
             relayInput.value = this.sync.settings?.relayUrl || ''
+        }
+        const sharedStunInput = $('#sync-shared-stun-servers')
+        if (sharedStunInput && document.activeElement !== sharedStunInput) {
+            sharedStunInput.value = this.sync.sharedStunServers || ''
         }
         const stunInput = $('#sync-stun-servers')
         if (stunInput && document.activeElement !== stunInput) {

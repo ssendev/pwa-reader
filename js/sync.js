@@ -42,6 +42,7 @@ import {
 } from './db.js'
 import {
     PROTOCOL_VERSION,
+    SHARED_SYNC_CONFIG_ID,
     sha256Hex,
     hlcCompare,
     hlcTick,
@@ -271,6 +272,7 @@ export async function compressCoverForSync(coverDataUrl) {
 
 export class SyncManager {
     settings = null
+    sharedStunServers = ''
     _selfDevice = null
     node = null
     status = 'disabled' // disabled | starting | online | offline | error | paused-mobile
@@ -303,6 +305,10 @@ export class SyncManager {
 
     async init() {
         this.settings = await getSyncSettings()
+        const sharedCfg = await getDeviceSettingsRecord(SHARED_SYNC_CONFIG_ID).catch(() => null)
+        this.sharedStunServers = typeof sharedCfg?.settings?.stunServers === 'string'
+            ? sharedCfg.settings.stunServers.trim()
+            : ''
         let dirty = false
         if (!this.settings.deviceName) {
             this.settings.deviceName = guessDefaultDeviceName()
@@ -1501,8 +1507,29 @@ export class SyncManager {
         })
     }
 
+    async setSharedStunServers(stunServers) {
+        const value = String(stunServers || '').trim()
+        const existing = await getDeviceSettingsRecord(SHARED_SYNC_CONFIG_ID).catch(() => null)
+        const rec = {
+            deviceId: SHARED_SYNC_CONFIG_ID,
+            settings: { ...(existing?.settings || {}), stunServers: value },
+            hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
+        }
+        await saveDeviceSettingsRecord(rec)
+        this.sharedStunServers = value
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        this._markUnsynced(`devSettings:${SHARED_SYNC_CONFIG_ID}`)
+        this._pushPatchToOnlinePeers(
+            { deviceSettings: [serializeDeviceSettingsForSync(rec)] },
+            `devSettings:${SHARED_SYNC_CONFIG_ID}`,
+        ).catch(() => {})
+        return rec
+    }
+
     getIceServers() {
-        const raw = (this.settings.stunServers || '').trim()
+        // Local override takes precedence over the synced shared STUN setting
+        const localRaw = (this.settings.stunServers || '').trim()
+        const raw = localRaw || (this.sharedStunServers || '').trim()
         if (!raw) {
             return [
                 { urls: 'stun:stun.l.google.com:19302' },
@@ -2150,14 +2177,24 @@ export class SyncManager {
             }
         }
 
-        // 7. Per-Device Reader Settings (stored silently; never auto-applied!)
+        // 7. Per-Device Reader Settings (and shared __group__ sync config)
+        let sharedCfgChanged = false
         for (const remoteDs of Array.isArray(patch.deviceSettings) ? patch.deviceSettings : []) {
             if (!remoteDs?.deviceId) continue
             const localDs = await getDeviceSettingsRecord(remoteDs.deviceId)
             const { record, changed } = mergeDeviceSettingsRecord(localDs, remoteDs)
             if (changed && record) {
                 await saveDeviceSettingsRecord(record)
+                if (record.deviceId === SHARED_SYNC_CONFIG_ID) {
+                    this.sharedStunServers = typeof record.settings?.stunServers === 'string'
+                        ? record.settings.stunServers.trim()
+                        : ''
+                    sharedCfgChanged = true
+                }
             }
+        }
+        if (sharedCfgChanged) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         }
 
         // Follow-up pushes & callbacks

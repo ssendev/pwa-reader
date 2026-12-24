@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: u32 = 2;
+pub const SHARED_SYNC_CONFIG_ID: &str = "__group__";
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {

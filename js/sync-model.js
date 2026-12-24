@@ -5,6 +5,7 @@
  */
 
 export const PROTOCOL_VERSION = 2
+export const SHARED_SYNC_CONFIG_ID = '__group__'
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()

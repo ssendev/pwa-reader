@@ -1038,7 +1038,27 @@ impl Gateway {
             (meta, bytes[offset..].to_vec())
         };
 
-        match crate::webrtc_transfer::serve_book_over_webrtc(offer_sdp.to_string(), slice_bytes).await {
+        let shared_stun = {
+            let store = self.store.lock().await;
+            store
+                .state()
+                .device_settings
+                .get(crate::model::SHARED_SYNC_CONFIG_ID)
+                .and_then(|rec| {
+                    rec.settings
+                        .get("stunServers")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                })
+        };
+
+        match crate::webrtc_transfer::serve_book_over_webrtc(
+            offer_sdp.to_string(),
+            slice_bytes,
+            shared_stun.as_deref(),
+        )
+        .await
+        {
             Ok(answer_sdp) => {
                 let (hash, file_name, file_size, offset, mime_type) = meta_base;
                 Self::reply(

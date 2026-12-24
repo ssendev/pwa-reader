@@ -16,16 +16,44 @@ const CHUNK_SIZE: usize = 64 * 1024;
 const HIGH_WATER: usize = 512 * 1024;
 const LOW_WATER: usize = 256 * 1024;
 
-pub async fn serve_book_over_webrtc(offer_sdp: String, data: Vec<u8>) -> Result<String> {
-    let api = APIBuilder::new().build();
-    let config = RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
+fn build_ice_servers(stun_servers: Option<&str>) -> Vec<RTCIceServer> {
+    let raw = stun_servers.unwrap_or("").trim();
+    if raw.is_empty() {
+        return vec![RTCIceServer {
             urls: vec![
                 "stun:stun.l.google.com:19302".to_owned(),
                 "stun:stun.cloudflare.com:3478".to_owned(),
             ],
             ..Default::default()
-        }],
+        }];
+    }
+    if raw.eq_ignore_ascii_case("none") {
+        return vec![];
+    }
+    let urls: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() {
+        vec![]
+    } else {
+        vec![RTCIceServer {
+            urls,
+            ..Default::default()
+        }]
+    }
+}
+
+pub async fn serve_book_over_webrtc(
+    offer_sdp: String,
+    data: Vec<u8>,
+    stun_servers: Option<&str>,
+) -> Result<String> {
+    let api = APIBuilder::new().build();
+    let config = RTCConfiguration {
+        ice_servers: build_ice_servers(stun_servers),
         ..Default::default()
     };
 
