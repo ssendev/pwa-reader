@@ -20,7 +20,8 @@ use crate::model::{
     CollectionHashes, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes, SyncPatch,
     ThemeRecord, WireBookMeta, WireDevice, can_purge_deleted_book, compute_state_hashes,
     constant_time_eq, encode_pairing_code, hlc_compare, merge_bookmark_record,
-    merge_device_record, merge_device_settings_record, merge_font_record, merge_position_record,
+    merge_device_record, merge_device_settings_record, merge_font_record, merge_group_config,
+    merge_position_record,
     merge_remote_book_meta, merge_theme_record, now_ms, parse_pairing_code, sha256_hex,
 };
 use crate::storage::Store;
@@ -464,6 +465,7 @@ impl Gateway {
             &s.themes,
             &s.fonts,
             &s.device_settings,
+            s.group_config.as_ref(),
         )
     }
 
@@ -788,6 +790,9 @@ impl Gateway {
                 .get("fonts")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default(),
+            group_config: msg
+                .get("groupConfig")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
             ..Default::default()
         };
         if !incoming_small.is_empty() {
@@ -811,6 +816,9 @@ impl Gateway {
             }
             if msg.get("fonts").is_some() {
                 reply_patch.fonts = state.fonts.values().cloned().collect();
+            }
+            if msg.get("groupConfig").is_some() {
+                reply_patch.group_config = state.group_config.clone();
             }
 
             if let Some(peer_settings_hlcs) = msg
@@ -1042,14 +1050,9 @@ impl Gateway {
             let store = self.store.lock().await;
             store
                 .state()
-                .device_settings
-                .get(crate::model::SHARED_SYNC_CONFIG_ID)
-                .and_then(|rec| {
-                    rec.settings
-                        .get("stunServers")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                })
+                .group_config
+                .as_ref()
+                .map(|gc| gc.stun_servers.clone())
         };
 
         match crate::webrtc_transfer::serve_book_over_webrtc(
@@ -1237,6 +1240,13 @@ impl Gateway {
             {
                 let fo: Vec<&FontRecord> = s.fonts.values().collect();
                 req["fonts"] = serde_json::to_value(fo)?;
+            }
+            if peer_hashes
+                .as_ref()
+                .map(|ph| ph.group_config != state_hashes.hashes.group_config)
+                .unwrap_or(true)
+            {
+                req["groupConfig"] = serde_json::to_value(&s.group_config)?;
             }
             if peer_hashes
                 .as_ref()
@@ -1514,6 +1524,17 @@ impl Gateway {
                         .state_mut()
                         .device_settings
                         .insert(merged.device_id.clone(), merged);
+                    state_dirty = true;
+                }
+            }
+
+            // 8. Group Sync Config (e.g. shared STUN servers)
+            if let Some(ref remote_gc) = patch.group_config {
+                let local = store.state().group_config.as_ref();
+                let (merged, changed) = merge_group_config(local, remote_gc);
+                if changed {
+                    forward_patch.group_config = Some(merged.clone());
+                    store.state_mut().group_config = Some(merged);
                     state_dirty = true;
                 }
             }

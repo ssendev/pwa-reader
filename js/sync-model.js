@@ -5,7 +5,6 @@
  */
 
 export const PROTOCOL_VERSION = 2
-export const SHARED_SYNC_CONFIG_ID = '__group__'
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()
@@ -761,6 +760,35 @@ export function deviceSettingsCanonicalStr(s) {
 }
 
 // -----------------------------------------------------------------------------
+// Entity 8: Group Sync Config (synced across all devices in the group)
+// -----------------------------------------------------------------------------
+
+export function mergeGroupConfig(local, remote) {
+    if (!remote?.hlc) return { record: local || null, changed: false }
+    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+        return {
+            record: {
+                stunServers: typeof remote.stunServers === 'string' ? remote.stunServers.trim() : '',
+                hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
+            },
+            changed: true,
+        }
+    }
+    return { record: local, changed: false }
+}
+
+export function serializeGroupConfigForSync(gc) {
+    return {
+        stunServers: typeof gc?.stunServers === 'string' ? gc.stunServers.trim() : '',
+        hlc: gc?.hlc || { wall: 0, counter: 0, node: '' },
+    }
+}
+
+export function groupConfigCanonicalStr(gc) {
+    return gc?.hlc ? hlcStr(gc.hlc) : ''
+}
+
+// -----------------------------------------------------------------------------
 // Deterministic Collection & Root Hashes (Identical in JS and Rust)
 // -----------------------------------------------------------------------------
 
@@ -772,6 +800,7 @@ export async function computeStateHashes({
     themes = [],
     fonts = [],
     deviceSettings = [],
+    groupConfig = null,
 }) {
     const devicesHash = await shortHash(
         devices.map(deviceCanonicalStr).sort(cmpStr).join('\n'),
@@ -827,9 +856,10 @@ export async function computeStateHashes({
     const settingsHash = await shortHash(
         deviceSettings.map(deviceSettingsCanonicalStr).sort(cmpStr).join('\n'),
     )
+    const groupConfigHash = await shortHash(groupConfigCanonicalStr(groupConfig))
 
     const rootHash = await shortHash(
-        `${devicesHash}|${booksHash}|${themesHash}|${fontsHash}|${settingsHash}`,
+        `${devicesHash}|${booksHash}|${themesHash}|${fontsHash}|${settingsHash}|${groupConfigHash}`,
     )
 
     return {
@@ -840,6 +870,7 @@ export async function computeStateHashes({
             themes: themesHash,
             fonts: fontsHash,
             settings: settingsHash,
+            groupConfig: groupConfigHash,
         },
         perBookHashes,
     }

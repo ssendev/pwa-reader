@@ -39,10 +39,11 @@ import {
     saveSettings,
     getSyncSettings,
     saveSyncSettings,
+    getGroupConfig,
+    saveGroupConfig,
 } from './db.js'
 import {
     PROTOCOL_VERSION,
-    SHARED_SYNC_CONFIG_ID,
     sha256Hex,
     hlcCompare,
     hlcTick,
@@ -67,6 +68,8 @@ import {
     extractSyncableReaderSettings,
     mergeDeviceSettingsRecord,
     serializeDeviceSettingsForSync,
+    mergeGroupConfig,
+    serializeGroupConfigForSync,
     computeStateHashes,
 } from './sync-model.js'
 
@@ -305,9 +308,9 @@ export class SyncManager {
 
     async init() {
         this.settings = await getSyncSettings()
-        const sharedCfg = await getDeviceSettingsRecord(SHARED_SYNC_CONFIG_ID).catch(() => null)
-        this.sharedStunServers = typeof sharedCfg?.settings?.stunServers === 'string'
-            ? sharedCfg.settings.stunServers.trim()
+        const sharedCfg = await getGroupConfig().catch(() => null)
+        this.sharedStunServers = typeof sharedCfg?.stunServers === 'string'
+            ? sharedCfg.stunServers.trim()
             : ''
         let dirty = false
         if (!this.settings.deviceName) {
@@ -1297,7 +1300,7 @@ export class SyncManager {
     }
 
     async _loadFullSyncSnapshot() {
-        const [devices, books, positions, bookmarks, themes, fonts, deviceSettings] = await Promise.all([
+        const [devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig] = await Promise.all([
             getAllDeviceRecords(),
             getAllBookRecords(),
             getAllPositions(),
@@ -1305,11 +1308,12 @@ export class SyncManager {
             getAllThemeRecords(),
             getAllFontRecords(),
             getAllDeviceSettings(),
+            getGroupConfig(),
         ])
         const hashes = await computeStateHashes({
-            devices, books, positions, bookmarks, themes, fonts, deviceSettings,
+            devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig,
         })
-        return { devices, books, positions, bookmarks, themes, fonts, deviceSettings, ...hashes }
+        return { devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig, ...hashes }
     }
 
     async _handleSyncHello(peerId, msg, responder) {
@@ -1338,8 +1342,9 @@ export class SyncManager {
             devices: Array.isArray(msg.devices) ? msg.devices : [],
             themes: Array.isArray(msg.themes) ? msg.themes : [],
             fonts: Array.isArray(msg.fonts) ? msg.fonts : [],
+            ...(msg.groupConfig && typeof msg.groupConfig === 'object' ? { groupConfig: msg.groupConfig } : {}),
         }
-        if (incomingSmallPatch.devices.length || incomingSmallPatch.themes.length || incomingSmallPatch.fonts.length) {
+        if (incomingSmallPatch.devices.length || incomingSmallPatch.themes.length || incomingSmallPatch.fonts.length || incomingSmallPatch.groupConfig) {
             await this._applyIncomingPatch(peerId, incomingSmallPatch)
         }
 
@@ -1356,6 +1361,9 @@ export class SyncManager {
         }
         if (Array.isArray(msg.fonts)) {
             replyPatch.fonts = snap.fonts.map(serializeFontForSync)
+        }
+        if ('groupConfig' in msg && snap.groupConfig) {
+            replyPatch.groupConfig = serializeGroupConfigForSync(snap.groupConfig)
         }
 
         // Compare per-device settings HLCs
@@ -1509,19 +1517,18 @@ export class SyncManager {
 
     async setSharedStunServers(stunServers) {
         const value = String(stunServers || '').trim()
-        const existing = await getDeviceSettingsRecord(SHARED_SYNC_CONFIG_ID).catch(() => null)
+        const existing = await getGroupConfig().catch(() => null)
         const rec = {
-            deviceId: SHARED_SYNC_CONFIG_ID,
-            settings: { ...(existing?.settings || {}), stunServers: value },
+            stunServers: value,
             hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
         }
-        await saveDeviceSettingsRecord(rec)
+        await saveGroupConfig(rec)
         this.sharedStunServers = value
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._markUnsynced(`devSettings:${SHARED_SYNC_CONFIG_ID}`)
+        this._markUnsynced('groupConfig')
         this._pushPatchToOnlinePeers(
-            { deviceSettings: [serializeDeviceSettingsForSync(rec)] },
-            `devSettings:${SHARED_SYNC_CONFIG_ID}`,
+            { groupConfig: serializeGroupConfigForSync(rec) },
+            'groupConfig',
         ).catch(() => {})
         return rec
     }
@@ -1952,6 +1959,9 @@ export class SyncManager {
             if (snap.hashes.fonts !== ph.fonts) {
                 reconcileReq.fonts = snap.fonts.map(serializeFontForSync)
             }
+            if (snap.hashes.groupConfig !== ph.groupConfig) {
+                reconcileReq.groupConfig = snap.groupConfig ? serializeGroupConfigForSync(snap.groupConfig) : null
+            }
             if (snap.hashes.settings !== ph.settings) {
                 const settingsHlcs = {}
                 for (const s of snap.deviceSettings) settingsHlcs[s.deviceId] = s.hlc
@@ -2177,24 +2187,25 @@ export class SyncManager {
             }
         }
 
-        // 7. Per-Device Reader Settings (and shared __group__ sync config)
-        let sharedCfgChanged = false
+        // 7. Per-Device Reader Settings (stored silently; never auto-applied!)
         for (const remoteDs of Array.isArray(patch.deviceSettings) ? patch.deviceSettings : []) {
             if (!remoteDs?.deviceId) continue
             const localDs = await getDeviceSettingsRecord(remoteDs.deviceId)
             const { record, changed } = mergeDeviceSettingsRecord(localDs, remoteDs)
             if (changed && record) {
                 await saveDeviceSettingsRecord(record)
-                if (record.deviceId === SHARED_SYNC_CONFIG_ID) {
-                    this.sharedStunServers = typeof record.settings?.stunServers === 'string'
-                        ? record.settings.stunServers.trim()
-                        : ''
-                    sharedCfgChanged = true
-                }
             }
         }
-        if (sharedCfgChanged) {
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        // 8. Group Sync Config (e.g. shared STUN servers)
+        if (patch.groupConfig && typeof patch.groupConfig === 'object') {
+            const localGc = await getGroupConfig()
+            const { record, changed } = mergeGroupConfig(localGc, patch.groupConfig)
+            if (changed && record) {
+                await saveGroupConfig(record)
+                this.sharedStunServers = record.stunServers || ''
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            }
         }
 
         // Follow-up pushes & callbacks

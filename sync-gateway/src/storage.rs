@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    BookRecord, BookmarkRecord, DeleteState, DeviceRecord, DeviceSettingsRecord, FontRecord, Hlc,
-    PositionRecord, ThemeRecord, normalize_delete_state, now_ms,
+    BookRecord, BookmarkRecord, DeleteState, DeviceRecord, DeviceSettingsRecord, FontRecord,
+    GroupConfigRecord, Hlc, PositionRecord, ThemeRecord, normalize_delete_state, now_ms,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = 2;
@@ -36,6 +36,8 @@ pub struct GatewayState {
     pub fonts: HashMap<String, FontRecord>,
     #[serde(default)]
     pub device_settings: HashMap<String, DeviceSettingsRecord>,
+    #[serde(default)]
+    pub group_config: Option<GroupConfigRecord>,
 }
 
 pub struct Store {

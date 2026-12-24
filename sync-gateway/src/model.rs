@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: u32 = 2;
-pub const SHARED_SYNC_CONFIG_ID: &str = "__group__";
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {
@@ -906,6 +905,42 @@ pub fn device_settings_canonical_str(s: &DeviceSettingsRecord) -> String {
 }
 
 // -----------------------------------------------------------------------------
+// Entity 8: Group Sync Config (synced across all devices in the group)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupConfigRecord {
+    #[serde(default)]
+    pub stun_servers: String,
+    #[serde(default)]
+    pub hlc: Hlc,
+}
+
+pub fn merge_group_config(
+    local: Option<&GroupConfigRecord>,
+    remote: &GroupConfigRecord,
+) -> (GroupConfigRecord, bool) {
+    if local.is_none()
+        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    {
+        (
+            GroupConfigRecord {
+                stun_servers: remote.stun_servers.trim().to_string(),
+                hlc: remote.hlc.clone(),
+            },
+            true,
+        )
+    } else {
+        (local.unwrap().clone(), false)
+    }
+}
+
+pub fn group_config_canonical_str(gc: Option<&GroupConfigRecord>) -> String {
+    gc.map(|g| hlc_str(Some(&g.hlc))).unwrap_or_default()
+}
+
+// -----------------------------------------------------------------------------
 // Universal SyncPatch Wire Payload & Deterministic State Hashes
 // -----------------------------------------------------------------------------
 
@@ -926,6 +961,8 @@ pub struct SyncPatch {
     pub fonts: Vec<FontRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_settings: Vec<DeviceSettingsRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_config: Option<GroupConfigRecord>,
 }
 
 impl SyncPatch {
@@ -937,6 +974,7 @@ impl SyncPatch {
             && self.themes.is_empty()
             && self.fonts.is_empty()
             && self.device_settings.is_empty()
+            && self.group_config.is_none()
     }
 }
 
@@ -948,6 +986,8 @@ pub struct CollectionHashes {
     pub themes: String,
     pub fonts: String,
     pub settings: String,
+    #[serde(default)]
+    pub group_config: String,
 }
 
 #[derive(Debug, Clone)]
@@ -965,6 +1005,7 @@ pub fn compute_state_hashes(
     themes: &HashMap<String, ThemeRecord>,
     fonts: &HashMap<String, FontRecord>,
     device_settings: &HashMap<String, DeviceSettingsRecord>,
+    group_config: Option<&GroupConfigRecord>,
 ) -> StateHashes {
     let mut dev_lines: Vec<String> = devices.values().map(device_canonical_str).collect();
     dev_lines.sort();
@@ -1030,8 +1071,10 @@ pub fn compute_state_hashes(
     ds_lines.sort();
     let settings_hash = short_hash(&ds_lines.join("\n"));
 
+    let group_config_hash = short_hash(&group_config_canonical_str(group_config));
+
     let root_hash = short_hash(&format!(
-        "{devices_hash}|{books_hash}|{themes_hash}|{fonts_hash}|{settings_hash}"
+        "{devices_hash}|{books_hash}|{themes_hash}|{fonts_hash}|{settings_hash}|{group_config_hash}"
     ));
 
     StateHashes {
@@ -1042,6 +1085,7 @@ pub fn compute_state_hashes(
             themes: themes_hash,
             fonts: fonts_hash,
             settings: settings_hash,
+            group_config: group_config_hash,
         },
         per_book_hashes,
     }
@@ -1160,6 +1204,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            None,
         );
         assert_eq!(h.root_hash.len(), 16);
         assert_eq!(

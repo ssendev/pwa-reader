@@ -705,3 +705,13 @@ export async function saveSyncSettings(syncSettings) {
     return withStore('settings', 'readwrite', store =>
         store.put({ key: 'sync', value: syncSettings }))
 }
+
+export async function getGroupConfig() {
+    const record = await withStore('settings', 'readonly', store => store.get('groupConfig'))
+    return record?.value || null
+}
+
+export async function saveGroupConfig(groupConfig) {
+    return withStore('settings', 'readwrite', store =>
+        store.put({ key: 'groupConfig', value: groupConfig }))
+}
