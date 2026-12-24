@@ -670,18 +670,29 @@ class FoliatePWA {
         }
     }
 
-    showToast(msg, { actionLabel = null, onAction = null, duration = null } = {}) {
+    dismissToast() {
+        const el = $('#toast')
+        el.classList.remove('show', 'has-action')
+        clearTimeout(this._toastTimer)
+        this._toastDismissOnClick = false
+        if (this._toastDismissHandler) {
+            document.removeEventListener('pointerdown', this._toastDismissHandler, true)
+            this._toastDismissHandler = null
+        }
+    }
+
+    showToast(msg, { actionLabel = null, onAction = null, duration = null, dismissOnClick = false } = {}) {
         const el = $('#toast')
         const msgEl = $('#toast-msg')
         const btnEl = $('#toast-action')
+        this.dismissToast()
         msgEl.textContent = msg
         if (actionLabel && onAction) {
             btnEl.textContent = actionLabel
             btnEl.classList.remove('hidden')
             el.classList.add('has-action')
             btnEl.onclick = () => {
-                el.classList.remove('show', 'has-action')
-                clearTimeout(this._toastTimer)
+                this.dismissToast()
                 onAction()
             }
         } else {
@@ -690,11 +701,23 @@ class FoliatePWA {
             el.classList.remove('has-action')
         }
         el.classList.add('show')
-        clearTimeout(this._toastTimer)
-        const ms = duration ?? (actionLabel ? 7000 : 2600)
-        this._toastTimer = setTimeout(() => {
-            el.classList.remove('show', 'has-action')
-        }, ms)
+        if (dismissOnClick) {
+            this._toastDismissOnClick = true
+            this._toastDismissHandler = e => {
+                if (e.target.closest?.('#toast-action')) return
+                this.dismissToast()
+            }
+            setTimeout(() => {
+                if (this._toastDismissOnClick && this._toastDismissHandler) {
+                    document.addEventListener('pointerdown', this._toastDismissHandler, true)
+                }
+            }, 0)
+        } else {
+            const ms = duration ?? (actionLabel ? 7000 : 2600)
+            this._toastTimer = setTimeout(() => {
+                this.dismissToast()
+            }, ms)
+        }
     }
 
     bindEvents() {
@@ -2535,16 +2558,15 @@ class FoliatePWA {
         if (record.activeSource?.type === 'synced' && !record.syncNoticeShownAt) {
             const prevSnap = record.positionHistory?.[0]
             const dev = record.activeSource.deviceName || 'another device'
-            const pctStr = formatSyncPercent(record.progressFraction, record.locationLabel)
             await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
             if (prevSnap?.cfi) {
-                const prevPct = formatSyncPercent(prevSnap.fraction, prevSnap.locationLabel || record.locationLabel)
-                this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
+                this.showToast(`Synced from ${dev}`, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(id, prevSnap),
+                    dismissOnClick: true,
                 })
             } else {
-                this.showToast(`Synced from ${dev} (${pctStr})`)
+                this.showToast(`Synced from ${dev}`, { dismissOnClick: true })
             }
         }
 
@@ -2594,6 +2616,9 @@ class FoliatePWA {
 
     onSectionLoad({ detail: { doc } }) {
         doc.addEventListener('keydown', e => this.handleKeydown(e))
+        doc.addEventListener('pointerdown', () => {
+            if (this._toastDismissOnClick) this.dismissToast()
+        }, { capture: true, passive: true })
 
         // Touch swipe & tap-zone navigation inside the book document
         let touchStartX = 0
@@ -3685,15 +3710,14 @@ class FoliatePWA {
                 this.refreshDevicePositionHighlights(updated)
             }
             const dev = appliedFrom.deviceName || 'another device'
-            const pctStr = formatSyncPercent(appliedFrom.fraction, appliedFrom.locationLabel)
             if (displacedPosition?.cfi) {
-                const prevPct = formatSyncPercent(displacedPosition.fraction, displacedPosition.locationLabel || appliedFrom.locationLabel)
-                this.showToast(`Synced from ${dev} (${pctStr}) · Was ${prevPct}`, {
+                this.showToast(`Synced from ${dev}`, {
                     actionLabel: 'Undo',
                     onAction: () => this.restoreToPosition(bookId, displacedPosition),
+                    dismissOnClick: true,
                 })
             } else {
-                this.showToast(`Synced from ${dev} (${pctStr})`)
+                this.showToast(`Synced from ${dev}`, { dismissOnClick: true })
             }
         }
     }
