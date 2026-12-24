@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long, global = true)]
     relay_url: Option<String>,
 
+    /// Local STUN servers override for WebRTC (comma-separated URLs, or "none")
+    #[arg(long, global = true)]
+    stun_servers: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -117,7 +121,7 @@ async fn main() -> Result<()> {
             print_pair_code,
         }) => {
             let data_dir_display = store.data_dir().display().to_string();
-            let gw = Gateway::start(store, cli.relay_url).await?;
+            let gw = Gateway::start(store, cli.relay_url, cli.stun_servers).await?;
 
             info!("Gateway started (sync protocol v2)");
             info!("  Data dir:    {data_dir_display}");

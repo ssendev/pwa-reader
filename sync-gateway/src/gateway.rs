@@ -59,10 +59,15 @@ pub struct Gateway {
     active_pairing: Mutex<Option<PairingSession>>,
     custom_relay_url: Option<String>,
     custom_relay: Option<RelayUrl>,
+    stun_servers_override: Option<String>,
 }
 
 impl Gateway {
-    pub async fn start(store: Store, custom_relay_url: Option<String>) -> Result<Arc<Self>> {
+    pub async fn start(
+        store: Store,
+        custom_relay_url: Option<String>,
+        stun_servers_override: Option<String>,
+    ) -> Result<Arc<Self>> {
         let secret_key = store.load_or_create_secret_key()?;
 
         let custom_relay = match custom_relay_url.as_deref().map(str::trim) {
@@ -96,6 +101,9 @@ impl Gateway {
             active_pairing: Mutex::new(None),
             custom_relay_url,
             custom_relay,
+            stun_servers_override: stun_servers_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         });
 
         // Wait up to 10s for relay connection
@@ -1046,7 +1054,9 @@ impl Gateway {
             (meta, bytes[offset..].to_vec())
         };
 
-        let shared_stun = {
+        let effective_stun = if let Some(ref local_override) = self.stun_servers_override {
+            Some(local_override.clone())
+        } else {
             let store = self.store.lock().await;
             store
                 .state()
@@ -1058,7 +1068,7 @@ impl Gateway {
         match crate::webrtc_transfer::serve_book_over_webrtc(
             offer_sdp.to_string(),
             slice_bytes,
-            shared_stun.as_deref(),
+            effective_stun.as_deref(),
         )
         .await
         {
