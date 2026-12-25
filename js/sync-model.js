@@ -4,7 +4,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 3
+export const PROTOCOL_VERSION = 4
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()
@@ -770,6 +770,7 @@ export function mergeGroupConfig(local, remote) {
         return {
             record: {
                 stunServers: typeof remote.stunServers === 'string' ? remote.stunServers.trim() : '',
+                gatewayUrl: typeof remote.gatewayUrl === 'string' ? remote.gatewayUrl.trim() : '',
                 hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
             },
             changed: true,
@@ -781,6 +782,7 @@ export function mergeGroupConfig(local, remote) {
 export function serializeGroupConfigForSync(gc) {
     return {
         stunServers: typeof gc?.stunServers === 'string' ? gc.stunServers.trim() : '',
+        gatewayUrl: typeof gc?.gatewayUrl === 'string' ? gc.gatewayUrl.trim() : '',
         hlc: gc?.hlc || { wall: 0, counter: 0, node: '' },
     }
 }

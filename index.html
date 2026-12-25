@@ -782,9 +782,14 @@
                     <input type="url" id="sync-relay-url" class="custom-name-input sync-mono" placeholder="Default (n0 relays)">
                     <button id="sync-relay-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
-                <label class="sync-field-label" for="sync-gateway-url">Gateway Address (for Iroh-less GW Sync)</label>
+                <label class="sync-field-label" for="sync-shared-gateway-url">Shared Gateway Address (synced across devices)</label>
                 <div class="sync-code-row">
-                    <input type="url" id="sync-gateway-url" class="custom-name-input sync-mono" placeholder="wss://gateway.example.com/ws">
+                    <input type="url" id="sync-shared-gateway-url" class="custom-name-input sync-mono" placeholder="wss://gateway.example.com/ws">
+                    <button id="sync-shared-gateway-save-btn" class="btn-small btn-secondary">Apply</button>
+                </div>
+                <label class="sync-field-label" for="sync-gateway-url">Local Gateway Override (this device only, optional)</label>
+                <div class="sync-code-row">
+                    <input type="url" id="sync-gateway-url" class="custom-name-input sync-mono" placeholder="Use shared setting — or enter URL">
                     <button id="sync-gateway-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
                 <label class="sync-field-label" for="sync-shared-stun-servers">Shared STUN Servers (synced across devices, or "none")</label>

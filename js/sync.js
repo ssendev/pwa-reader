@@ -269,6 +269,7 @@ export async function compressCoverForSync(coverDataUrl) {
 export class SyncManager {
     settings = null
     sharedStunServers = ''
+    sharedGatewayUrl = ''
     _selfDevice = null
     node = null
     status = 'disabled' // disabled | starting | online | offline | error | paused-mobile
@@ -304,6 +305,9 @@ export class SyncManager {
         const sharedCfg = await getGroupConfig().catch(() => null)
         this.sharedStunServers = typeof sharedCfg?.stunServers === 'string'
             ? sharedCfg.stunServers.trim()
+            : ''
+        this.sharedGatewayUrl = typeof sharedCfg?.gatewayUrl === 'string'
+            ? sharedCfg.gatewayUrl.trim()
             : ''
         let dirty = false
         if (this.settings.endpointId) {
@@ -404,7 +408,7 @@ export class SyncManager {
     }
 
     get gatewayUrl() {
-        return (this.settings?.gatewayUrl || '').trim()
+        return (this.settings?.gatewayUrl || '').trim() || (this.sharedGatewayUrl || '').trim()
     }
 
     get uploadMode() {
@@ -1723,6 +1727,7 @@ export class SyncManager {
         const existing = await getGroupConfig().catch(() => null)
         const rec = {
             stunServers: value,
+            gatewayUrl: typeof existing?.gatewayUrl === 'string' ? existing.gatewayUrl.trim() : this.sharedGatewayUrl,
             hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
         }
         await saveGroupConfig(rec)
@@ -1733,6 +1738,30 @@ export class SyncManager {
             { groupConfig: serializeGroupConfigForSync(rec) },
             'groupConfig',
         ).catch(() => {})
+        return rec
+    }
+
+    async setSharedGatewayUrl(gatewayUrl) {
+        const value = String(gatewayUrl || '').trim()
+        const existing = await getGroupConfig().catch(() => null)
+        const rec = {
+            stunServers: typeof existing?.stunServers === 'string' ? existing.stunServers.trim() : this.sharedStunServers,
+            gatewayUrl: value,
+            hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
+        }
+        await saveGroupConfig(rec)
+        const prevEffective = this.gatewayUrl
+        this.sharedGatewayUrl = value
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        this._markUnsynced('groupConfig')
+        this._pushPatchToOnlinePeers(
+            { groupConfig: serializeGroupConfigForSync(rec) },
+            'groupConfig',
+        ).catch(() => {})
+        if (this.gwSyncMode !== 'off' && this.gatewayUrl !== prevEffective) {
+            await this.stop()
+            await this._applyNetworkPolicy()
+        }
         return rec
     }
 
@@ -2409,6 +2438,11 @@ export class SyncManager {
             if (changed && record) {
                 await saveGroupConfig(record)
                 this.sharedStunServers = record.stunServers || ''
+                const prevGw = this.sharedGatewayUrl
+                this.sharedGatewayUrl = record.gatewayUrl || ''
+                if (this.gwSyncMode !== 'off' && !(this.settings?.gatewayUrl || '').trim() && this.sharedGatewayUrl !== prevGw) {
+                    this.stop().then(() => this._applyNetworkPolicy()).catch(() => {})
+                }
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             }
         }

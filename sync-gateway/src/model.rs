@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {
@@ -913,6 +913,8 @@ pub struct GroupConfigRecord {
     #[serde(default)]
     pub stun_servers: String,
     #[serde(default)]
+    pub gateway_url: String,
+    #[serde(default)]
     pub hlc: Hlc,
 }
 
@@ -926,6 +928,7 @@ pub fn merge_group_config(
         (
             GroupConfigRecord {
                 stun_servers: remote.stun_servers.trim().to_string(),
+                gateway_url: remote.gateway_url.trim().to_string(),
                 hlc: remote.hlc.clone(),
             },
             true,

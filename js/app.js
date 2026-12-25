@@ -3874,10 +3874,17 @@ class FoliatePWA {
             this.renderSyncDialog()
         })
 
+        $('#sync-shared-gateway-save-btn')?.addEventListener('click', async () => {
+            const gatewayUrl = $('#sync-shared-gateway-url').value.trim()
+            await this.sync.setSharedGatewayUrl(gatewayUrl)
+            this.showToast(gatewayUrl ? 'Shared gateway address saved' : 'Shared gateway address cleared')
+            this.renderSyncDialog()
+        })
+
         $('#sync-gateway-save-btn')?.addEventListener('click', async () => {
             const gatewayUrl = $('#sync-gateway-url').value.trim()
             await this.sync.updateConfig({ gatewayUrl })
-            this.showToast(gatewayUrl ? 'Gateway address saved' : 'Gateway address cleared')
+            this.showToast(gatewayUrl ? 'Local gateway override saved' : 'Using shared gateway address')
             this.renderSyncDialog()
         })
 
@@ -4121,6 +4128,10 @@ class FoliatePWA {
         if (document.activeElement !== relayInput) {
             relayInput.value = this.sync.settings?.relayUrl || ''
         }
+        const sharedGwInput = $('#sync-shared-gateway-url')
+        if (sharedGwInput && document.activeElement !== sharedGwInput) {
+            sharedGwInput.value = this.sync.sharedGatewayUrl || ''
+        }
         const gwInput = $('#sync-gateway-url')
         if (gwInput && document.activeElement !== gwInput) {
             gwInput.value = this.sync.settings?.gatewayUrl || ''
@@ -4281,27 +4292,31 @@ class FoliatePWA {
                 })
             }
 
-            const syncBtn = document.createElement('button')
-            syncBtn.className = 'btn-small btn-secondary'
-            syncBtn.textContent = 'Sync'
-            syncBtn.disabled = !this.sync.isEnabled
-            syncBtn.addEventListener('click', async () => {
-                syncBtn.disabled = true
-                try {
-                    const ok = (this.sync.syncMode === 'manual' || this.sync.gwSyncMode === 'manual')
-                        ? await this.sync.runManualSync(peer.deviceId)
-                        : await this.sync.syncWithPeer(peer.deviceId)
-                    const err = !ok && this.sync.peerErrors?.get(peer.deviceId)
-                    this.showToast(ok
-                        ? `Synced with ${displayName}`
-                        : (err ? `${displayName}: ${err}` : `${displayName} is offline`))
-                } catch (err) {
-                    console.error('Manual peer sync failed:', err)
-                    this.showToast(`Sync failed: ${err?.message || err}`)
-                } finally {
-                    this.renderSyncPeers()
-                }
-            })
+            const gwOnlyMode = this.sync.syncMode === 'off' && this.sync.gwSyncMode !== 'off'
+            let syncBtn = null
+            if (!gwOnlyMode || peer.isGateway) {
+                syncBtn = document.createElement('button')
+                syncBtn.className = 'btn-small btn-secondary'
+                syncBtn.textContent = 'Sync'
+                syncBtn.disabled = !this.sync.isEnabled
+                syncBtn.addEventListener('click', async () => {
+                    syncBtn.disabled = true
+                    try {
+                        const ok = (this.sync.syncMode === 'manual' || this.sync.gwSyncMode === 'manual')
+                            ? await this.sync.runManualSync(peer.deviceId)
+                            : await this.sync.syncWithPeer(peer.deviceId)
+                        const err = !ok && this.sync.peerErrors?.get(peer.deviceId)
+                        this.showToast(ok
+                            ? `Synced with ${displayName}`
+                            : (err ? `${displayName}: ${err}` : `${displayName} is offline`))
+                    } catch (err) {
+                        console.error('Manual peer sync failed:', err)
+                        this.showToast(`Sync failed: ${err?.message || err}`)
+                    } finally {
+                        this.renderSyncPeers()
+                    }
+                })
+            }
 
             const rmBtn = document.createElement('button')
             rmBtn.className = 'btn-small btn-danger sync-peer-remove-btn'
@@ -4313,7 +4328,7 @@ class FoliatePWA {
                 this.showToast(`Removed ${displayName}`)
             })
 
-            row.append(dot, ...(colorInput ? [colorInput] : []), info, syncBtn, rmBtn)
+            row.append(dot, ...(colorInput ? [colorInput] : []), info, ...(syncBtn ? [syncBtn] : []), rmBtn)
             list.append(row)
         }
     }
