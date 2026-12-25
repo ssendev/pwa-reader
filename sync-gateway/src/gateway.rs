@@ -67,6 +67,8 @@ pub struct Gateway {
     ws_peers: Mutex<HashMap<String, Arc<WsPeerConn>>>,
     peer_available_files: Mutex<HashMap<String, HashSet<String>>>,
     peer_local_files_hash: Mutex<HashMap<String, String>>,
+    peer_last_remote_seq: Mutex<HashMap<String, u64>>,
+    change_log: Mutex<(u64, u64, std::collections::VecDeque<(u64, SyncPatch)>)>,
     syncing_peers: Mutex<HashSet<String>>,
     downloading_books: Mutex<HashSet<String>>,
     active_pairing: Mutex<Option<PairingSession>>,
@@ -111,6 +113,8 @@ impl Gateway {
             ws_peers: Mutex::new(HashMap::new()),
             peer_available_files: Mutex::new(HashMap::new()),
             peer_local_files_hash: Mutex::new(HashMap::new()),
+            peer_last_remote_seq: Mutex::new(HashMap::new()),
+            change_log: Mutex::new((0, 0, std::collections::VecDeque::new())),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
             active_pairing: Mutex::new(None),
@@ -916,6 +920,56 @@ impl Gateway {
         }
     }
 
+    async fn record_change_log(&self, patch: &SyncPatch) {
+        if patch.is_empty() {
+            return;
+        }
+        let mut guard = self.change_log.lock().await;
+        guard.0 += 1;
+        let seq = guard.0;
+        guard.2.push_back((seq, patch.clone()));
+        while guard.2.len() > 200 {
+            if let Some((dropped_seq, _)) = guard.2.pop_front() {
+                guard.1 = dropped_seq;
+            }
+        }
+    }
+
+    async fn build_delta_patch_since(&self, since_seq: Option<u64>) -> (u64, Option<SyncPatch>) {
+        let guard = self.change_log.lock().await;
+        let current_seq = guard.0;
+        let base_seq = guard.1;
+        let Some(since) = since_seq else {
+            return (current_seq, None);
+        };
+        if since < base_seq || since >= current_seq {
+            return (current_seq, None);
+        }
+        let mut merged = SyncPatch::default();
+        for (seq, p) in &guard.2 {
+            if *seq <= since {
+                continue;
+            }
+            merged.devices.extend(p.devices.iter().cloned());
+            merged.books.extend(p.books.iter().cloned());
+            merged.positions.extend(p.positions.iter().cloned());
+            merged.bookmarks.extend(p.bookmarks.iter().cloned());
+            merged.themes.extend(p.themes.iter().cloned());
+            merged.fonts.extend(p.fonts.iter().cloned());
+            merged
+                .device_settings
+                .extend(p.device_settings.iter().cloned());
+            if let Some(ref gc) = p.group_config {
+                merged.group_config = Some(gc.clone());
+            }
+        }
+        if merged.is_empty() {
+            (current_seq, None)
+        } else {
+            (current_seq, Some(merged))
+        }
+    }
+
     async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
         let remote_files_hash = msg
             .get("localFilesHash")
@@ -926,6 +980,7 @@ impl Gateway {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let since_seq = msg.get("sinceSeq").and_then(|v| v.as_u64());
 
         let (local_files_hash, state_hashes) = {
             let store = self.store.lock().await;
@@ -934,22 +989,26 @@ impl Gateway {
             let sh = Self::compute_hashes_locked(&store);
             (fh, sh)
         };
+        let (seq, delta_patch) = self.build_delta_patch_since(since_seq).await;
 
-        Self::reply(
-            send,
-            &json!({
-                "type": "SYNC_HELLO_ACK",
-                "v": PROTOCOL_VERSION,
-                "ok": true,
-                "relayUrl": self.relay_url(),
-                "isGateway": true,
-                "rootHash": state_hashes.root_hash,
-                "hashes": state_hashes.hashes,
-                "localFilesHash": local_files_hash,
-            }),
-            &[],
-        )
-        .await;
+        let mut reply_obj = json!({
+            "type": "SYNC_HELLO_ACK",
+            "v": PROTOCOL_VERSION,
+            "ok": true,
+            "relayUrl": self.relay_url(),
+            "isGateway": true,
+            "rootHash": state_hashes.root_hash,
+            "hashes": state_hashes.hashes,
+            "localFilesHash": local_files_hash,
+            "seq": seq,
+        });
+        if let Some(dp) = delta_patch {
+            if let Some(map) = reply_obj.as_object_mut() {
+                map.insert("deltaPatch".to_string(), json!(dp));
+            }
+        }
+
+        Self::reply(send, &reply_obj, &[]).await;
 
         if let Some(rfh) = remote_files_hash {
             let gw = Arc::clone(self);
@@ -1314,7 +1373,7 @@ impl Gateway {
     }
 
     async fn sync_with_peer_inner(self: &Arc<Self>, peer_id: &str) -> Result<()> {
-        let (peer, local_files_hash, state_hashes) = {
+        let (peer, local_files_hash, mut state_hashes) = {
             let store = self.store.lock().await;
             let Some(peer) = store.state().devices.get(peer_id).cloned() else {
                 bail!("Unknown peer");
@@ -1333,22 +1392,29 @@ impl Gateway {
         } else {
             Some(peer.relay_url.as_str())
         };
+        let since_seq = self.peer_last_remote_seq.lock().await.get(peer_id).copied();
+
+        let mut hello_req = json!({
+            "type": "SYNC_HELLO",
+            "v": PROTOCOL_VERSION,
+            "relayUrl": self.relay_url(),
+            "isGateway": true,
+            "rootHash": state_hashes.root_hash,
+            "hashes": state_hashes.hashes,
+            "localFilesHash": local_files_hash,
+        });
+        if let Some(s) = since_seq {
+            if let Some(map) = hello_req.as_object_mut() {
+                map.insert("sinceSeq".to_string(), json!(s));
+            }
+        }
 
         // 1. 1-RTT SYNC_HELLO
         let (hello_resp, _) = self
             .send_rpc(
                 peer_id,
                 relay_hint,
-                &json!({
-                    "type": "SYNC_HELLO",
-                    "v": PROTOCOL_VERSION,
-                    "relayUrl": self.relay_url(),
-                    "isGateway": true,
-                    "rootHash": state_hashes.root_hash,
-                    "hashes": state_hashes.hashes,
-                    "localFilesHash": local_files_hash,
-                })
-                .to_string(),
+                &hello_req.to_string(),
                 &[],
                 MAX_RPC_BODY_BYTES,
             )
@@ -1365,6 +1431,21 @@ impl Gateway {
             );
         }
 
+        if let Some(seq) = hello_ack.get("seq").and_then(|v| v.as_u64()) {
+            self.peer_last_remote_seq
+                .lock()
+                .await
+                .insert(peer_id.to_string(), seq);
+        }
+        if let Some(dp_val) = hello_ack.get("deltaPatch") {
+            if let Ok(dp) = serde_json::from_value::<SyncPatch>(dp_val.clone()) {
+                if !dp.is_empty() {
+                    self.apply_incoming_patch(peer_id, &dp).await;
+                    let store = self.store.lock().await;
+                    state_hashes = Self::compute_hashes_locked(&store);
+                }
+            }
+        }
         if let Some(rfh) = hello_ack.get("localFilesHash").and_then(|v| v.as_str()) {
             self.sync_peer_local_files(peer_id, relay_hint, rfh).await;
         }
@@ -1829,6 +1910,7 @@ impl Gateway {
         exclude_peer_id: &str,
         patch: &SyncPatch,
     ) {
+        self.record_change_log(patch).await;
         let peers: Vec<DeviceRecord> = {
             let store = self.store.lock().await;
             store

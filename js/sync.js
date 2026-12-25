@@ -281,6 +281,10 @@ export class SyncManager {
     peerErrors = new Map() // deviceId -> protocol/auth error string
     peerAvailableFiles = new Map() // deviceId -> Set<contentHash>
     peerLocalFilesHash = new Map() // deviceId -> localFilesHash string
+    peerLastRemoteSeq = new Map() // deviceId -> last seq received from peer
+    _localSeq = 0
+    _changeLogBaseSeq = 0
+    _changeLog = [] // Array<{ seq: number, patch: object }>
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
     activeDownloads = 0
@@ -989,6 +993,7 @@ export class SyncManager {
         this.peerErrors.clear()
         this.peerAvailableFiles.clear()
         this.peerLocalFilesHash.clear()
+        this.peerLastRemoteSeq.clear()
         this.syncingPeers.clear()
 
         if (this.node) {
@@ -1575,6 +1580,65 @@ export class SyncManager {
         }
     }
 
+    _recordChangeLog(patch) {
+        if (!patch || typeof patch !== 'object') return
+        const hasAny = (Array.isArray(patch.devices) && patch.devices.length > 0)
+            || (Array.isArray(patch.books) && patch.books.length > 0)
+            || (Array.isArray(patch.positions) && patch.positions.length > 0)
+            || (Array.isArray(patch.bookmarks) && patch.bookmarks.length > 0)
+            || (Array.isArray(patch.themes) && patch.themes.length > 0)
+            || (Array.isArray(patch.fonts) && patch.fonts.length > 0)
+            || (Array.isArray(patch.deviceSettings) && patch.deviceSettings.length > 0)
+            || Boolean(patch.groupConfig)
+        if (!hasAny) return
+        this._localSeq += 1
+        this._changeLog.push({ seq: this._localSeq, patch })
+        if (this._changeLog.length > 200) {
+            const dropped = this._changeLog.shift()
+            if (dropped) this._changeLogBaseSeq = dropped.seq
+        }
+    }
+
+    _buildDeltaPatchSince(sinceSeq) {
+        if (typeof sinceSeq !== 'number' || !Number.isFinite(sinceSeq)) return null
+        if (sinceSeq < this._changeLogBaseSeq || sinceSeq >= this._localSeq) return null
+        const merged = {
+            devices: [],
+            books: [],
+            positions: [],
+            bookmarks: [],
+            themes: [],
+            fonts: [],
+            deviceSettings: [],
+            groupConfig: null,
+        }
+        let count = 0
+        for (const entry of this._changeLog) {
+            if (entry.seq <= sinceSeq) continue
+            const p = entry.patch
+            if (Array.isArray(p.devices)) merged.devices.push(...p.devices)
+            if (Array.isArray(p.books)) merged.books.push(...p.books)
+            if (Array.isArray(p.positions)) merged.positions.push(...p.positions)
+            if (Array.isArray(p.bookmarks)) merged.bookmarks.push(...p.bookmarks)
+            if (Array.isArray(p.themes)) merged.themes.push(...p.themes)
+            if (Array.isArray(p.fonts)) merged.fonts.push(...p.fonts)
+            if (Array.isArray(p.deviceSettings)) merged.deviceSettings.push(...p.deviceSettings)
+            if (p.groupConfig) merged.groupConfig = p.groupConfig
+            count += 1
+        }
+        if (count === 0) return null
+        return {
+            ...(merged.devices.length ? { devices: merged.devices } : {}),
+            ...(merged.books.length ? { books: merged.books } : {}),
+            ...(merged.positions.length ? { positions: merged.positions } : {}),
+            ...(merged.bookmarks.length ? { bookmarks: merged.bookmarks } : {}),
+            ...(merged.themes.length ? { themes: merged.themes } : {}),
+            ...(merged.fonts.length ? { fonts: merged.fonts } : {}),
+            ...(merged.deviceSettings.length ? { deviceSettings: merged.deviceSettings } : {}),
+            ...(merged.groupConfig ? { groupConfig: merged.groupConfig } : {}),
+        }
+    }
+
     async _handleSyncHello(peerId, msg, responder) {
         if (typeof msg.localFilesHash === 'string') {
             const remoteHash = msg.localFilesHash
@@ -1588,6 +1652,7 @@ export class SyncManager {
             this._loadFullSyncSnapshot(),
         ])
         const localFilesHash = await computeLocalFilesHash(localFileHashes)
+        const deltaPatch = this._buildDeltaPatchSince(msg.sinceSeq)
         await responder.reply(JSON.stringify({
             type: 'SYNC_HELLO_ACK',
             v: PROTOCOL_VERSION,
@@ -1597,6 +1662,8 @@ export class SyncManager {
             rootHash: snap.rootHash,
             hashes: snap.hashes,
             localFilesHash,
+            seq: this._localSeq,
+            ...(deltaPatch ? { deltaPatch } : {}),
         }), null)
     }
 
@@ -2187,11 +2254,15 @@ export class SyncManager {
         try {
             this.peerErrors.delete(peerId)
             const relayHint = peer.relayUrl || null
-            const [localFileHashes, snap] = await Promise.all([
+            const [localFileHashes, initialSnap] = await Promise.all([
                 this._localFileHashes(),
                 this._loadFullSyncSnapshot(),
             ])
+            let snap = initialSnap
             const localFilesHash = await computeLocalFilesHash(localFileHashes)
+            const sinceSeq = this.peerLastRemoteSeq.has(peerId)
+                ? this.peerLastRemoteSeq.get(peerId)
+                : null
 
             // 1. 1-RTT SYNC_HELLO
             const helloResp = await this.node.send_rpc(
@@ -2205,6 +2276,7 @@ export class SyncManager {
                     rootHash: snap.rootHash,
                     hashes: snap.hashes,
                     localFilesHash,
+                    ...(sinceSeq !== null ? { sinceSeq } : {}),
                 }),
                 null,
             )
@@ -2219,6 +2291,13 @@ export class SyncManager {
             }
             this.peerErrors.delete(peerId)
 
+            if (typeof helloAck.seq === 'number') {
+                this.peerLastRemoteSeq.set(peerId, helloAck.seq)
+            }
+            if (helloAck.deltaPatch && typeof helloAck.deltaPatch === 'object') {
+                await this._applyIncomingPatch(peerId, helloAck.deltaPatch)
+                snap = await this._loadFullSyncSnapshot()
+            }
             if (typeof helloAck.localFilesHash === 'string') {
                 await this._syncPeerLocalFiles(peerId, relayHint, helloAck.localFilesHash)
             }
@@ -2639,6 +2718,7 @@ export class SyncManager {
     }
 
     async _pushPatchToOnlinePeers(patchBody, entityKey = null) {
+        this._recordChangeLog(patchBody)
         if (!this.node) return
         const seq = entityKey ? (this._unsyncedSeq.get(entityKey) || this._localChangeSeq) : null
         const peers = await getAllPeers(this.endpointId)
