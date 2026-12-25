@@ -515,7 +515,9 @@ impl Gateway {
     }
 
     async fn disconnect_peer(&self, peer_id_str: &str) {
-        self.ws_peers.lock().await.remove(peer_id_str);
+        if let Some(ws) = self.ws_peers.lock().await.remove(peer_id_str) {
+            ws.close();
+        }
         let Ok(peer_id) = EndpointId::from_str(peer_id_str) else {
             return;
         };
@@ -696,6 +698,7 @@ impl Gateway {
                     &[],
                 )
                 .await;
+                self.disconnect_peer(peer_id).await;
             }
         }
     }
@@ -769,6 +772,7 @@ impl Gateway {
                             &[],
                         )
                         .await;
+                        self.disconnect_peer(peer_id).await;
                         return;
                     }
                 }
@@ -792,7 +796,8 @@ impl Gateway {
             {
                 Ok((resp_str, _)) => {
                     if let Ok(mut resp_val) = serde_json::from_str::<Value>(&resp_str) {
-                        if resp_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let ok = resp_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if ok {
                             if let Some(dev_val) = msg.get("device") {
                                 if let Ok(mut wire_dev) = serde_json::from_value::<WireDevice>(dev_val.clone()) {
                                     wire_dev.device_id = peer_id.to_string();
@@ -809,6 +814,9 @@ impl Gateway {
                             }
                         }
                         Self::reply(send, &resp_val, &[]).await;
+                        if !ok {
+                            self.disconnect_peer(peer_id).await;
+                        }
                     } else {
                         Self::reply(
                             send,

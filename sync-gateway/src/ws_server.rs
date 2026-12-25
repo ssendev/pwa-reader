@@ -11,7 +11,7 @@ use iroh::{EndpointId, Signature};
 use rand::RngCore;
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -54,6 +54,7 @@ struct PendingRpc {
 pub struct WsPeerConn {
     pub conn_id: u64,
     tx: mpsc::Sender<Vec<u8>>,
+    close_notify: Arc<Notify>,
     next_req_id: AtomicU32,
     pending: Mutex<HashMap<u32, PendingRpc>>,
 }
@@ -63,9 +64,14 @@ impl WsPeerConn {
         Self {
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             tx,
+            close_notify: Arc::new(Notify::new()),
             next_req_id: AtomicU32::new(1),
             pending: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn close(&self) {
+        self.close_notify.notify_waiters();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -317,9 +323,11 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
     };
 
     // Reader loop
+    let close_notify = Arc::clone(&conn.close_notify);
     loop {
         let msg_res = if let Some(ref mut deadline) = unpaired_deadline {
             tokio::select! {
+                _ = close_notify.notified() => break,
                 _ = deadline.as_mut() => {
                     if !gw.is_active_peer(&device_id).await {
                         debug!("Closing idle unpaired WS peer: {device_id}");
@@ -334,9 +342,12 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
                 }
             }
         } else {
-            match ws_recv.next().await {
-                Some(m) => m,
-                None => break,
+            tokio::select! {
+                _ = close_notify.notified() => break,
+                next_msg = ws_recv.next() => match next_msg {
+                    Some(m) => m,
+                    None => break,
+                }
             }
         };
         let msg = match msg_res {
