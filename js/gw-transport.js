@@ -407,11 +407,19 @@ export class GatewayNode {
         })
     }
 
-    async send_rpc(_peerId, _relayHint, headerJson, bodyBytes) {
+    async send_rpc(peerId, _relayHint, headerJson, bodyBytes) {
+        await this._ensureConnected(10_000)
+        if (peerId && this._gwEndpointId && peerId !== this._gwEndpointId) {
+            throw new Error('Only gateway is reachable in GW Sync mode')
+        }
         return this._rpcInternal(headerJson, bodyBytes, null)
     }
 
-    async download_blob(_peerId, _relayHint, headerJson, onProgress) {
+    async download_blob(peerId, _relayHint, headerJson, onProgress) {
+        await this._ensureConnected(10_000)
+        if (peerId && this._gwEndpointId && peerId !== this._gwEndpointId) {
+            throw new Error('Only gateway is reachable in GW Sync mode')
+        }
         return this._rpcInternal(headerJson, null, onProgress)
     }
 
