@@ -600,6 +600,7 @@ class FoliatePWA {
     storagePromptedThisSession = false
     wakeLock = null
     wakeLockRequesting = false
+    wakeLockTimer = null
     fullscreenRequested = false
     lockedReaderHeight = 0
     lockedReaderWidth = 0
@@ -1491,6 +1492,51 @@ class FoliatePWA {
             this.updateReaderHeightLock()
         })
 
+        const applyWakeLock = async val => {
+            await this.updateSettings({ wakeLockTimeout: val })
+            const input = $('#wake-lock-timeout')
+            if (input) input.value = val == null ? '' : `${val}`
+            this.resetWakeLockTimer()
+        }
+        $('#wake-lock-dec')?.addEventListener('click', () => {
+            const cur = this.settings.wakeLockTimeout
+            const next = cur == null ? 0 : cur <= 0 ? 0 : cur <= 1 ? null : Math.round((cur - 1) * 100) / 100
+            applyWakeLock(next)
+        })
+        $('#wake-lock-inc')?.addEventListener('click', () => {
+            const cur = this.settings.wakeLockTimeout
+            const next = cur === 0 ? null : cur == null ? 1 : Math.round((cur + 1) * 100) / 100
+            applyWakeLock(next)
+        })
+        const wakeLockInput = $('#wake-lock-timeout')
+        const commitWakeLockInput = () => {
+            if (!wakeLockInput) return
+            const raw = wakeLockInput.value.trim()
+            if (raw === '') {
+                applyWakeLock(null)
+                return
+            }
+            const num = parseFloat(raw)
+            if (Number.isNaN(num) || num < 0) {
+                wakeLockInput.value = this.settings.wakeLockTimeout == null ? '' : `${this.settings.wakeLockTimeout}`
+                return
+            }
+            applyWakeLock(Math.round(num * 100) / 100)
+        }
+        wakeLockInput?.addEventListener('change', commitWakeLockInput)
+        wakeLockInput?.addEventListener('blur', commitWakeLockInput)
+        wakeLockInput?.addEventListener('keydown', e => {
+            if (e.key === 'Enter') { commitWakeLockInput(); wakeLockInput.blur() }
+        })
+
+        const onReaderActivity = () => {
+            if (this.currentBookId && document.visibilityState === 'visible') {
+                this.resetWakeLockTimer()
+            }
+        }
+        document.addEventListener('pointerdown', onReaderActivity, { passive: true })
+        document.addEventListener('keydown', onReaderActivity, { passive: true })
+
         $('#storage-prompt-picker').addEventListener('click', async e => {
             const btn = e.target.closest('[data-storage-prompt]')
             if (!btn) return
@@ -2182,6 +2228,10 @@ class FoliatePWA {
         document.querySelectorAll('#lock-height-picker [data-lock-height]').forEach(btn => {
             btn.classList.toggle('active', (btn.dataset.lockHeight === 'true') === Boolean(this.settings.lockReaderHeight))
         })
+        const wakeLockInput = $('#wake-lock-timeout')
+        if (wakeLockInput && document.activeElement !== wakeLockInput) {
+            wakeLockInput.value = this.settings.wakeLockTimeout == null ? '' : `${this.settings.wakeLockTimeout}`
+        }
         const askStorage = this.settings.askPersistentStorage !== false
         document.querySelectorAll('#storage-prompt-picker [data-storage-prompt]').forEach(btn => {
             btn.classList.toggle('active', (btn.dataset.storagePrompt === 'true') === askStorage)
@@ -3571,15 +3621,34 @@ class FoliatePWA {
         await this.renderLibrary()
     }
 
+    resetWakeLockTimer() {
+        clearTimeout(this.wakeLockTimer)
+        this.wakeLockTimer = null
+        const mins = this.settings?.wakeLockTimeout
+        if (!this.currentBookId || document.visibilityState !== 'visible' || mins === 0) {
+            this.releaseWakeLock()
+            return
+        }
+        this.requestWakeLock()
+        if (typeof mins === 'number' && mins > 0) {
+            this.wakeLockTimer = setTimeout(() => {
+                this.wakeLockTimer = null
+                this.releaseWakeLock()
+            }, mins * 60_000)
+        }
+    }
+
     async requestWakeLock() {
         if (!('wakeLock' in navigator)) return
         if (!this.currentBookId || document.visibilityState !== 'visible') return
+        const mins = this.settings?.wakeLockTimeout
+        if (mins === 0) return
         if (this.wakeLock && !this.wakeLock.released) return
         if (this.wakeLockRequesting) return
         this.wakeLockRequesting = true
         try {
             const sentinel = await navigator.wakeLock.request('screen')
-            if (!this.currentBookId || document.visibilityState !== 'visible') {
+            if (!this.currentBookId || document.visibilityState !== 'visible' || this.settings?.wakeLockTimeout === 0) {
                 await sentinel.release().catch(() => {})
                 return
             }
@@ -3587,6 +3656,12 @@ class FoliatePWA {
             sentinel.addEventListener('release', () => {
                 if (this.wakeLock === sentinel) this.wakeLock = null
             })
+            if (typeof mins === 'number' && mins > 0 && !this.wakeLockTimer) {
+                this.wakeLockTimer = setTimeout(() => {
+                    this.wakeLockTimer = null
+                    this.releaseWakeLock()
+                }, mins * 60_000)
+            }
         } catch (err) {
             console.warn('Wake lock request failed:', err)
         } finally {
@@ -3595,6 +3670,8 @@ class FoliatePWA {
     }
 
     async releaseWakeLock() {
+        clearTimeout(this.wakeLockTimer)
+        this.wakeLockTimer = null
         const sentinel = this.wakeLock
         this.wakeLock = null
         if (!sentinel || sentinel.released) return

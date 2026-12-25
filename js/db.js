@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS = {
     menuSide: 'left', // left | right
     fullscreenMode: 'off', // off | touch | on
     lockReaderHeight: false,
+    wakeLockTimeout: 5, // minutes: null = always, 0 = off, >0 = timeout in minutes
     middleZoneMaxWidth: 10, // em (relative to fontSize)
     topZoneHeight: 60, // px
     bottomZoneHeight: 60, // px

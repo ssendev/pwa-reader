@@ -603,13 +603,11 @@
             </div>
 
             <div class="setting-row" data-no-focus>
-                <div class="sync-setting-label">
-                    <label>Storage Permission</label>
-                    <span id="storage-persist-status" class="sync-summary-text">Checking…</span>
-                </div>
-                <div class="segmented" id="storage-prompt-picker">
-                    <button data-storage-prompt="true">Ask</button>
-                    <button data-storage-prompt="false">Don't Ask</button>
+                <label for="wake-lock-timeout">Sleep Lock (min)</label>
+                <div class="stepper">
+                    <button id="wake-lock-dec" aria-label="Decrease sleep lock timeout">-</button>
+                    <input id="wake-lock-timeout" class="stepper-input" type="number" min="0" step="any" placeholder="∞" aria-label="Sleep lock timeout in minutes (0 = off, empty = always)">
+                    <button id="wake-lock-inc" aria-label="Increase sleep lock timeout">+</button>
                 </div>
             </div>
 
@@ -619,6 +617,17 @@
                     <button id="max-pos-dec" aria-label="Decrease saved positions">-</button>
                     <input id="max-pos-history" class="stepper-input" type="number" min="0" step="1" placeholder="∞" aria-label="Saved positions (empty for unlimited)">
                     <button id="max-pos-inc" aria-label="Increase saved positions">+</button>
+                </div>
+            </div>
+
+            <div class="setting-row" data-no-focus>
+                <div class="sync-setting-label">
+                    <label>Storage Permission</label>
+                    <span id="storage-persist-status" class="sync-summary-text">Checking…</span>
+                </div>
+                <div class="segmented" id="storage-prompt-picker">
+                    <button data-storage-prompt="true">Ask</button>
+                    <button data-storage-prompt="false">Don't Ask</button>
                 </div>
             </div>
 
