@@ -107,15 +107,19 @@ impl Gateway {
         let endpoint = builder.bind().await.context("Failed to bind Iroh endpoint")?;
         let endpoint_id = endpoint.id().to_string();
 
+        let init_peer_files = store.state().peer_available_files.clone();
+        let init_peer_files_hash = store.state().peer_local_files_hash.clone();
+        let init_peer_seq = store.state().peer_last_remote_seq.clone();
+
         let gw = Arc::new(Self {
             endpoint,
             endpoint_id,
             store: Mutex::new(store),
             connections: Mutex::new(HashMap::new()),
             ws_peers: Mutex::new(HashMap::new()),
-            peer_available_files: Mutex::new(HashMap::new()),
-            peer_local_files_hash: Mutex::new(HashMap::new()),
-            peer_last_remote_seq: Mutex::new(HashMap::new()),
+            peer_available_files: Mutex::new(init_peer_files),
+            peer_local_files_hash: Mutex::new(init_peer_files_hash),
+            peer_last_remote_seq: Mutex::new(init_peer_seq),
             change_log: Mutex::new((0, 0, HashMap::new())),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
@@ -1005,6 +1009,16 @@ impl Gateway {
                 .lock()
                 .await
                 .insert(peer_id.to_string(), String::new());
+            let mut store = self.store.lock().await;
+            store
+                .state_mut()
+                .peer_available_files
+                .insert(peer_id.to_string(), HashSet::new());
+            store
+                .state_mut()
+                .peer_local_files_hash
+                .insert(peer_id.to_string(), String::new());
+            let _ = store.save_state();
             return;
         }
         {
@@ -1052,7 +1066,19 @@ impl Gateway {
         self.peer_local_files_hash
             .lock()
             .await
-            .insert(peer_id.to_string(), final_hash);
+            .insert(peer_id.to_string(), final_hash.clone());
+        {
+            let mut store = self.store.lock().await;
+            store
+                .state_mut()
+                .peer_available_files
+                .insert(peer_id.to_string(), peer_hashes.clone());
+            store
+                .state_mut()
+                .peer_local_files_hash
+                .insert(peer_id.to_string(), final_hash);
+            let _ = store.save_state();
+        }
 
         let (missing_known, has_unknown) = {
             let store = self.store.lock().await;
@@ -1661,6 +1687,12 @@ impl Gateway {
                 .lock()
                 .await
                 .insert(peer_id.to_string(), seq);
+            let mut store = self.store.lock().await;
+            store
+                .state_mut()
+                .peer_last_remote_seq
+                .insert(peer_id.to_string(), seq);
+            let _ = store.save_state();
         }
         if let Some(dp_val) = hello_ack.get("deltaPatch") {
             if let Ok(dp) = serde_json::from_value::<SyncPatch>(dp_val.clone()) {

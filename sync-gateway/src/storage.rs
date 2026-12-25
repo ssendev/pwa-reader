@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +38,12 @@ pub struct GatewayState {
     pub device_settings: HashMap<String, DeviceSettingsRecord>,
     #[serde(default)]
     pub group_config: Option<GroupConfigRecord>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_available_files: HashMap<String, HashSet<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_local_files_hash: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_last_remote_seq: HashMap<String, u64>,
 }
 
 pub struct Store {
