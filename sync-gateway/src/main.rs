@@ -4,9 +4,10 @@ mod storage;
 mod webrtc_transfer;
 mod wire;
 
+use std::fs::{OpenOptions, TryLockError};
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -17,7 +18,8 @@ use crate::storage::Store;
 #[derive(Parser, Debug)]
 #[command(
     name = "ebookreader-gateway",
-    about = "Always-on Iroh sync v2 gateway for EbookReader (auto-downloads books & honors delete requests)"
+    about = "Always-on Iroh sync gateway for EbookReader (auto-downloads books & honors delete requests)",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Override XDG data directory (default: $XDG_DATA_HOME/ebookreader-gateway)
@@ -37,7 +39,7 @@ struct Cli {
     stun_servers: Option<String>,
 
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
@@ -52,7 +54,7 @@ enum Commands {
         #[arg(long)]
         print_pair_code: bool,
     },
-    /// Show gateway EndpointId, XDG data directory, paired devices, and stored books (default)
+    /// Show gateway EndpointId, XDG data directory, paired devices, and stored books
     Status,
 }
 
@@ -71,7 +73,7 @@ async fn main() -> Result<()> {
     let store = Store::open(data_dir, cli.name)?;
 
     match cli.command {
-        None | Some(Commands::Status) => {
+        Commands::Status => {
             let key = store.load_or_create_secret_key()?;
             let endpoint_id = key.public().to_string();
             let active_peers: Vec<_> = store
@@ -80,6 +82,12 @@ async fn main() -> Result<()> {
                 .values()
                 .filter(|d| d.device_id != endpoint_id && d.is_active())
                 .collect();
+            let removed_peers = store
+                .state()
+                .devices
+                .values()
+                .filter(|d| d.device_id != endpoint_id && !d.is_active())
+                .count();
             let total_books = store
                 .state()
                 .books
@@ -108,7 +116,7 @@ async fn main() -> Result<()> {
             println!("Data dir:    {}", store.data_dir().display());
             println!("Device name: {}", store.device_name());
             println!("Endpoint ID: {endpoint_id}");
-            println!("Peers:       {}", active_peers.len());
+            println!("Peers:       {} ({} removed)", active_peers.len(), removed_peers);
             for p in active_peers {
                 println!("  - {} ({})", p.name, p.device_id);
             }
@@ -116,14 +124,35 @@ async fn main() -> Result<()> {
             println!("Themes:      {themes_count}  Fonts: {fonts_count}");
             Ok(())
         }
-        Some(Commands::Run {
+        Commands::Run {
             pair: pair_code,
             print_pair_code,
-        }) => {
+        } => {
+            let lock_path = store.data_dir().join("gateway.lock");
+            let _lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
+            match _lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    bail!(
+                        "Another ebookreader-gateway instance is already running for {}",
+                        store.data_dir().display()
+                    );
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to lock {}", lock_path.display()));
+                }
+            }
+
             let data_dir_display = store.data_dir().display().to_string();
             let gw = Gateway::start(store, cli.relay_url, cli.stun_servers).await?;
 
-            info!("Gateway started (sync protocol v2)");
+            info!("Gateway started (sync protocol v{})", crate::model::PROTOCOL_VERSION);
             info!("  Data dir:    {data_dir_display}");
             info!("  Endpoint ID: {}", gw.endpoint_id());
             let relay = gw.relay_url();
