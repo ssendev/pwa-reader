@@ -30,6 +30,7 @@ import {
 } from './sync-model.js'
 import {
     SyncManager,
+    parsePairingCode,
     formatBytes,
     formatRelativeTime,
 } from './sync.js'
@@ -3927,17 +3928,7 @@ class FoliatePWA {
             }
         })
 
-        $('#sync-join-btn').addEventListener('click', async () => {
-            if (!this.sync.isEnabled) {
-                const ok = await this.showConfirm('P2P sync is currently off. Enable P2P sync to pair with another device?', {
-                    title: 'P2P Sync Disabled',
-                    okLabel: 'Enable',
-                    cancelLabel: 'Cancel',
-                })
-                if (!ok) return
-                await this.sync.setSyncMode('on')
-                this.renderSyncDialog()
-            }
+        $('#sync-join-btn').addEventListener('click', () => {
             this.stopHostPairingUI()
             $('#sync-join-panel').classList.toggle('hidden')
             $('#sync-join-status').textContent = ''
@@ -3980,7 +3971,7 @@ class FoliatePWA {
         })
 
         $('#sync-remove-self-btn').addEventListener('click', async () => {
-            if (!await this.showConfirm('Delete this device\'s sync identity? It will unpair from all other devices, remove its Endpoint ID, and turn P2P sync off.', { danger: true, okLabel: 'Delete Identity' })) return
+            if (!await this.showConfirm('Delete this device\'s sync identity? It will unpair from all other devices, remove its Endpoint ID, and turn sync off.', { danger: true, okLabel: 'Delete Identity' })) return
             await this.sync.removeSelf()
             this.renderSyncDialog()
             this.showToast('Deleted sync identity')
@@ -4335,13 +4326,30 @@ class FoliatePWA {
 
     async startHostPairingUI() {
         if (!this.sync.isEnabled) {
-            const ok = await this.showConfirm('P2P sync is currently off. Enable P2P sync to show a pairing QR code?', {
-                title: 'P2P Sync Disabled',
-                okLabel: 'Enable',
-                cancelLabel: 'Cancel',
-            })
-            if (!ok) return
-            await this.sync.setSyncMode('on')
+            if (this.sync.gatewayUrl) {
+                const choice = await this.openAppModal({
+                    mode: 'choice',
+                    title: 'Sync Disabled',
+                    message: 'Sync is currently off. Choose a sync mode to show a pairing QR code:',
+                    okLabel: 'Enable GW Sync',
+                    altLabel: 'Enable P2P Sync',
+                    cancelLabel: 'Cancel',
+                })
+                if (!choice) return
+                if (choice === 'ok') {
+                    await this.sync.setGwSyncMode('on')
+                } else {
+                    await this.sync.setSyncMode('on')
+                }
+            } else {
+                const ok = await this.showConfirm('Sync is currently off. Enable P2P Sync to show a pairing QR code?', {
+                    title: 'Sync Disabled',
+                    okLabel: 'Enable P2P Sync',
+                    cancelLabel: 'Cancel',
+                })
+                if (!ok) return
+                await this.sync.setSyncMode('on')
+            }
             this.renderSyncDialog()
         }
         this.stopScannerUI()
@@ -4350,7 +4358,7 @@ class FoliatePWA {
         hostPanel.classList.remove('hidden')
         $('#sync-qr-box').innerHTML = '<span class="sync-hint">Connecting…</span>'
         $('#sync-code-display').value = ''
-        $('#sync-host-status').textContent = 'Connecting to Iroh relay…'
+        $('#sync-host-status').textContent = this.sync.gwSyncMode !== 'off' ? 'Connecting to gateway…' : 'Connecting to Iroh relay…'
 
         try {
             const session = await this.sync.startPairingSession()
@@ -4421,8 +4429,43 @@ class FoliatePWA {
         const statusEl = $('#sync-join-status')
         const btn = $('#sync-pair-submit-btn')
         btn.disabled = true
-        statusEl.textContent = 'Connecting via Iroh…'
         try {
+            const ticket = parsePairingCode(code)
+            if (!this.sync.isEnabled) {
+                const hasGw = Boolean(ticket.gatewayUrl || this.sync.gatewayUrl)
+                if (hasGw) {
+                    const choice = await this.openAppModal({
+                        mode: 'choice',
+                        title: 'Sync Disabled',
+                        message: 'Sync is currently off. Choose a sync mode to pair with another device:',
+                        okLabel: 'Enable GW Sync',
+                        altLabel: 'Enable P2P Sync',
+                        cancelLabel: 'Cancel',
+                    })
+                    if (!choice) {
+                        statusEl.textContent = ''
+                        return
+                    }
+                    if (choice === 'ok') {
+                        await this.sync.setGwSyncMode('on')
+                    } else {
+                        await this.sync.setSyncMode('on')
+                    }
+                } else {
+                    const ok = await this.showConfirm('Sync is currently off. Enable P2P Sync to pair with another device?', {
+                        title: 'Sync Disabled',
+                        okLabel: 'Enable P2P Sync',
+                        cancelLabel: 'Cancel',
+                    })
+                    if (!ok) {
+                        statusEl.textContent = ''
+                        return
+                    }
+                    await this.sync.setSyncMode('on')
+                }
+                this.renderSyncDialog()
+            }
+            statusEl.textContent = this.sync.gwSyncMode !== 'off' ? 'Connecting via Gateway…' : 'Connecting via Iroh…'
             const peer = await this.sync.pairWithCode(code, {
                 confirmRelaySwitch: (oldUrl, newUrl) => this.showConfirm(
                     `This pairing code uses a different Iroh relay.\n\nCurrent: ${oldUrl}\nNew: ${newUrl}\n\nSwitch to the new relay?`,

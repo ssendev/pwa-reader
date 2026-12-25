@@ -1167,8 +1167,8 @@ export class SyncManager {
     // -------------------------------------------------------------------------
 
     async startPairingSession() {
-        if (!this.settings.enabled) {
-            throw new Error('Enable P2P sync first to show a pairing code')
+        if (!this.isEnabled) {
+            throw new Error('Enable P2P Sync or GW Sync first to show a pairing code')
         }
         if (!this.node) {
             await this.start()
@@ -1258,8 +1258,8 @@ export class SyncManager {
             }
         }
 
-        if (!this.settings.enabled) {
-            throw new Error('Enable P2P sync first to pair with another device')
+        if (!this.isEnabled) {
+            throw new Error('Enable P2P Sync or GW Sync first to pair with another device')
         }
         if (!this.node) {
             await this.start()
