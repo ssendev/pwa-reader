@@ -18,10 +18,12 @@ use tracing::{debug, info, warn};
 
 use crate::model::{
     GcState, Hlc, NUM_BUCKETS, PROTOCOL_VERSION, ParsedKey, SyncRecord, WirePairDevice,
-    advance_self_seen_from_peer, compute_compacted_floor, compute_local_files_hash,
-    constant_time_eq, encode_pairing_code, gen_compare, is_hlc_at_or_below_floor, key_book_delack,
-    key_dev_member, key_dev_profile, key_dev_relay, merge_gc_state_same_gen, normalize_gc_state,
-    now_ms, parse_pairing_code, parse_sync_key, record_self_local_write, sha256_hex,
+    advance_self_seen_from_peer, compute_compacted_floor, compute_gc_state_hash,
+    compute_local_files_hash, constant_time_eq, decode_gc_data_with_meta, decode_gc_state_value,
+    encode_gc_data, encode_gc_state, encode_pairing_code, gen_compare, is_hlc_at_or_below_floor,
+    key_book_delack, key_dev_member, key_dev_profile, key_dev_relay, merge_gc_state_same_gen,
+    normalize_gc_state, now_ms, parse_pairing_code, parse_sync_key, record_self_local_write,
+    sha256_hex,
 };
 use crate::storage::Store;
 use crate::wire::{
@@ -719,7 +721,7 @@ impl Gateway {
             }
             let pm = store.peer_meta_mut(peer_id);
             pm.last_seen_at = now_ms();
-            if let Some(relay) = msg.get("relayUrl").and_then(|v| v.as_str()) {
+            if let Some(relay) = msg.get("relay").and_then(|v| v.as_str()) {
                 if !relay.is_empty() {
                     pm.relay_hint = relay.to_string();
                 }
@@ -730,6 +732,7 @@ impl Gateway {
         match msg_type {
             "PAIR_WITH_CODE" => self.handle_pair_with_code(&msg, send).await,
             "SYNC_HELLO" => self.handle_sync_hello(peer_id, &msg, send).await,
+            "GET_GC_STATE" => self.handle_get_gc_state(peer_id, &msg, send).await,
             "SYNC_BUCKETS" => self.handle_sync_buckets(&msg, send).await,
             "GET_RECORDS" => self.handle_get_records(&msg, send).await,
             "SYNC_PATCH" => self.handle_sync_patch(peer_id, &msg, send).await,
@@ -989,7 +992,7 @@ impl Gateway {
             &json!({
                 "ok": true,
                 "v": PROTOCOL_VERSION,
-                "localFilesHash": local_files_hash,
+                "files": local_files_hash,
                 "localFileHashes": local_file_hashes,
             }),
             &[],
@@ -1045,7 +1048,7 @@ impl Gateway {
             }
         }
         let final_hash = resp
-            .get("localFilesHash")
+            .get("files")
             .and_then(|v| v.as_str())
             .unwrap_or(remote_hash)
             .to_string();
@@ -1090,24 +1093,124 @@ impl Gateway {
 
     async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
         let remote_files_hash = msg
-            .get("localFilesHash")
+            .get("files")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let relay_hint = msg
-            .get("relayUrl")
+            .get("relay")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let since_seq = msg.get("sinceSeq").and_then(|v| v.as_u64());
-        let remote_gc: Option<GcState> = msg
-            .get("gcState")
-            .and_then(|v| serde_json::from_value::<GcState>(v.clone()).ok())
-            .map(|g| normalize_gc_state(&g));
+        let since_seq = msg.get("since").and_then(|v| v.as_u64());
+        let remote_gc_obj = msg.get("gc").filter(|v| v.is_object());
+        let remote_gc_id = remote_gc_obj
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        let mut step1_forward: Vec<SyncRecord> = Vec::new();
+
+        let (local_files_hash, root_hash, seq, local_gc_hash, reply_gc_data, delta_records) = {
+            let mut store = self.store.lock().await;
+            let initial_gc_hash = compute_gc_state_hash(store.gc_state());
+            let gc_matches = remote_gc_id.is_some_and(|h| h == initial_gc_hash);
+
+            if gc_matches && !store.gc_state().group_id.is_empty() {
+                let remote_gc = decode_gc_data_with_meta(remote_gc_obj, store.gc_state());
+                if merge_gc_state_same_gen(
+                    store.gc_state_mut(),
+                    &remote_gc,
+                    &self.endpoint_id,
+                ) {
+                    let _ = store.persist_gc_state();
+                }
+                if let Ok((step1, _)) = store.run_compaction(&self.endpoint_id) {
+                    step1_forward = step1;
+                }
+            }
+
+            let fh = compute_local_files_hash(&store.local_file_hashes());
+            let sh = store.compute_hashes();
+            let cur_seq = store.current_seq();
+            let gc_hash = compute_gc_state_hash(store.gc_state());
+            let same_gen = gc_matches && !store.gc_state().group_id.is_empty();
+            let gc_data = if gc_matches && remote_gc_id == Some(gc_hash.as_str()) {
+                let d = encode_gc_data(store.gc_state());
+                (!d.is_empty()).then_some(d)
+            } else {
+                None
+            };
+            let delta = if same_gen {
+                since_seq.and_then(|s| {
+                    if s < cur_seq {
+                        let (recs, overflow) = store.records_since_seq(s, RECORD_BATCH_SIZE);
+                        if !overflow && !recs.is_empty() {
+                            Some(recs)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            (fh, sh.root_hash, cur_seq, gc_hash, gc_data, delta)
+        };
+
+        let mut gc_obj = match reply_gc_data {
+            Some(d) => serde_json::to_value(&d).unwrap_or_else(|_| json!({})),
+            None => json!({}),
+        };
+        if let Some(map) = gc_obj.as_object_mut() {
+            map.insert("id".to_string(), json!(local_gc_hash));
+        }
+
+        let my_relay = self.relay_url();
+        let mut reply_obj = json!({
+            "type": "SYNC_HELLO_ACK",
+            "v": PROTOCOL_VERSION,
+            "ok": true,
+            "root": root_hash,
+            "files": local_files_hash,
+            "seq": seq,
+            "gc": gc_obj,
+        });
+        if !my_relay.is_empty() {
+            if let Some(map) = reply_obj.as_object_mut() {
+                map.insert("relay".to_string(), json!(my_relay));
+            }
+        }
+        if let Some(dr) = delta_records {
+            if let Some(map) = reply_obj.as_object_mut() {
+                map.insert("deltaRecords".to_string(), json!(dr));
+            }
+        }
+        Self::reply(send, &reply_obj, &[]).await;
+
+        if !step1_forward.is_empty() {
+            self.forward_records_to_other_peers("", &step1_forward).await;
+        }
+
+        if let Some(rfh) = remote_files_hash {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.sync_peer_local_files(&pid, relay_hint.as_deref(), &rfh)
+                    .await;
+            });
+        }
+    }
+
+    async fn handle_get_gc_state(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
+        let since_seq = msg.get("since").and_then(|v| v.as_u64());
+        let remote_gc: Option<GcState> = msg.get("gcState").and_then(decode_gc_state_value);
 
         let mut trigger_catch_up = false;
         let mut step1_forward: Vec<SyncRecord> = Vec::new();
 
-        let (local_files_hash, root_hash, seq, gc_state_out, delta_records) = {
+        let (root_hash, seq, gc_state_out, local_gc_hash, delta_records) = {
             let mut store = self.store.lock().await;
             let mut same_gen = false;
 
@@ -1142,10 +1245,10 @@ impl Gateway {
                 }
             }
 
-            let fh = compute_local_files_hash(&store.local_file_hashes());
             let sh = store.compute_hashes();
             let cur_seq = store.current_seq();
             let gc_snap = store.gc_state().clone();
+            let gc_hash = compute_gc_state_hash(&gc_snap);
             let delta = if same_gen {
                 since_seq.and_then(|s| {
                     if s < cur_seq {
@@ -1162,19 +1265,17 @@ impl Gateway {
             } else {
                 None
             };
-            (fh, sh.root_hash, cur_seq, gc_snap, delta)
+            (sh.root_hash, cur_seq, gc_snap, gc_hash, delta)
         };
 
         let mut reply_obj = json!({
-            "type": "SYNC_HELLO_ACK",
+            "type": "GET_GC_STATE_ACK",
             "v": PROTOCOL_VERSION,
             "ok": true,
-            "relayUrl": self.relay_url(),
-            "isGateway": true,
-            "rootHash": root_hash,
-            "localFilesHash": local_files_hash,
+            "root": root_hash,
             "seq": seq,
-            "gcState": gc_state_out,
+            "gc": { "id": local_gc_hash },
+            "gcState": encode_gc_state(&gc_state_out),
         });
         if let Some(dr) = delta_records {
             if let Some(map) = reply_obj.as_object_mut() {
@@ -1192,15 +1293,6 @@ impl Gateway {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 gw.sync_with_peer(&pid).await;
-            });
-        }
-
-        if let Some(rfh) = remote_files_hash {
-            let gw = Arc::clone(self);
-            let pid = peer_id.to_string();
-            tokio::spawn(async move {
-                gw.sync_peer_local_files(&pid, relay_hint.as_deref(), &rfh)
-                    .await;
             });
         }
     }
@@ -1587,22 +1679,32 @@ impl Gateway {
             Some(relay_url.as_str())
         };
 
+        let local_gc_hash = compute_gc_state_hash(&local_gc);
+        let local_gc_data = encode_gc_data(&local_gc);
+        let mut gc_obj = serde_json::to_value(&local_gc_data).unwrap_or_else(|_| json!({}));
+        if let Some(map) = gc_obj.as_object_mut() {
+            map.insert("id".to_string(), json!(local_gc_hash));
+        }
+        let my_relay = self.relay_url();
         let mut hello_req = json!({
             "type": "SYNC_HELLO",
             "v": PROTOCOL_VERSION,
-            "relayUrl": self.relay_url(),
-            "isGateway": true,
-            "rootHash": state_hashes.root_hash,
-            "localFilesHash": local_files_hash,
-            "gcState": local_gc,
+            "root": state_hashes.root_hash,
+            "files": local_files_hash,
+            "gc": gc_obj,
         });
+        if !my_relay.is_empty() {
+            if let Some(map) = hello_req.as_object_mut() {
+                map.insert("relay".to_string(), json!(my_relay));
+            }
+        }
         if let Some(s) = since_seq {
             if let Some(map) = hello_req.as_object_mut() {
-                map.insert("sinceSeq".to_string(), json!(s));
+                map.insert("since".to_string(), json!(s));
             }
         }
 
-        // 1. 1-RTT SYNC_HELLO
+        // 1. 1-RTT SYNC_HELLO (gc.id hashes static header; {base,floor,seen} folded into gc)
         let (hello_resp, _) = self
             .send_rpc(
                 peer_id,
@@ -1629,21 +1731,81 @@ impl Gateway {
             let mut store = self.store.lock().await;
             let pm = store.peer_meta_mut(peer_id);
             pm.last_seen_at = now_ms();
-            if let Some(r) = hello_ack.get("relayUrl").and_then(|v| v.as_str()) {
+            if let Some(r) = hello_ack.get("relay").and_then(|v| v.as_str()) {
                 if !r.is_empty() {
                     pm.relay_hint = r.to_string();
                 }
             }
-            if let Some(seq) = hello_ack.get("seq").and_then(|v| v.as_u64()) {
-                pm.last_remote_seq = Some(seq);
-            }
             let _ = store.persist_peer_meta(peer_id);
         }
 
-        let remote_gc: Option<GcState> = hello_ack
-            .get("gcState")
-            .and_then(|v| serde_json::from_value::<GcState>(v.clone()).ok())
-            .map(|g| normalize_gc_state(&g));
+        let mut remote_root_hash = hello_ack
+            .get("root")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut remote_seq = hello_ack.get("seq").and_then(|v| v.as_u64());
+        let mut remote_delta_records: Option<Vec<SyncRecord>> = hello_ack
+            .get("deltaRecords")
+            .and_then(|v| serde_json::from_value::<Vec<SyncRecord>>(v.clone()).ok());
+
+        let ack_gc_obj = hello_ack.get("gc").filter(|v| v.is_object());
+        let remote_gc: Option<GcState> = if ack_gc_obj
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| !h.is_empty() && h == local_gc_hash)
+        {
+            Some(decode_gc_data_with_meta(ack_gc_obj, &local_gc))
+        } else {
+            let fresh_local_gc = self.store.lock().await.gc_state().clone();
+            let mut gc_req = json!({
+                "type": "GET_GC_STATE",
+                "v": PROTOCOL_VERSION,
+                "gcState": encode_gc_state(&fresh_local_gc),
+            });
+            if let Some(s) = since_seq {
+                if let Some(map) = gc_req.as_object_mut() {
+                    map.insert("since".to_string(), json!(s));
+                }
+            }
+            let (gc_resp, _) = self
+                .send_rpc(
+                    peer_id,
+                    relay_hint,
+                    &gc_req.to_string(),
+                    &[],
+                    MAX_RPC_BODY_BYTES,
+                )
+                .await?;
+            let gc_ack: Value = serde_json::from_str(&gc_resp)?;
+            if !gc_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                bail!(
+                    "GET_GC_STATE failed: {}",
+                    gc_ack
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                );
+            }
+            if let Some(rh) = gc_ack
+                .get("root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                remote_root_hash = rh.to_string();
+            }
+            if let Some(s) = gc_ack.get("seq").and_then(|v| v.as_u64()) {
+                remote_seq = Some(s);
+            }
+            if let Some(dv) = gc_ack.get("deltaRecords") {
+                if let Ok(recs) = serde_json::from_value::<Vec<SyncRecord>>(dv.clone()) {
+                    if !recs.is_empty() {
+                        remote_delta_records = Some(recs);
+                    }
+                }
+            }
+            gc_ack.get("gcState").and_then(decode_gc_state_value)
+        };
 
         // Check generation alignment before exchanging/merging records
         if let Some(ref rgc) = remote_gc {
@@ -1688,26 +1850,26 @@ impl Gateway {
             }
         }
 
-        if let Some(delta_val) = hello_ack.get("deltaRecords") {
-            if let Ok(delta_recs) = serde_json::from_value::<Vec<SyncRecord>>(delta_val.clone()) {
-                if !delta_recs.is_empty() {
-                    self.apply_incoming_records(peer_id, &delta_recs, None)
-                        .await;
-                    state_hashes = self.store.lock().await.compute_hashes();
-                }
+        if let Some(seq) = remote_seq {
+            let mut store = self.store.lock().await;
+            store.peer_meta_mut(peer_id).last_remote_seq = Some(seq);
+            let _ = store.persist_peer_meta(peer_id);
+        }
+
+        if let Some(delta_recs) = remote_delta_records {
+            if !delta_recs.is_empty() {
+                self.apply_incoming_records(peer_id, &delta_recs, None)
+                    .await;
+                state_hashes = self.store.lock().await.compute_hashes();
             }
         }
 
-        if let Some(rfh) = hello_ack.get("localFilesHash").and_then(|v| v.as_str()) {
+        if let Some(rfh) = hello_ack.get("files").and_then(|v| v.as_str()) {
             self.sync_peer_local_files(peer_id, relay_hint, rfh).await;
         }
 
         // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
-        if hello_ack
-            .get("rootHash")
-            .and_then(|v| v.as_str())
-            .is_some_and(|h| h == state_hashes.root_hash)
-        {
+        if !remote_root_hash.is_empty() && remote_root_hash == state_hashes.root_hash {
             if let Some(ref rgc) = remote_gc {
                 if !rgc.group_id.is_empty() && local_gc.group_id == rgc.group_id {
                     let mut store = self.store.lock().await;
@@ -2858,15 +3020,19 @@ impl Gateway {
             (fh, sh.root_hash, active)
         };
 
-        let payload = json!({
+        let my_relay = self.relay_url();
+        let mut payload_obj = json!({
             "type": "SYNC_HELLO",
             "v": PROTOCOL_VERSION,
-            "relayUrl": self.relay_url(),
-            "isGateway": true,
-            "rootHash": root_hash,
-            "localFilesHash": local_files_hash,
-        })
-        .to_string();
+            "root": root_hash,
+            "files": local_files_hash,
+        });
+        if !my_relay.is_empty() {
+            if let Some(map) = payload_obj.as_object_mut() {
+                map.insert("relay".to_string(), json!(my_relay));
+            }
+        }
+        let payload = payload_obj.to_string();
 
         for (peer_id, relay) in peers {
             if !self.is_peer_connected(&peer_id).await {

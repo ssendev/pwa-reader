@@ -18,6 +18,11 @@ import {
     deriveInitialGroupId,
     genCompare,
     normalizeGcState,
+    encodeGcState,
+    encodeGcData,
+    decodeGcDataWithMeta,
+    computeGcStateHash,
+    pruneRetiredSeenRows,
     mergeGcStateSameGen,
     recordSelfLocalWrite,
     advanceSelfSeenFromPeer,
@@ -30,8 +35,8 @@ import {
     computeCompactionDeletes,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 10 and NUM_BUCKETS is 64', () => {
-    assert.equal(PROTOCOL_VERSION, 10)
+test('PROTOCOL_VERSION is 16 and NUM_BUCKETS is 64', () => {
+    assert.equal(PROTOCOL_VERSION, 16)
     assert.equal(NUM_BUCKETS, 64)
 })
 
@@ -496,4 +501,128 @@ test('3-node cluster compacts single-key tombstones & 2-step books without resur
     assert.equal(E.records.has(Keys.bookMeta('book1')), true, 'brand-new device E must receive live book1')
     assert.equal(E.records.has(Keys.bookmark('book1', 'cfi_new')), true, 'brand-new device E must receive cfi_new')
     assert.equal(E.records.has(Keys.bookmark('book1', 'cfi_old')), false, 'brand-new device E must not have purged cfi_old')
+})
+
+test('compact gcState encoding uses min-base deltas, round-trips losslessly, and matches Rust byte-for-byte + gcHash', async () => {
+    const gcFloor = {
+        devA: { wall: 1000, counter: 0, node: 'devA' },
+        devB: { wall: 2000, counter: 2, node: 'devB' },
+        devC: { wall: 3000, counter: 0, node: 'devC' },
+        local: { wall: 500, counter: 0, node: 'local' },
+    }
+    const abRow = {
+        ...gcFloor,
+        devA: { wall: 1500, counter: 1, node: 'devA' },
+        devB: { wall: 2500, counter: 0, node: 'devB' },
+    }
+    const dRow = {
+        devA: gcFloor.devA,
+        devB: gcFloor.devB,
+        devC: gcFloor.devC,
+    }
+    const eRow = {
+        devE: { wall: 9000, counter: 0, node: 'devE' },
+    }
+    const state = {
+        groupId: 'grp-compact-1',
+        gen: 2,
+        genId: 'devA:999',
+        seenMatrix: {
+            devA: abRow,
+            devB: abRow,
+            devC: { ...gcFloor },
+            devD: dRow,
+            devE: eRow,
+        },
+        gcFloor,
+    }
+
+    const encoded = encodeGcState(state)
+    // Verify base = min wall (500) and floor entries are deltas from base
+    assert.equal(encoded.base, 500)
+    // nodes = ['devA', 'devB', 'devC', 'devD', 'devE', 'local']
+    assert.deepEqual(encoded.floor, [500, [1500, 2], 2500, null, null, 0])
+    // Verify lossless round-trip
+    assert.deepEqual(normalizeGcState(encoded), state)
+    // Legacy v10 verbose format still decodes identically
+    assert.deepEqual(normalizeGcState(state), state)
+
+    // Verify exact JS <-> Rust parity on compact wire JSON AND static-meta gcHash
+    const jsGcHash = await computeGcStateHash(state)
+    const out = execFileSync(
+        'cargo',
+        ['test', '--manifest-path', 'sync-gateway/Cargo.toml', 'compact_gc_state_roundtrip_legacy_and_parity', '--', '--nocapture'],
+        { encoding: 'utf8' },
+    )
+    const match = out.match(/COMPACT_GC_PARITY_V14 hash=([0-9a-f]+) json=(\{[^\r\n]+\})/)
+    assert.ok(match, `Expected COMPACT_GC_PARITY_V14 line in cargo output, got:\n${out}`)
+    assert.equal(jsGcHash, match[1], 'gcHash mismatch between JS and Rust')
+    assert.equal(canonicalJson(encoded), match[2], 'Compact gcState JSON mismatch between JS and Rust')
+
+    // Mutating timestamps with the same {groupId, gen, genId, nodes} keeps gcHash unchanged
+    // and round-trips losslessly through inline encodeGcData + decodeGcDataWithMeta
+    const updatedState = {
+        ...state,
+        seenMatrix: {
+            ...state.seenMatrix,
+            devA: { ...state.seenMatrix.devA, devA: { wall: 9999, counter: 3, node: 'devA' } },
+        },
+    }
+    assert.equal(await computeGcStateHash(updatedState), jsGcHash)
+    const inlineGc = encodeGcData(updatedState)
+    assert.equal('nodes' in inlineGc, false)
+    assert.equal('groupId' in inlineGc, false)
+    assert.deepEqual(decodeGcDataWithMeta(inlineGc, state), updatedState)
+
+    // Adding a new node changes gcHash (triggers GET_GC_STATE)
+    const expandedState = {
+        ...state,
+        seenMatrix: {
+            ...state.seenMatrix,
+            devNew: { devNew: { wall: 10000, counter: 0, node: 'devNew' } },
+        },
+    }
+    assert.notEqual(await computeGcStateHash(expandedState), jsGcHash)
+
+    // Edge cases: empty state and zero-wall non-empty-node HLC
+    const emptyEncoded = encodeGcState(normalizeGcState(null))
+    assert.deepEqual(emptyEncoded, { groupId: '', gen: 1 })
+    assert.deepEqual(normalizeGcState(emptyEncoded), { groupId: '', gen: 1, genId: '', seenMatrix: {}, gcFloor: {} })
+
+    const zeroWallState = {
+        groupId: 'grp-edge',
+        gen: 1,
+        genId: '',
+        seenMatrix: { devA: { devA: { wall: 0, counter: 0, node: 'devA' } } },
+        gcFloor: {},
+    }
+    assert.deepEqual(normalizeGcState(encodeGcState(zeroWallState)), zeroWallState)
+
+    // Retired-row pruning removes retired rows while keeping self and gcFloor
+    const pruned = pruneRetiredSeenRows(state, ['devD', 'devA'], 'devA')
+    assert.equal(pruned.changed, true)
+    assert.equal(Boolean(pruned.state.seenMatrix.devA), true)
+    assert.equal(Boolean(pruned.state.seenMatrix.devD), false)
+    assert.deepEqual(pruned.state.gcFloor, state.gcFloor)
+
+    // Size benchmark: realistic 6-device cluster with 64-char hex EndpointIds
+    const ids = Array.from({ length: 6 }, (_, i) => i.toString(16).repeat(64))
+    const bigFloor = {}
+    for (let i = 0; i < ids.length; i++) {
+        bigFloor[ids[i]] = { wall: 1735149000000 + i * 1000, counter: 0, node: ids[i] }
+    }
+    const converged = {
+        groupId: 'a1b2c3d4e5f67890',
+        gen: 1,
+        genId: '',
+        gcFloor: bigFloor,
+        seenMatrix: Object.fromEntries(ids.map(id => [id, { ...bigFloor }])),
+    }
+    const encodedBig = encodeGcState(converged)
+    assert.equal(encodedBig.base, 1735149000000)
+    assert.deepEqual(encodedBig.floor, [0, 1000, 2000, 3000, 4000, 5000])
+    const verboseBytes = JSON.stringify(converged).length
+    const compactBytes = JSON.stringify(encodedBig).length
+    assert.ok(compactBytes * 12 < verboseBytes, `Expected >12x reduction, got ${verboseBytes} -> ${compactBytes}`)
+    assert.deepEqual(normalizeGcState(encodedBig), converged)
 })

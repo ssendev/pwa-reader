@@ -86,6 +86,11 @@ import {
     deriveInitialGroupId,
     genCompare,
     normalizeGcState,
+    encodeGcState,
+    encodeGcData,
+    decodeGcDataWithMeta,
+    computeGcStateHash,
+    pruneRetiredSeenRows,
     mergeGcStateSameGen,
     recordSelfLocalWrite,
     advanceSelfSeenFromPeer,
@@ -692,7 +697,7 @@ export class SyncManager {
                 await saveSyncSettings(this.settings)
             }
             if (gcChanged) {
-                await saveGcState(this.gcState)
+                await saveGcState(encodeGcState(this.gcState))
             }
             await this._projectRecordsLocked(written, { sourcePeerId: null })
             return { written }
@@ -1470,7 +1475,7 @@ export class SyncManager {
         }
 
         if (gcChanged) {
-            await saveGcState(this.gcState)
+            await saveGcState(encodeGcState(this.gcState))
         }
         let settingsDirty = lastLocalChanged
         const nextSettings = { ...(this.settings || {}) }
@@ -1502,7 +1507,7 @@ export class SyncManager {
                 gen: 1,
                 genId: '',
             })
-            await saveGcState(this.gcState)
+            await saveGcState(encodeGcState(this.gcState))
             this.settings = {
                 ...this.settings,
                 lastGroupId: hex,
@@ -1532,13 +1537,18 @@ export class SyncManager {
         if (!this.endpointId || !this.gcState.groupId) return { step1Written: [], deletedCount: 0 }
         let allRecords = await getAllSyncRecords()
         const activeIds = []
+        const retiredIds = []
         for (const r of allRecords) {
             const p = parseSyncKey(r.key)
-            if (p?.kind === 'device' && p.field === 'member' && r.value?.active) {
-                activeIds.push(p.deviceId)
+            if (p?.kind === 'device' && p.field === 'member') {
+                if (r.value?.active) activeIds.push(p.deviceId)
+                else retiredIds.push(p.deviceId)
             }
         }
         if (!activeIds.length) return { step1Written: [], deletedCount: 0 }
+
+        const pruned = pruneRetiredSeenRows(this.gcState, retiredIds, this.endpointId)
+        this.gcState = pruned.state
 
         const { state: nextGc, stable, changed: floorChanged } = advanceGcFloor(this.gcState, activeIds)
         this.gcState = nextGc
@@ -1587,8 +1597,8 @@ export class SyncManager {
             await this._cleanupMaterializedDeletedKeysLocked(toDelete)
         }
 
-        if (floorChanged || step1Written.length > 0 || deletedCount > 0) {
-            await saveGcState(this.gcState)
+        if (pruned.changed || floorChanged || step1Written.length > 0 || deletedCount > 0) {
+            await saveGcState(encodeGcState(this.gcState))
         }
 
         return { step1Written: step1Written.map(stripSeq), deletedCount }
@@ -1785,7 +1795,7 @@ export class SyncManager {
                 seenMatrix: this.endpointId && Object.keys(selfRow).length ? { [this.endpointId]: selfRow } : {},
                 gcFloor: {},
             })
-            await saveGcState(this.gcState)
+            await saveGcState(encodeGcState(this.gcState))
 
             const latestSeq = await getLatestSyncSeq()
             this.settings = {
@@ -2778,7 +2788,7 @@ export class SyncManager {
             if (oldEndpointId) await deleteDevice(oldEndpointId)
             await clearSyncRecords()
             this.gcState = normalizeGcState(null)
-            await saveGcState(this.gcState)
+            await saveGcState(encodeGcState(this.gcState))
         })
         this._savePeerCaches()
         this._pendingRejoin = null
@@ -2850,8 +2860,8 @@ export class SyncManager {
         }
 
         // Update purely local ephemeral transport hints (NEVER mutate synced CRDT records here!)
-        if (typeof msg.relayUrl === 'string' && msg.relayUrl) {
-            this.peerRelayHints.set(peerId, msg.relayUrl)
+        if (typeof msg.relay === 'string' && msg.relay) {
+            this.peerRelayHints.set(peerId, msg.relay)
         }
         await this._withSyncLock(async () => {
             const fresh = await getPeer(peerId)
@@ -2863,6 +2873,9 @@ export class SyncManager {
         switch (msg.type) {
             case 'SYNC_HELLO':
                 await this._handleSyncHello(peerId, msg, responder)
+                break
+            case 'GET_GC_STATE':
+                await this._handleGetGcState(peerId, msg, responder)
                 break
             case 'SYNC_BUCKETS':
                 await this._handleSyncBuckets(msg, responder)
@@ -2956,11 +2969,11 @@ export class SyncManager {
 
     async _handleGetLocalFiles(responder) {
         const localFileHashes = await this._localFileHashes()
-        const localFilesHash = await computeLocalFilesHash(localFileHashes)
+        const files = await computeLocalFilesHash(localFileHashes)
         await responder.reply(JSON.stringify({
             ok: true,
             v: PROTOCOL_VERSION,
-            localFilesHash,
+            files,
             localFileHashes,
         }), null)
     }
@@ -3025,7 +3038,7 @@ export class SyncManager {
             const hdr = JSON.parse(resp.headerJson)
             if (hdr.ok && Array.isArray(hdr.localFileHashes)) {
                 this.peerAvailableFiles.set(peerId, new Set(hdr.localFileHashes))
-                this.peerLocalFilesHash.set(peerId, typeof hdr.localFilesHash === 'string' ? hdr.localFilesHash : h)
+                this.peerLocalFilesHash.set(peerId, typeof hdr.files === 'string' ? hdr.files : h)
                 this._savePeerCaches()
             }
         } catch (err) {
@@ -3034,14 +3047,81 @@ export class SyncManager {
     }
 
     async _handleSyncHello(peerId, msg, responder) {
-        if (typeof msg.localFilesHash === 'string') {
-            const remoteHash = msg.localFilesHash
+        if (typeof msg.files === 'string') {
+            const remoteHash = msg.files
             if (remoteHash !== this.peerLocalFilesHash.get(peerId)) {
-                const relayHint = msg.relayUrl || null
+                const relayHint = msg.relay || null
                 this._syncPeerLocalFiles(peerId, relayHint, remoteHash).catch(() => {})
             }
         }
 
+        const remoteGcObj = msg.gc && typeof msg.gc === 'object' ? msg.gc : null
+        const remoteGcId = typeof remoteGcObj?.id === 'string' ? remoteGcObj.id : ''
+        let gcMatches = false
+        let step1Push = []
+        let compactedAny = false
+
+        await this._withSyncLock(async () => {
+            if (remoteGcId) {
+                const curHash = await computeGcStateHash(this.gcState)
+                if (remoteGcId === curHash) {
+                    gcMatches = true
+                    if (this.gcState.groupId) {
+                        const remoteGc = decodeGcDataWithMeta(remoteGcObj, this.gcState)
+                        const merged = mergeGcStateSameGen(this.gcState, remoteGc, this.endpointId)
+                        if (merged.changed) {
+                            this.gcState = merged.state
+                            await saveGcState(encodeGcState(this.gcState))
+                        }
+                        const comp = await this._runCompactionLocked()
+                        step1Push = comp.step1Written
+                        compactedAny = comp.deletedCount > 0
+                    }
+                }
+            }
+        })
+
+        const [localFileHashes, snap, localGcHash] = await Promise.all([
+            this._localFileHashes(),
+            this._loadSyncSnapshot(),
+            computeGcStateHash(this.gcState),
+        ])
+        const files = await computeLocalFilesHash(localFileHashes)
+        const sameGen = Boolean(gcMatches && this.gcState.groupId)
+        const gcData = (gcMatches && localGcHash === remoteGcId) ? encodeGcData(this.gcState) : {}
+        const relay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
+
+        let deltaRecords = null
+        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < snap.seq) {
+            const { records, overflow } = await getSyncRecordsSinceSeq(msg.since, RECORD_BATCH_SIZE)
+            if (!overflow && records.length > 0) {
+                deltaRecords = records.map(stripSeq)
+            }
+        }
+
+        await responder.reply(JSON.stringify({
+            type: 'SYNC_HELLO_ACK',
+            v: PROTOCOL_VERSION,
+            ok: true,
+            ...(relay ? { relay } : {}),
+            root: snap.rootHash,
+            files,
+            seq: snap.seq,
+            gc: { id: localGcHash, ...gcData },
+            ...(deltaRecords ? { deltaRecords } : {}),
+        }), null)
+
+        if (compactedAny) {
+            this._gcLocalBlobs().catch(() => {})
+            this.callbacks.onLibraryChanged?.()
+            this.callbacks.onThemesOrFontsChanged?.()
+        }
+        if (step1Push.length > 0) {
+            this._pushRecordsToOnlinePeers(step1Push).catch(() => {})
+        }
+    }
+
+    async _handleGetGcState(peerId, msg, responder) {
         const remoteGc = msg.gcState ? normalizeGcState(msg.gcState) : null
         let triggerCatchUp = false
         let step1Push = []
@@ -3055,7 +3135,7 @@ export class SyncManager {
                         const merged = mergeGcStateSameGen(this.gcState, remoteGc, this.endpointId)
                         if (merged.changed) {
                             this.gcState = merged.state
-                            await saveGcState(this.gcState)
+                            await saveGcState(encodeGcState(this.gcState))
                         }
                         const comp = await this._runCompactionLocked()
                         step1Push = comp.step1Written
@@ -3069,11 +3149,10 @@ export class SyncManager {
             }
         })
 
-        const [localFileHashes, snap] = await Promise.all([
-            this._localFileHashes(),
+        const [snap, localGcHash] = await Promise.all([
             this._loadSyncSnapshot(),
+            computeGcStateHash(this.gcState),
         ])
-        const localFilesHash = await computeLocalFilesHash(localFileHashes)
 
         const sameGen = Boolean(
             remoteGc
@@ -3083,23 +3162,21 @@ export class SyncManager {
         )
 
         let deltaRecords = null
-        if (sameGen && typeof msg.sinceSeq === 'number' && Number.isFinite(msg.sinceSeq) && msg.sinceSeq >= 0 && msg.sinceSeq < snap.seq) {
-            const { records, overflow } = await getSyncRecordsSinceSeq(msg.sinceSeq, RECORD_BATCH_SIZE)
+        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < snap.seq) {
+            const { records, overflow } = await getSyncRecordsSinceSeq(msg.since, RECORD_BATCH_SIZE)
             if (!overflow && records.length > 0) {
                 deltaRecords = records.map(stripSeq)
             }
         }
 
         await responder.reply(JSON.stringify({
-            type: 'SYNC_HELLO_ACK',
+            type: 'GET_GC_STATE_ACK',
             v: PROTOCOL_VERSION,
             ok: true,
-            relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
-            isGateway: false,
-            rootHash: snap.rootHash,
-            localFilesHash,
+            root: snap.rootHash,
             seq: snap.seq,
-            gcState: this.gcState,
+            gc: { id: localGcHash },
+            gcState: encodeGcState(this.gcState),
             ...(deltaRecords ? { deltaRecords } : {}),
         }), null)
 
@@ -3644,29 +3721,32 @@ export class SyncManager {
         try {
             this.peerErrors.delete(peerId)
             const relayHint = this._relayHintForPeer(peer)
-            const [localFileHashes, initialSnap] = await Promise.all([
+            const localGcAtStart = this.gcState
+            const localGcData = encodeGcData(localGcAtStart)
+            const [localFileHashes, initialSnap, localGcHash] = await Promise.all([
                 this._localFileHashes(),
                 this._loadSyncSnapshot(),
+                computeGcStateHash(localGcAtStart),
             ])
             let snap = initialSnap
-            const localFilesHash = await computeLocalFilesHash(localFileHashes)
-            const sinceSeq = this.peerLastRemoteSeq.has(peerId)
+            const files = await computeLocalFilesHash(localFileHashes)
+            const since = this.peerLastRemoteSeq.has(peerId)
                 ? this.peerLastRemoteSeq.get(peerId)
                 : null
+            const relay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
 
-            // 1. 1-RTT SYNC_HELLO (carries out-of-band gcState)
+            // 1. 1-RTT SYNC_HELLO (gc.id hashes static header; {base,floor,seen} folded into gc)
             const helloResp = await this.node.send_rpc(
                 peerId,
                 relayHint,
                 JSON.stringify({
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
-                    relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
-                    isGateway: false,
-                    rootHash: snap.rootHash,
-                    localFilesHash,
-                    gcState: this.gcState,
-                    ...(sinceSeq !== null ? { sinceSeq } : {}),
+                    ...(relay ? { relay } : {}),
+                    root: snap.rootHash,
+                    files,
+                    gc: { id: localGcHash, ...localGcData },
+                    ...(since !== null ? { since } : {}),
                 }),
                 null,
             )
@@ -3679,15 +3759,47 @@ export class SyncManager {
             this.peerErrors.delete(peerId)
 
             // Update ephemeral local connection hint & lastSeenAt (never touches syncRecords!)
-            if (typeof helloAck.relayUrl === 'string' && helloAck.relayUrl) {
-                this.peerRelayHints.set(peerId, helloAck.relayUrl)
+            if (typeof helloAck.relay === 'string' && helloAck.relay) {
+                this.peerRelayHints.set(peerId, helloAck.relay)
             }
             await this._withSyncLock(async () => {
                 const freshPeer = await getDeviceRecord(peerId)
                 if (freshPeer) await saveDevice({ ...freshPeer, lastSeenAt: Date.now() })
             })
 
-            const remoteGc = helloAck.gcState ? normalizeGcState(helloAck.gcState) : null
+            let remoteRootHash = typeof helloAck.root === 'string' ? helloAck.root : ''
+            let remoteSeq = typeof helloAck.seq === 'number' ? helloAck.seq : null
+            let remoteDeltaRecords = Array.isArray(helloAck.deltaRecords) ? helloAck.deltaRecords : null
+            let remoteGc = null
+
+            const ackGcObj = helloAck.gc && typeof helloAck.gc === 'object' ? helloAck.gc : null
+            if (typeof ackGcObj?.id === 'string' && ackGcObj.id && ackGcObj.id === localGcHash) {
+                remoteGc = decodeGcDataWithMeta(ackGcObj, localGcAtStart)
+            } else {
+                const gcResp = await this.node.send_rpc(
+                    peerId,
+                    relayHint,
+                    JSON.stringify({
+                        type: 'GET_GC_STATE',
+                        v: PROTOCOL_VERSION,
+                        gcState: encodeGcState(this.gcState),
+                        ...(since !== null ? { since } : {}),
+                    }),
+                    null,
+                )
+                const gcAck = JSON.parse(gcResp.headerJson)
+                if (!gcAck.ok) throw new Error(gcAck.error || 'GET_GC_STATE failed')
+                remoteGc = gcAck.gcState ? normalizeGcState(gcAck.gcState) : null
+                if (typeof gcAck.root === 'string' && gcAck.root) {
+                    remoteRootHash = gcAck.root
+                }
+                if (typeof gcAck.seq === 'number') {
+                    remoteSeq = gcAck.seq
+                }
+                if (Array.isArray(gcAck.deltaRecords) && gcAck.deltaRecords.length > 0) {
+                    remoteDeltaRecords = gcAck.deltaRecords
+                }
+            }
 
             // Check generation / group alignment BEFORE exchanging or merging any records
             if (remoteGc && remoteGc.groupId) {
@@ -3728,7 +3840,7 @@ export class SyncManager {
                     const merged = mergeGcStateSameGen(this.gcState, remoteGc, this.endpointId)
                     if (merged.changed) {
                         this.gcState = merged.state
-                        await saveGcState(this.gcState)
+                        await saveGcState(encodeGcState(this.gcState))
                     }
                     const comp = await this._runCompactionLocked()
                     step1Push = comp.step1Written
@@ -3739,26 +3851,26 @@ export class SyncManager {
                 }
             }
 
-            if (typeof helloAck.seq === 'number') {
-                this.peerLastRemoteSeq.set(peerId, helloAck.seq)
+            if (remoteSeq !== null) {
+                this.peerLastRemoteSeq.set(peerId, remoteSeq)
                 this._savePeerCaches()
             }
-            if (Array.isArray(helloAck.deltaRecords) && helloAck.deltaRecords.length > 0) {
-                await this._applyIncomingRecords(peerId, helloAck.deltaRecords)
+            if (Array.isArray(remoteDeltaRecords) && remoteDeltaRecords.length > 0) {
+                await this._applyIncomingRecords(peerId, remoteDeltaRecords)
                 snap = await this._loadSyncSnapshot()
             }
-            if (typeof helloAck.localFilesHash === 'string') {
-                await this._syncPeerLocalFiles(peerId, relayHint, helloAck.localFilesHash)
+            if (typeof helloAck.files === 'string') {
+                await this._syncPeerLocalFiles(peerId, relayHint, helloAck.files)
             }
 
             // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
-            if (helloAck.rootHash && helloAck.rootHash === snap.rootHash) {
+            if (remoteRootHash && remoteRootHash === snap.rootHash) {
                 if (remoteGc && remoteGc.groupId && this.gcState.groupId === remoteGc.groupId) {
                     await this._withSyncLock(async () => {
                         const adv = advanceSelfSeenFromPeer(this.gcState, this.endpointId, peerId, remoteGc)
                         if (adv.changed) {
                             this.gcState = adv.state
-                            await saveGcState(this.gcState)
+                            await saveGcState(encodeGcState(this.gcState))
                         }
                         if (this.settings && snap.seq > (this.settings.lastSyncedSeq || 0)) {
                             this.settings = { ...this.settings, lastSyncedSeq: snap.seq }
@@ -4309,7 +4421,7 @@ export class SyncManager {
                 }
             }
             this.gcState = nextGc
-            await saveGcState(this.gcState)
+            await saveGcState(encodeGcState(this.gcState))
 
             this.settings = {
                 ...this.settings,
@@ -4632,7 +4744,8 @@ export class SyncManager {
             this._localFileHashes(),
             this._loadSyncSnapshot(),
         ])
-        const localFilesHash = await computeLocalFilesHash(localFileHashes)
+        const files = await computeLocalFilesHash(localFileHashes)
+        const relay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
         const peers = await getAllPeers(this.endpointId)
         for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
@@ -4641,10 +4754,9 @@ export class SyncManager {
                 JSON.stringify({
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
-                    relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
-                    isGateway: false,
-                    rootHash: snap.rootHash,
-                    localFilesHash,
+                    ...(relay ? { relay } : {}),
+                    root: snap.rootHash,
+                    files,
                 }),
                 null,
             ).catch(() => {})

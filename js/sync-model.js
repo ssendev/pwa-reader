@@ -5,7 +5,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 10
+export const PROTOCOL_VERSION = 16
 export const NUM_BUCKETS = 64
 export const MAX_POSITION_HISTORY = 10
 
@@ -394,15 +394,114 @@ export function normalizeHlcMap(raw) {
     for (const [k, v] of Object.entries(raw)) {
         if (!k) continue
         const n = normalizeHlc(v)
-        if (!hlcIsZero(n)) out[k] = n
+        if (!hlcIsZero(n)) {
+            out[k] = n.node === k ? n : { wall: n.wall, counter: n.counter, node: k }
+        }
     }
     return out
 }
 
+function encodeCompactHlc(h, baseWall = 0) {
+    const wall = Number.isFinite(h?.wall) && h.wall > 0 ? Math.floor(h.wall) : 0
+    const counter = Number.isFinite(h?.counter) && h.counter > 0 ? Math.floor(h.counter) : 0
+    const delta = Math.max(0, wall - baseWall)
+    if (counter === 0) return delta
+    return [delta, counter]
+}
+
+function decodeCompactHlc(raw, origin, baseWall = 0) {
+    if (!origin || raw === null || raw === undefined) return null
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || raw < 0) return null
+        return { wall: baseWall + Math.floor(raw), counter: 0, node: origin }
+    }
+    if (Array.isArray(raw) && raw.length >= 2) {
+        const delta = Number.isFinite(raw[0]) && raw[0] >= 0 ? Math.floor(raw[0]) : 0
+        const counter = Number.isFinite(raw[1]) && raw[1] > 0 ? Math.floor(raw[1]) : 0
+        return { wall: baseWall + delta, counter, node: origin }
+    }
+    return null
+}
+
+function hlcEqual(a, b) {
+    if (!a && !b) return true
+    if (!a || !b) return false
+    return (a.wall || 0) === (b.wall || 0)
+        && (a.counter || 0) === (b.counter || 0)
+        && (a.node || '') === (b.node || '')
+}
+
+function isCompactGcState(raw) {
+    return Boolean(
+        raw && typeof raw === 'object'
+        && (Array.isArray(raw.nodes) || Array.isArray(raw.floor) || Array.isArray(raw.seen) || typeof raw.base === 'number'),
+    )
+}
+
+/**
+ * Decode either the compact v12 wire/storage GcState (`nodes`/`base`/`floor`/`seen`)
+ * or the legacy v10 verbose GcState (`seenMatrix`/`gcFloor`) into normalized
+ * in-memory form.
+ */
 export function normalizeGcState(raw) {
     const groupId = typeof raw?.groupId === 'string' ? raw.groupId.trim() : ''
     const gen = Number.isFinite(raw?.gen) && raw.gen >= 1 ? Math.floor(raw.gen) : 1
     const genId = typeof raw?.genId === 'string' ? raw.genId : ''
+
+    if (isCompactGcState(raw)) {
+        const baseWall = Number.isFinite(raw.base) && raw.base > 0 ? Math.floor(raw.base) : 0
+        const nodes = Array.isArray(raw.nodes)
+            ? raw.nodes.map(id => (typeof id === 'string' ? id : ''))
+            : []
+        const gcFloor = {}
+        if (Array.isArray(raw.floor)) {
+            for (let i = 0; i < raw.floor.length && i < nodes.length; i++) {
+                const origin = nodes[i]
+                if (!origin) continue
+                const hlc = decodeCompactHlc(raw.floor[i], origin, baseWall)
+                if (hlc && !hlcIsZero(hlc)) gcFloor[origin] = hlc
+            }
+        }
+        const seenMatrix = {}
+        if (Array.isArray(raw.seen)) {
+            for (const grp of raw.seen) {
+                if (!grp || typeof grp !== 'object' || !Array.isArray(grp.d) || !grp.d.length) continue
+                let row
+                if (grp.a && typeof grp.a === 'object' && Object.keys(grp.a).length > 0) {
+                    row = {}
+                    for (const [idxStr, val] of Object.entries(grp.a)) {
+                        const idx = Number(idxStr)
+                        if (!Number.isInteger(idx) || idx < 0 || idx >= nodes.length) continue
+                        const origin = nodes[idx]
+                        const hlc = decodeCompactHlc(val, origin, baseWall)
+                        if (hlc && !hlcIsZero(hlc)) row[origin] = hlc
+                    }
+                } else {
+                    row = { ...gcFloor }
+                    if (grp.m && typeof grp.m === 'object') {
+                        for (const [idxStr, val] of Object.entries(grp.m)) {
+                            const idx = Number(idxStr)
+                            if (!Number.isInteger(idx) || idx < 0 || idx >= nodes.length) continue
+                            const origin = nodes[idx]
+                            if (!origin) continue
+                            const hlc = decodeCompactHlc(val, origin, baseWall)
+                            if (hlc && !hlcIsZero(hlc)) row[origin] = hlc
+                            else delete row[origin]
+                        }
+                    }
+                }
+                if (Object.keys(row).length === 0) continue
+                for (const devIdx of grp.d) {
+                    if (!Number.isInteger(devIdx) || devIdx < 0 || devIdx >= nodes.length) continue
+                    const devId = nodes[devIdx]
+                    if (!devId) continue
+                    seenMatrix[devId] = { ...row }
+                }
+            }
+        }
+        return { groupId, gen, genId, seenMatrix, gcFloor }
+    }
+
     const seenMatrix = {}
     if (raw?.seenMatrix && typeof raw.seenMatrix === 'object') {
         for (const [devId, vec] of Object.entries(raw.seenMatrix)) {
@@ -413,6 +512,189 @@ export function normalizeGcState(raw) {
     }
     const gcFloor = normalizeHlcMap(raw?.gcFloor)
     return { groupId, gen, genId, seenMatrix, gcFloor }
+}
+
+/**
+ * Losslessly encode a GcState into the compact v12 wire/storage representation:
+ * - Deduplicates all 64-char node/origin IDs into a single sorted `nodes` palette
+ * - Stores `base` = min(wall) across all entries and encodes every HLC wall as
+ *   `wall - base` (`delta` when counter === 0, `[delta, counter]` when counter > 0,
+ *   `null` for absent)
+ * - Stores `gcFloor` once as a trimmed positional array `floor`
+ * - Stores `seenMatrix` rows grouped by identical vectors, encoded as minimal
+ *   floor-relative diffs (`m`, with `null` for absent) or absolute sparse maps (`a`)
+ *   when smaller (e.g. brand-new devices). Rows equal to `floor` omit both `m` and `a`.
+ */
+export function encodeGcState(gcStateRaw) {
+    const state = normalizeGcState(gcStateRaw)
+    const nodeSet = new Set()
+    let minWall = Infinity
+    for (const [origin, h] of Object.entries(state.gcFloor)) {
+        nodeSet.add(origin)
+        if (!hlcIsZero(h) && h.wall < minWall) minWall = h.wall
+    }
+    for (const [devId, row] of Object.entries(state.seenMatrix)) {
+        nodeSet.add(devId)
+        for (const [origin, h] of Object.entries(row)) {
+            nodeSet.add(origin)
+            if (!hlcIsZero(h) && h.wall < minWall) minWall = h.wall
+        }
+    }
+    const baseWall = Number.isFinite(minWall) && minWall > 0 ? Math.floor(minWall) : 0
+    const nodes = [...nodeSet].sort(cmpStr)
+
+    const floor = []
+    let lastFloorIdx = -1
+    for (let i = 0; i < nodes.length; i++) {
+        const h = state.gcFloor[nodes[i]]
+        if (h && !hlcIsZero(h)) {
+            floor.push(encodeCompactHlc(h, baseWall))
+            lastFloorIdx = i
+        } else {
+            floor.push(null)
+        }
+    }
+    floor.length = lastFloorIdx + 1
+
+    const groups = []
+    const groupByKey = new Map()
+    for (let devIdx = 0; devIdx < nodes.length; devIdx++) {
+        const devId = nodes[devIdx]
+        const row = state.seenMatrix[devId]
+        if (!row) continue
+
+        const diffEntries = []
+        const absEntries = []
+        for (let originIdx = 0; originIdx < nodes.length; originIdx++) {
+            const origin = nodes[originIdx]
+            const fHlc = state.gcFloor[origin] || null
+            const sHlc = row[origin] || null
+            if (sHlc && !hlcIsZero(sHlc)) {
+                absEntries.push([originIdx, encodeCompactHlc(sHlc, baseWall)])
+            }
+            if (!hlcEqual(sHlc, fHlc)) {
+                diffEntries.push([originIdx, sHlc ? encodeCompactHlc(sHlc, baseWall) : null])
+            }
+        }
+        if (absEntries.length === 0) continue
+
+        let mode = 'diff'
+        let entries = diffEntries
+        if (diffEntries.length === 0) {
+            mode = 'floor'
+            entries = []
+        } else if (absEntries.length < diffEntries.length) {
+            mode = 'abs'
+            entries = absEntries
+        }
+
+        const key = `${mode}:${entries.map(([i, v]) => `${i}=${v === null ? 'null' : Array.isArray(v) ? `${v[0]},${v[1]}` : v}`).join(';')}`
+        let grp = groupByKey.get(key)
+        if (!grp) {
+            grp = { d: [devIdx] }
+            if (mode === 'diff') {
+                const m = {}
+                for (const [i, v] of entries) m[String(i)] = v
+                grp.m = m
+            } else if (mode === 'abs') {
+                const a = {}
+                for (const [i, v] of entries) a[String(i)] = v
+                grp.a = a
+            }
+            groupByKey.set(key, grp)
+            groups.push(grp)
+        } else {
+            grp.d.push(devIdx)
+        }
+    }
+
+    const out = {
+        groupId: state.groupId,
+        gen: state.gen,
+    }
+    if (state.genId) out.genId = state.genId
+    if (nodes.length > 0) out.nodes = nodes
+    if (baseWall > 0) out.base = baseWall
+    if (floor.length > 0) out.floor = floor
+    if (groups.length > 0) out.seen = groups
+    return out
+}
+
+/**
+ * Extract only the dynamic timestamp/matrix fields (`base`, `floor`, `seen`)
+ * from a GcState for inline inclusion in `SYNC_HELLO` / `SYNC_HELLO_ACK`.
+ * Indices refer to the sorted `nodes` palette identified by `computeGcStateHash`.
+ */
+export function encodeGcData(gcStateRaw) {
+    const encoded = encodeGcState(gcStateRaw)
+    const data = {}
+    if (typeof encoded.base === 'number' && encoded.base > 0) data.base = encoded.base
+    if (Array.isArray(encoded.floor) && encoded.floor.length > 0) data.floor = encoded.floor
+    if (Array.isArray(encoded.seen) && encoded.seen.length > 0) data.seen = encoded.seen
+    return data
+}
+
+/**
+ * Reconstruct a peer's full `GcState` from its inline `gc` (`{ base, floor, seen }`)
+ * using our local `{ groupId, gen, genId, nodes }` once `gcHash` matches.
+ */
+export function decodeGcDataWithMeta(gcData, localGcRaw) {
+    const localEncoded = encodeGcState(localGcRaw)
+    const combined = {
+        groupId: localEncoded.groupId,
+        gen: localEncoded.gen,
+    }
+    if (localEncoded.genId) combined.genId = localEncoded.genId
+    if (Array.isArray(localEncoded.nodes) && localEncoded.nodes.length > 0) {
+        combined.nodes = localEncoded.nodes
+    }
+    if (gcData && typeof gcData === 'object') {
+        if (typeof gcData.base === 'number' && gcData.base > 0) combined.base = gcData.base
+        if (Array.isArray(gcData.floor) && gcData.floor.length > 0) combined.floor = gcData.floor
+        if (Array.isArray(gcData.seen) && gcData.seen.length > 0) combined.seen = gcData.seen
+    }
+    return normalizeGcState(combined)
+}
+
+/**
+ * Deterministic 16-char hash of the static GC header (`{ groupId, gen, genId, nodes }`),
+ * identical in JS and Rust. Sent in `SYNC_HELLO` / `SYNC_HELLO_ACK` alongside inline
+ * `{ base, floor, seen }`: when `gcHash` matches, peers decode the inline matrix in
+ * 1 RTT with zero 64-char node IDs on the wire; full `GET_GC_STATE` is only needed
+ * when `groupId`, `gen`, `genId`, or `nodes` changes.
+ */
+export async function computeGcStateHash(gcStateRaw) {
+    const encoded = encodeGcState(gcStateRaw)
+    const meta = {
+        groupId: encoded.groupId,
+        gen: encoded.gen,
+    }
+    if (encoded.genId) meta.genId = encoded.genId
+    if (Array.isArray(encoded.nodes) && encoded.nodes.length > 0) meta.nodes = encoded.nodes
+    return shortHash(canonicalJson(meta))
+}
+
+/**
+ * Remove `seenMatrix` rows belonging to explicitly retired devices (`active === false`).
+ * `gcFloor` columns are untouched so anti-resurrection continues to protect records
+ * authored by retired devices until the next generation rollover.
+ */
+export function pruneRetiredSeenRows(gcStateRaw, retiredDeviceIds = [], selfDeviceId = '') {
+    const state = normalizeGcState(gcStateRaw)
+    if (!retiredDeviceIds || !retiredDeviceIds.length) return { state, changed: false }
+    let changed = false
+    let nextSeen = null
+    for (const devId of retiredDeviceIds) {
+        if (!devId || devId === selfDeviceId) continue
+        if (state.seenMatrix[devId]) {
+            if (!nextSeen) nextSeen = { ...state.seenMatrix }
+            delete nextSeen[devId]
+            changed = true
+        }
+    }
+    return changed
+        ? { state: { ...state, seenMatrix: nextSeen }, changed: true }
+        : { state, changed: false }
 }
 
 export function mergeGcStateSameGen(localRaw, remoteRaw, selfDeviceId = '') {

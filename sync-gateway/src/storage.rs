@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use crate::model::{
     GcState, Hlc, HlcMap, ParsedKey, SyncRecord, SyncStateHashes, advance_gc_floor,
     book_content_hash_from_key, compute_compacted_floor, compute_compaction_deletes,
-    compute_sync_state_hashes, derive_initial_group_id, find_books_ready_for_purge_step1,
-    hlc_is_zero, hlc_max, hlc_tick_monotonic, is_blocked_by_purged_book,
-    is_hlc_at_or_below_floor, is_purgeable_tombstone, key_book_completed, key_book_cover,
-    key_book_delack, key_book_delete, key_book_meta, key_bookmark, key_dev_member,
-    key_dev_profile, key_dev_relay, key_font, key_group_config, key_position, key_settings,
-    key_theme, merge_sync_record, normalize_gc_state, now_ms, parse_sync_key,
-    record_self_local_write,
+    compute_sync_state_hashes, decode_gc_state_value, derive_initial_group_id, encode_gc_state,
+    find_books_ready_for_purge_step1, hlc_is_zero, hlc_max, hlc_tick_monotonic,
+    is_blocked_by_purged_book, is_hlc_at_or_below_floor, is_purgeable_tombstone,
+    key_book_completed, key_book_cover, key_book_delack, key_book_delete, key_book_meta,
+    key_bookmark, key_dev_member, key_dev_profile, key_dev_relay, key_font, key_group_config,
+    key_position, key_settings, key_theme, merge_sync_record, normalize_gc_state, now_ms,
+    parse_sync_key, prune_retired_seen_rows, record_self_local_write,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = 3;
@@ -160,8 +160,10 @@ impl Store {
                     "next_seq" => next_seq = v.parse().unwrap_or(0),
                     "group_config" => legacy_group_config = serde_json::from_str(&v).ok(),
                     "gc_state" => {
-                        if let Ok(parsed) = serde_json::from_str::<GcState>(&v) {
-                            gc_state = normalize_gc_state(&parsed);
+                        if let Ok(val) = serde_json::from_str::<Value>(&v) {
+                            if let Some(parsed) = decode_gc_state_value(&val) {
+                                gc_state = parsed;
+                            }
                         }
                     }
                     "last_local_hlc" => {
@@ -635,7 +637,7 @@ impl Store {
     }
 
     fn persist_meta(&self) -> Result<()> {
-        let gc_json = serde_json::to_string(&self.gc_state)?;
+        let gc_json = serde_json::to_string(&encode_gc_state(&self.gc_state))?;
         let hlc_json = serde_json::to_string(&self.last_local_hlc)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -744,7 +746,7 @@ impl Store {
     }
 
     pub fn persist_gc_state(&self) -> Result<()> {
-        let gc_json = serde_json::to_string(&self.gc_state)?;
+        let gc_json = serde_json::to_string(&encode_gc_state(&self.gc_state))?;
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_state', ?1)",
             params![gc_json],
@@ -1013,7 +1015,7 @@ impl Store {
             }
         }
         self.gc_state = normalize_gc_state(&new_gc);
-        let gc_json = serde_json::to_string(&self.gc_state)?;
+        let gc_json = serde_json::to_string(&encode_gc_state(&self.gc_state))?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_seq', ?1)",
             params![self.next_seq.to_string()],
@@ -1075,6 +1077,8 @@ impl Store {
     /// Returns `(step1_records_written, keys_deleted)`.
     pub fn run_compaction(&mut self, self_id: &str) -> Result<(Vec<SyncRecord>, usize)> {
         let active = self.active_device_ids();
+        let retired = self.retired_device_ids();
+        let pruned_changed = prune_retired_seen_rows(&mut self.gc_state, &retired, self_id);
         let (stable, floor_changed) = advance_gc_floor(&mut self.gc_state, &active);
 
         // Step 1: mark eligible deleted books as `{ purged: true }`, ticking above ALL
@@ -1123,7 +1127,7 @@ impl Store {
         let to_delete = compute_compaction_deletes(self.all_records(), &self.gc_state.gc_floor);
         let deleted_count = self.delete_records_batch(&to_delete)?;
 
-        if deleted_count > 0 || floor_changed {
+        if deleted_count > 0 || floor_changed || pruned_changed {
             // Remove local_books rows for books that no longer have any meta/delete record
             let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
             let orphan_books: Vec<String> = self
@@ -1154,6 +1158,25 @@ impl Store {
         self.all_device_ids()
             .into_iter()
             .filter(|id| self.is_device_active(id))
+            .collect()
+    }
+
+    pub fn retired_device_ids(&self) -> Vec<String> {
+        self.all_records()
+            .filter_map(|r| match parse_sync_key(&r.key) {
+                Some(ParsedKey::Device {
+                    device_id,
+                    field: "member",
+                }) if !r
+                    .value
+                    .get("active")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false) =>
+                {
+                    Some(device_id.to_string())
+                }
+                _ => None,
+            })
             .collect()
     }
 
@@ -1830,6 +1853,28 @@ mod tests {
         assert!(store.has_cover_on_disk("aaaa"));
         assert!(!store.has_cover_on_disk("bbbb"));
         assert!(!store.has_font_on_disk("cccc"));
+
+        // Compact gc_state persists in SQLite and survives reopen cleanly
+        let expected_gc = store.gc_state().clone();
+        let stored_json: String = store
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'gc_state'", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored_json.contains("\"nodes\""), "expected compact gc_state in SQLite, got: {stored_json}");
+        assert!(stored_json.contains("\"base\""), "expected base timestamp in compact gc_state, got: {stored_json}");
+        assert!(!stored_json.contains("\"seenMatrix\""));
+        drop(store);
+
+        let mut reopened = Store::open(dir.clone(), Some("GW".into())).unwrap();
+        assert_eq!(reopened.gc_state(), &expected_gc);
+
+        // Retiring devA prunes devA's seen_matrix row during compaction while keeping gc_floor
+        reopened
+            .put_local_record(key_dev_member("devA"), "gw", json!({ "active": false }))
+            .unwrap();
+        reopened.run_compaction("gw").unwrap();
+        assert!(!reopened.gc_state().seen_matrix.contains_key("devA"));
+        assert!(reopened.gc_state().gc_floor.contains_key("devA"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
