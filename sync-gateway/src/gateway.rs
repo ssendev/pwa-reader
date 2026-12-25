@@ -68,7 +68,7 @@ pub struct Gateway {
     peer_available_files: Mutex<HashMap<String, HashSet<String>>>,
     peer_local_files_hash: Mutex<HashMap<String, String>>,
     peer_last_remote_seq: Mutex<HashMap<String, u64>>,
-    change_log: Mutex<(u64, u64, std::collections::VecDeque<(u64, SyncPatch)>)>,
+    change_log: Mutex<(u64, u64, HashMap<String, (u64, SyncPatch)>)>,
     syncing_peers: Mutex<HashSet<String>>,
     downloading_books: Mutex<HashSet<String>>,
     active_pairing: Mutex<Option<PairingSession>>,
@@ -114,7 +114,7 @@ impl Gateway {
             peer_available_files: Mutex::new(HashMap::new()),
             peer_local_files_hash: Mutex::new(HashMap::new()),
             peer_last_remote_seq: Mutex::new(HashMap::new()),
-            change_log: Mutex::new((0, 0, std::collections::VecDeque::new())),
+            change_log: Mutex::new((0, 0, HashMap::new())),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
             active_pairing: Mutex::new(None),
@@ -927,10 +927,67 @@ impl Gateway {
         let mut guard = self.change_log.lock().await;
         guard.0 += 1;
         let seq = guard.0;
-        guard.2.push_back((seq, patch.clone()));
-        while guard.2.len() > 200 {
-            if let Some((dropped_seq, _)) = guard.2.pop_front() {
-                guard.1 = dropped_seq;
+        for d in &patch.devices {
+            let mut p = SyncPatch::default();
+            p.devices.push(d.clone());
+            guard.2.insert(format!("dev:{}", d.device_id), (seq, p));
+        }
+        for b in &patch.books {
+            let mut p = SyncPatch::default();
+            p.books.push(b.clone());
+            guard.2.insert(format!("book:{}", b.content_hash), (seq, p));
+        }
+        for pos in &patch.positions {
+            let mut p = SyncPatch::default();
+            p.positions.push(pos.clone());
+            guard.2.insert(
+                format!("pos:{}:{}", pos.content_hash, pos.device_id),
+                (seq, p),
+            );
+        }
+        for bm in &patch.bookmarks {
+            let mut p = SyncPatch::default();
+            p.bookmarks.push(bm.clone());
+            guard.2.insert(
+                format!("bm:{}:{}", bm.content_hash, bm.cfi),
+                (seq, p),
+            );
+        }
+        for t in &patch.themes {
+            let mut p = SyncPatch::default();
+            p.themes.push(t.clone());
+            guard.2.insert(format!("theme:{}", t.id), (seq, p));
+        }
+        for f in &patch.fonts {
+            let mut p = SyncPatch::default();
+            p.fonts.push(f.clone());
+            guard.2.insert(format!("font:{}", f.id), (seq, p));
+        }
+        for ds in &patch.device_settings {
+            let mut p = SyncPatch::default();
+            p.device_settings.push(ds.clone());
+            guard
+                .2
+                .insert(format!("settings:{}", ds.device_id), (seq, p));
+        }
+        if let Some(ref gc) = patch.group_config {
+            let mut p = SyncPatch::default();
+            p.group_config = Some(gc.clone());
+            guard.2.insert("groupConfig".to_string(), (seq, p));
+        }
+        while guard.2.len() > 500 {
+            if let Some((oldest_key, oldest_seq)) = guard
+                .2
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, (s, _))| (k.clone(), *s))
+            {
+                guard.2.remove(&oldest_key);
+                if oldest_seq > guard.1 {
+                    guard.1 = oldest_seq;
+                }
+            } else {
+                break;
             }
         }
     }
@@ -946,7 +1003,7 @@ impl Gateway {
             return (current_seq, None);
         }
         let mut merged = SyncPatch::default();
-        for (seq, p) in &guard.2 {
+        for (seq, p) in guard.2.values() {
             if *seq <= since {
                 continue;
             }

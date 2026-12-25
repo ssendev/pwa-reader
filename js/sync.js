@@ -284,7 +284,7 @@ export class SyncManager {
     peerLastRemoteSeq = new Map() // deviceId -> last seq received from peer
     _localSeq = 0
     _changeLogBaseSeq = 0
-    _changeLog = [] // Array<{ seq: number, patch: object }>
+    _changeLog = new Map() // entityKey -> { seq: number, kind: string, record: object }
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
     activeDownloads = 0
@@ -1582,20 +1582,47 @@ export class SyncManager {
 
     _recordChangeLog(patch) {
         if (!patch || typeof patch !== 'object') return
-        const hasAny = (Array.isArray(patch.devices) && patch.devices.length > 0)
-            || (Array.isArray(patch.books) && patch.books.length > 0)
-            || (Array.isArray(patch.positions) && patch.positions.length > 0)
-            || (Array.isArray(patch.bookmarks) && patch.bookmarks.length > 0)
-            || (Array.isArray(patch.themes) && patch.themes.length > 0)
-            || (Array.isArray(patch.fonts) && patch.fonts.length > 0)
-            || (Array.isArray(patch.deviceSettings) && patch.deviceSettings.length > 0)
-            || Boolean(patch.groupConfig)
-        if (!hasAny) return
+        const entries = []
+        if (Array.isArray(patch.devices)) {
+            for (const r of patch.devices) if (r?.deviceId) entries.push([`dev:${r.deviceId}`, 'devices', r])
+        }
+        if (Array.isArray(patch.books)) {
+            for (const r of patch.books) if (r?.contentHash) entries.push([`book:${r.contentHash}`, 'books', r])
+        }
+        if (Array.isArray(patch.positions)) {
+            for (const r of patch.positions) if (r?.contentHash && r?.deviceId) entries.push([`pos:${r.contentHash}:${r.deviceId}`, 'positions', r])
+        }
+        if (Array.isArray(patch.bookmarks)) {
+            for (const r of patch.bookmarks) if (r?.contentHash && r?.cfi) entries.push([`bm:${r.contentHash}:${r.cfi}`, 'bookmarks', r])
+        }
+        if (Array.isArray(patch.themes)) {
+            for (const r of patch.themes) if (r?.id) entries.push([`theme:${r.id}`, 'themes', r])
+        }
+        if (Array.isArray(patch.fonts)) {
+            for (const r of patch.fonts) if (r?.id) entries.push([`font:${r.id}`, 'fonts', r])
+        }
+        if (Array.isArray(patch.deviceSettings)) {
+            for (const r of patch.deviceSettings) if (r?.deviceId) entries.push([`settings:${r.deviceId}`, 'deviceSettings', r])
+        }
+        if (patch.groupConfig) {
+            entries.push(['groupConfig', 'groupConfig', patch.groupConfig])
+        }
+        if (!entries.length) return
+
         this._localSeq += 1
-        this._changeLog.push({ seq: this._localSeq, patch })
-        if (this._changeLog.length > 200) {
-            const dropped = this._changeLog.shift()
-            if (dropped) this._changeLogBaseSeq = dropped.seq
+        const seq = this._localSeq
+        for (const [key, kind, record] of entries) {
+            // Re-insert so Map iteration order stays sorted by seq (oldest first)
+            this._changeLog.delete(key)
+            this._changeLog.set(key, { seq, kind, record })
+        }
+        while (this._changeLog.size > 500) {
+            const oldestKey = this._changeLog.keys().next().value
+            const dropped = this._changeLog.get(oldestKey)
+            this._changeLog.delete(oldestKey)
+            if (dropped && dropped.seq > this._changeLogBaseSeq) {
+                this._changeLogBaseSeq = dropped.seq
+            }
         }
     }
 
@@ -1613,17 +1640,10 @@ export class SyncManager {
             groupConfig: null,
         }
         let count = 0
-        for (const entry of this._changeLog) {
+        for (const entry of this._changeLog.values()) {
             if (entry.seq <= sinceSeq) continue
-            const p = entry.patch
-            if (Array.isArray(p.devices)) merged.devices.push(...p.devices)
-            if (Array.isArray(p.books)) merged.books.push(...p.books)
-            if (Array.isArray(p.positions)) merged.positions.push(...p.positions)
-            if (Array.isArray(p.bookmarks)) merged.bookmarks.push(...p.bookmarks)
-            if (Array.isArray(p.themes)) merged.themes.push(...p.themes)
-            if (Array.isArray(p.fonts)) merged.fonts.push(...p.fonts)
-            if (Array.isArray(p.deviceSettings)) merged.deviceSettings.push(...p.deviceSettings)
-            if (p.groupConfig) merged.groupConfig = p.groupConfig
+            if (entry.kind === 'groupConfig') merged.groupConfig = entry.record
+            else merged[entry.kind].push(entry.record)
             count += 1
         }
         if (count === 0) return null
