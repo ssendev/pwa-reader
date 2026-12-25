@@ -1281,27 +1281,63 @@ export class SyncManager {
             }
         }
 
-        // In GW Sync mode, if the pairing code is for another device (not the gateway itself),
-        // ask the gateway to connect to that device over Iroh and pair it into the group.
+        // In GW Sync mode, if the pairing code is for another device (not the gateway itself):
+        // - If we are already paired with the gateway, ask the gateway to pair with the code (PAIR_WITH_CODE).
+        // - If we are NOT paired with the gateway yet, send PAIR_REQUEST with targetId so the gateway
+        //   forwards our pairing request to that paired device (which verifies the 128-bit secret).
         if (this._activeTransport === 'gateway') {
             const gwId = this.node.gateway_endpoint_id?.() || ''
             if (gwId && ticket.endpointId !== gwId) {
-                const gwResp = await this.node.send_rpc(
-                    gwId,
-                    null,
-                    JSON.stringify({
-                        type: 'PAIR_WITH_CODE',
-                        v: PROTOCOL_VERSION,
-                        code: rawCode.trim(),
-                    }),
-                    null,
-                )
+                const knownGw = await getDeviceRecord(gwId)
+                const isPairedWithGw = Boolean(knownGw && (knownGw.removedAt || 0) <= (knownGw.addedAt || 0))
+                let gwResp
+                if (isPairedWithGw) {
+                    gwResp = await this.node.send_rpc(
+                        gwId,
+                        null,
+                        JSON.stringify({
+                            type: 'PAIR_WITH_CODE',
+                            v: PROTOCOL_VERSION,
+                            code: rawCode.trim(),
+                        }),
+                        null,
+                    )
+                } else {
+                    const selfDev = await this._ensureSelfDeviceRecord()
+                    gwResp = await this.node.send_rpc(
+                        gwId,
+                        null,
+                        JSON.stringify({
+                            type: 'PAIR_REQUEST',
+                            v: PROTOCOL_VERSION,
+                            targetId: ticket.endpointId,
+                            secret: ticket.secret,
+                            device: serializeDeviceForSync(selfDev),
+                        }),
+                        null,
+                    )
+                }
                 const gwHeader = JSON.parse(gwResp.headerJson)
                 if (!gwHeader.ok) {
                     throw new Error(gwHeader.error || 'Gateway pairing failed')
                 }
-                const remoteDev = gwHeader.device || {}
                 const now = Date.now()
+                if (gwHeader.gateway?.deviceId) {
+                    const g = gwHeader.gateway
+                    await saveDevice({
+                        deviceId: g.deviceId,
+                        name: g.name || 'Gateway',
+                        color: g.color || defaultColorForDevice(g.deviceId),
+                        relayUrl: g.relayUrl || '',
+                        addedAt: g.addedAt || now,
+                        removedAt: 0,
+                        lastSeenAt: now,
+                        profileHlc: g.profileHlc || { wall: now, counter: 0, node: g.deviceId },
+                        relayUpdatedAt: g.relayUpdatedAt || now,
+                        isGateway: true,
+                    })
+                }
+                const remoteDev = gwHeader.device || {}
                 const peer = {
                     deviceId: remoteDev.deviceId || ticket.endpointId,
                     name: remoteDev.name || ticket.deviceName || 'Paired Device',
@@ -1527,6 +1563,7 @@ export class SyncManager {
     }
 
     async _handlePairRequest(peerId, msg, responder) {
+        const actualPeerId = (typeof msg.forDeviceId === 'string' && msg.forDeviceId) ? msg.forDeviceId : peerId
         const session = this.activePairing
         if (!session || Date.now() > session.expiresAt) {
             this.activePairing = null
@@ -1552,19 +1589,19 @@ export class SyncManager {
         const now = Date.now()
         const remoteDev = msg.device || {}
         const peer = {
-            deviceId: peerId,
+            deviceId: actualPeerId,
             addedAt: Math.max(now, remoteDev.addedAt || 0),
             removedAt: 0,
             name: remoteDev.name || 'Paired Device',
             color: remoteDev.color || '',
-            profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: peerId },
+            profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: actualPeerId },
             relayUrl: remoteDev.relayUrl || '',
             relayUpdatedAt: remoteDev.relayUpdatedAt || now,
             isGateway: Boolean(remoteDev.isGateway),
             lastSeenAt: now,
         }
         await saveDevice(peer)
-        this.onlinePeers.add(peerId)
+        this.onlinePeers.add(actualPeerId)
 
         const selfDev = await this._ensureSelfDeviceRecord()
         await responder.reply(JSON.stringify({

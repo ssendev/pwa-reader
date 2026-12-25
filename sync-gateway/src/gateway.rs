@@ -734,6 +734,92 @@ impl Gateway {
         msg: &Value,
         send: ReplySink,
     ) {
+        // If an unpaired device is trying to pair with one of our paired devices via this gateway,
+        // forward PAIR_REQUEST to that target device (which verifies the 128-bit pairing secret).
+        if let Some(target_id) = msg
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != self.endpoint_id)
+        {
+            let target_relay = {
+                let store = self.store.lock().await;
+                match store.state().devices.get(target_id) {
+                    Some(d) if d.is_active() => {
+                        if d.relay_url.is_empty() {
+                            None
+                        } else {
+                            Some(d.relay_url.clone())
+                        }
+                    }
+                    _ => {
+                        drop(store);
+                        Self::reply(
+                            send,
+                            &json!({ "ok": false, "error": "Target device is not paired with this gateway" }),
+                            &[],
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            let fwd = json!({
+                "type": "PAIR_REQUEST",
+                "v": PROTOCOL_VERSION,
+                "secret": msg.get("secret").and_then(|v| v.as_str()).unwrap_or(""),
+                "device": msg.get("device").cloned().unwrap_or(Value::Null),
+                "forDeviceId": peer_id,
+            });
+            match self
+                .send_rpc(
+                    target_id,
+                    target_relay.as_deref(),
+                    &fwd.to_string(),
+                    &[],
+                    MAX_RPC_BODY_BYTES,
+                )
+                .await
+            {
+                Ok((resp_str, _)) => {
+                    if let Ok(mut resp_val) = serde_json::from_str::<Value>(&resp_str) {
+                        if resp_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            if let Some(dev_val) = msg.get("device") {
+                                if let Ok(mut wire_dev) = serde_json::from_value::<WireDevice>(dev_val.clone()) {
+                                    wire_dev.device_id = peer_id.to_string();
+                                    let mut store = self.store.lock().await;
+                                    let existing = store.state().devices.get(peer_id).cloned();
+                                    let (merged, _) = merge_device_record(existing.as_ref(), &wire_dev);
+                                    store.state_mut().devices.insert(peer_id.to_string(), merged);
+                                    let _ = store.save_state();
+                                }
+                            }
+                            let self_dev = self.ensure_self_device_record().await;
+                            if let Some(map) = resp_val.as_object_mut() {
+                                map.insert("gateway".to_string(), json!(WireDevice::from(&self_dev)));
+                            }
+                        }
+                        Self::reply(send, &resp_val, &[]).await;
+                    } else {
+                        Self::reply(
+                            send,
+                            &json!({ "ok": false, "error": "Malformed response from target device" }),
+                            &[],
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    Self::reply(
+                        send,
+                        &json!({ "ok": false, "error": format!("Could not reach target device: {e}") }),
+                        &[],
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
         let mut pairing_guard = self.active_pairing.lock().await;
         let Some(session) = pairing_guard.as_ref() else {
             drop(pairing_guard);
