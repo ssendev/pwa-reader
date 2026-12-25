@@ -3,309 +3,21 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
     PROTOCOL_VERSION,
+    NUM_BUCKETS,
     cmpStr,
-    deviceCanonicalStr,
-    mergeDeviceRecord,
-    serializeDeviceForSync,
-    deleteStateCanonicalStr,
-    mergeDeleteState,
-    areAllDevicesDeleteAcked,
-    canPurgeDeletedBook,
-    bookMetaCanonicalStr,
-    mergeRemoteBookMeta,
-    serializeBookMetaForSync,
-    bookmarkCanonicalStr,
-    mergeBookmarkRecord,
-    themeCanonicalStr,
-    mergeThemeRecord,
-    fontCanonicalStr,
-    mergeFontRecord,
-    groupConfigCanonicalStr,
-    mergeGroupConfig,
-    computeStateHashes,
+    canonicalJson,
+    bucketForKey,
+    hlcTick,
+    mergeSyncRecord,
+    recordCanonicalStr,
+    computeSyncStateHashes,
+    Keys,
+    parseSyncKey,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 8', () => {
-    assert.equal(PROTOCOL_VERSION, 8)
-})
-
-test('mergeDeviceRecord: GW-only empty relayUrl converges regardless of relayUpdatedAt', () => {
-    const devLocal = {
-        deviceId: 'gwClient',
-        addedAt: 1000,
-        removedAt: 0,
-        name: 'Phone',
-        color: '',
-        profileHlc: { wall: 1000, counter: 0, node: 'gwClient' },
-        relayUrl: '',
-        relayUpdatedAt: 0,
-        isGateway: false,
-        lastSeenAt: 0,
-    }
-    const devRemote = {
-        ...devLocal,
-        relayUpdatedAt: 999999,
-    }
-    const ab = mergeDeviceRecord(devLocal, devRemote).record
-    const ba = mergeDeviceRecord(devRemote, serializeDeviceForSync(devLocal)).record
-    assert.equal(deviceCanonicalStr(ab), deviceCanonicalStr(ba))
-    assert.equal(ab.relayUpdatedAt, 0)
-    assert.equal(ba.relayUpdatedAt, 0)
-})
-
-test('mergeDeviceRecord: equal relayUpdatedAt with different relayUrl breaks tie deterministically', () => {
-    const a = {
-        deviceId: 'devA',
-        addedAt: 1000,
-        removedAt: 0,
-        name: 'A',
-        color: '',
-        profileHlc: { wall: 1000, counter: 0, node: 'devA' },
-        relayUrl: 'https://a.relay/',
-        relayUpdatedAt: 5000,
-        isGateway: false,
-    }
-    const b = { ...a, relayUrl: 'https://b.relay/' }
-    const ab = mergeDeviceRecord(a, b).record
-    const ba = mergeDeviceRecord(b, a).record
-    assert.equal(ab.relayUrl, 'https://b.relay/')
-    assert.equal(ba.relayUrl, 'https://b.relay/')
-    assert.equal(deviceCanonicalStr(ab), deviceCanonicalStr(ba))
-})
-
-test('mergeDeleteState: concurrent proposals at equal proposedAt are commutative and associative', () => {
-    const a = { proposedBy: 'devA', proposedAt: 5000, cancelledAt: 0, ackedBy: ['devA'], confirmedBy: [] }
-    const b = { proposedBy: 'devB', proposedAt: 5000, cancelledAt: 0, ackedBy: ['devB'], confirmedBy: [] }
-    const c = { proposedBy: 'devB', proposedAt: 5000, cancelledAt: 0, ackedBy: ['devC'], confirmedBy: ['devC'] }
-
-    const ab = mergeDeleteState(a, b).deleteState
-    const ba = mergeDeleteState(b, a).deleteState
-    assert.equal(deleteStateCanonicalStr(ab), deleteStateCanonicalStr(ba))
-    assert.equal(ab.proposedBy, 'devB')
-
-    const ab_c = mergeDeleteState(ab, c).deleteState
-    const a_bc = mergeDeleteState(a, mergeDeleteState(b, c).deleteState).deleteState
-    assert.equal(deleteStateCanonicalStr(ab_c), deleteStateCanonicalStr(a_bc))
-    assert.deepEqual(ab_c.ackedBy, ['devB', 'devC'])
-    assert.deepEqual(ab_c.confirmedBy, ['devC'])
-})
-
-test('canPurgeDeletedBook requires both Phase-1 ackedBy and Phase-2 confirmedBy', () => {
-    const active = ['devA', 'devB', 'gw']
-    const book = {
-        contentHash: 'b1',
-        hiddenLocally: true,
-        hasFile: false,
-        deleteState: {
-            proposedBy: 'devA',
-            proposedAt: 1000,
-            cancelledAt: 0,
-            ackedBy: ['devA', 'devB', 'gw'],
-            confirmedBy: ['devB', 'gw'],
-        },
-    }
-    assert.equal(areAllDevicesDeleteAcked(book, active), true)
-    assert.equal(canPurgeDeletedBook(book, active), false)
-
-    book.deleteState.confirmedBy.push('devA')
-    assert.equal(canPurgeDeletedBook(book, active), true)
-})
-
-test('computeStateHashes includes locally hidden books and deduplicates duplicate contentHashes', async () => {
-    const bookVisible = {
-        id: 'b1',
-        contentHash: 'b1',
-        title: 'Book',
-        author: 'Author',
-        metaHlc: { wall: 100, counter: 0, node: 'devA' },
-        completed: false,
-        completedHlc: { wall: 0, counter: 0, node: '' },
-        coverHash: 'cov1',
-        coverHlc: { wall: 100, counter: 0, node: 'devA' },
-        deleteState: null,
-        hiddenLocally: false,
-    }
-    const bookHidden = { ...bookVisible, hiddenLocally: true }
-    const hVisible = await computeStateHashes({ books: [bookVisible] })
-    const hHidden = await computeStateHashes({ books: [bookHidden] })
-    const hDup = await computeStateHashes({ books: [bookVisible, { ...bookVisible, id: 'legacy-id' }] })
-    assert.equal(hVisible.rootHash, hHidden.rootHash)
-    assert.equal(hVisible.rootHash, hDup.rootHash)
-})
-
-test('mergeRemoteBookMeta converges coverHash and coverHlc even for new deleted or coverless books', () => {
-    const remoteDeleted = {
-        contentHash: 'b1',
-        title: 'Book',
-        author: '',
-        fileName: 'b.epub',
-        fileSize: 100,
-        mimeType: 'application/epub+zip',
-        addedAt: 1000,
-        metaHlc: { wall: 1000, counter: 0, node: 'devA' },
-        completed: false,
-        completedHlc: { wall: 0, counter: 0, node: '' },
-        coverHash: 'cov1',
-        coverHlc: { wall: 1000, counter: 0, node: 'devA' },
-        deleteState: {
-            proposedBy: 'devA',
-            proposedAt: 2000,
-            cancelledAt: 0,
-            ackedBy: ['devA'],
-            confirmedBy: [],
-        },
-    }
-    const res = mergeRemoteBookMeta(null, remoteDeleted, { myDeviceId: 'devB', now: 2100 })
-    assert.equal(res.book.coverHash, 'cov1')
-    assert.deepEqual(res.book.coverHlc, { wall: 1000, counter: 0, node: 'devA' })
-    assert.equal(res.needsCover, false)
-    assert.equal(res.ackAdded, true)
-
-    // Coverless book with non-empty coverHlc still converges via LWW
-    const localCoverless = {
-        ...res.book,
-        hiddenLocally: false,
-        deleteState: null,
-        coverHash: null,
-        coverHlc: { wall: 0, counter: 0, node: '' },
-    }
-    const remoteCoverless = {
-        ...serializeBookMetaForSync(localCoverless),
-        coverHash: null,
-        coverHlc: { wall: 0, counter: 0, node: 'local' },
-    }
-    const m1 = mergeRemoteBookMeta(localCoverless, remoteCoverless, { myDeviceId: 'devB', now: 2200 }).book
-    const m2 = mergeRemoteBookMeta({ ...localCoverless, coverHlc: remoteCoverless.coverHlc }, serializeBookMetaForSync(localCoverless), { myDeviceId: 'devA', now: 2200 }).book
-    assert.equal(bookMetaCanonicalStr(m1), bookMetaCanonicalStr(m2))
-})
-
-test('equal-HLC deleted tie-break is commutative for bookmarks, themes, and fonts', () => {
-    const hlc = { wall: 1000, counter: 0, node: 'local' }
-
-    const bmLive = { contentHash: 'b1', cfi: 'epubcfi(/6/2)', label: '', chapter: '', fraction: 0, createdAt: 1000, hlc, deleted: false }
-    const bmDel = { ...bmLive, deleted: true }
-    assert.equal(
-        bookmarkCanonicalStr(mergeBookmarkRecord(bmLive, bmDel).record),
-        bookmarkCanonicalStr(mergeBookmarkRecord(bmDel, bmLive).record),
-    )
-
-    const thLive = { id: 't1', name: 'T', hlc, deleted: false }
-    const thDel = { ...thLive, deleted: true }
-    assert.equal(
-        themeCanonicalStr(mergeThemeRecord(thLive, thDel).record),
-        themeCanonicalStr(mergeThemeRecord(thDel, thLive).record),
-    )
-
-    const fnLive = { id: 'f1', name: 'F', kind: 'file', blobHash: 'x', blobSize: 1, hlc, deleted: false }
-    const fnDel = { ...fnLive, deleted: true }
-    assert.equal(
-        fontCanonicalStr(mergeFontRecord(fnLive, fnDel).record),
-        fontCanonicalStr(mergeFontRecord(fnDel, fnLive).record),
-    )
-})
-
-test('JS and Rust compute identical rootHash and collection hashes on rich fixture', async () => {
-    const jsHashes = await computeStateHashes({
-        devices: [
-            {
-                deviceId: 'devA',
-                addedAt: 1000,
-                removedAt: 0,
-                name: 'Reader A',
-                color: '#2e7d32',
-                profileHlc: { wall: 1000, counter: 0, node: 'devA' },
-                relayUrl: 'https://relay.example/',
-                relayUpdatedAt: 1100,
-                isGateway: false,
-            },
-            {
-                deviceId: 'devB',
-                addedAt: 1200,
-                removedAt: 0,
-                name: 'GW Client',
-                color: '',
-                profileHlc: { wall: 1200, counter: 0, node: 'devB' },
-                relayUrl: '',
-                relayUpdatedAt: 9999,
-                isGateway: false,
-            },
-        ],
-        books: [
-            {
-                contentHash: 'bookhash1',
-                title: 'Dune',
-                author: 'Frank Herbert',
-                fileName: 'dune.epub',
-                fileSize: 12345,
-                mimeType: 'application/epub+zip',
-                addedAt: 2000,
-                metaHlc: { wall: 2000, counter: 0, node: 'devA' },
-                completed: true,
-                completedHlc: { wall: 2500, counter: 1, node: 'devA' },
-                coverHash: 'coverhash1',
-                coverHlc: { wall: 2000, counter: 0, node: 'devA' },
-                deleteState: {
-                    proposedBy: 'devA',
-                    proposedAt: 3000,
-                    cancelledAt: 0,
-                    ackedBy: ['devA', 'devB'],
-                    confirmedBy: ['devA'],
-                },
-                hiddenLocally: true,
-            },
-        ],
-        positions: [
-            {
-                contentHash: 'bookhash1',
-                deviceId: 'devA',
-                cfi: 'epubcfi(/6/4!/4/2)',
-                fraction: 0.42,
-                chapter: 'Ch 2',
-                locationLabel: '10 / 24',
-                readAt: 2100,
-                hlc: { wall: 2100, counter: 0, node: 'devA' },
-            },
-        ],
-        bookmarks: [
-            {
-                contentHash: 'bookhash1',
-                cfi: 'epubcfi(/6/4!/4/2[，])',
-                label: 'CJK',
-                chapter: 'Ch 2',
-                fraction: 0.42,
-                createdAt: 2200,
-                hlc: { wall: 2200, counter: 0, node: 'devA' },
-                deleted: false,
-            },
-            {
-                contentHash: 'bookhash1',
-                cfi: 'epubcfi(/6/4!/4/2[😀])',
-                label: 'Emoji',
-                chapter: 'Ch 2',
-                fraction: 0.43,
-                createdAt: 2201,
-                hlc: { wall: 2201, counter: 0, node: 'devA' },
-                deleted: false,
-            },
-        ],
-        groupConfig: {
-            stunServers: 'stun:stun.example:3478',
-            gatewayUrl: 'wss://gw.example/ws',
-            hlc: { wall: 1500, counter: 0, node: 'devA' },
-        },
-    })
-
-    const out = execFileSync(
-        'cargo',
-        ['test', '--manifest-path', 'sync-gateway/Cargo.toml', 'rich_fixture_cross_language_parity_hash', '--', '--nocapture'],
-        { encoding: 'utf8' },
-    )
-    const match = out.match(/RICH_PARITY root=([0-9a-f]+) devices=([0-9a-f]+) books=([0-9a-f]+) groupConfig=([0-9a-f]+)/)
-    assert.ok(match, `Expected RICH_PARITY line in cargo test output, got:\n${out}`)
-    assert.equal(jsHashes.rootHash, match[1], 'rootHash mismatch between JS and Rust')
-    assert.equal(jsHashes.hashes.devices, match[2], 'devices hash mismatch between JS and Rust')
-    assert.equal(jsHashes.hashes.books, match[3], 'books hash mismatch between JS and Rust')
-    assert.equal(jsHashes.hashes.groupConfig, match[4], 'groupConfig hash mismatch between JS and Rust')
+test('PROTOCOL_VERSION is 9 and NUM_BUCKETS is 64', () => {
+    assert.equal(PROTOCOL_VERSION, 9)
+    assert.equal(NUM_BUCKETS, 64)
 })
 
 test('cmpStr orders by Unicode code point (matching Rust UTF-8) rather than UTF-16', () => {
@@ -313,80 +25,220 @@ test('cmpStr orders by Unicode code point (matching Rust UTF-8) rather than UTF-
     assert.ok(cmpStr('epubcfi(/6/4!/4/2[😀])', 'epubcfi(/6/4!/4/2[，])') > 0)
 })
 
-test('equal-HLC tie-breaks and canonical hashes converge for completed, devices, and groupConfig', () => {
-    const hlc = { wall: 1000, counter: 0, node: 'local' }
-
-    const b1 = {
-        contentHash: 'b1',
-        title: 'T',
-        author: '',
-        fileName: 't.epub',
-        fileSize: 10,
-        mimeType: '',
-        addedAt: 1000,
-        metaHlc: hlc,
-        completed: false,
-        completedHlc: hlc,
-        coverHash: null,
-        coverHlc: { wall: 0, counter: 0, node: '' },
-        deleteState: null,
-    }
-    const b2 = { ...b1, completed: true }
-    assert.notEqual(bookMetaCanonicalStr(b1), bookMetaCanonicalStr(b2))
-    const m12 = mergeRemoteBookMeta(b1, serializeBookMetaForSync(b2), { myDeviceId: 'devA', now: 1100 }).book
-    const m21 = mergeRemoteBookMeta(b2, serializeBookMetaForSync(b1), { myDeviceId: 'devB', now: 1100 }).book
-    assert.equal(m12.completed, true)
-    assert.equal(m21.completed, true)
-    assert.equal(bookMetaCanonicalStr(m12), bookMetaCanonicalStr(m21))
-
-    const d1 = { deviceId: 'devX', addedAt: 1000, removedAt: 0, name: 'Alpha', color: '#111', profileHlc: hlc, relayUrl: '', relayUpdatedAt: 0, isGateway: false }
-    const d2 = { ...d1, name: 'Beta', color: '#222' }
-    assert.notEqual(deviceCanonicalStr(d1), deviceCanonicalStr(d2))
-    const dm12 = mergeDeviceRecord(d1, serializeDeviceForSync(d2)).record
-    const dm21 = mergeDeviceRecord(d2, serializeDeviceForSync(d1)).record
-    assert.equal(deviceCanonicalStr(dm12), deviceCanonicalStr(dm21))
-    assert.equal(dm12.name, 'Beta')
-    assert.equal(dm12.color, '#222')
-
-    const gc1 = { stunServers: '', gatewayUrl: 'wss://a.example/ws', hlc: { wall: 0, counter: 0, node: '' } }
-    const gc2 = { stunServers: '', gatewayUrl: 'wss://b.example/ws', hlc: { wall: 0, counter: 0, node: '' } }
-    assert.notEqual(groupConfigCanonicalStr(gc1), groupConfigCanonicalStr(gc2))
-    const gm12 = mergeGroupConfig(gc1, gc2).record
-    const gm21 = mergeGroupConfig(gc2, gc1).record
-    assert.equal(groupConfigCanonicalStr(gm12), groupConfigCanonicalStr(gm21))
-    assert.equal(gm12.gatewayUrl, 'wss://b.example/ws')
+test('canonicalJson sorts keys by code point, omits undefined, and normalizes -0', () => {
+    assert.equal(
+        canonicalJson({
+            z: -0,
+            a: 1,
+            m: 0.42,
+            skip: undefined,
+            nested: { b: true, a: null },
+            emoji: '😀',
+            cjk: '，',
+        }),
+        '{"a":1,"cjk":"，","emoji":"😀","m":0.42,"nested":{"a":null,"b":true},"z":0}',
+    )
 })
 
-test('mergeRemoteBookMeta clears stale fullAckDeliveredTo on new delete proposal and preserves coverDataHash', () => {
-    const local = {
-        id: 'b1',
-        contentHash: 'b1',
-        title: 'T',
-        author: '',
-        fileName: 't.epub',
-        fileSize: 10,
-        mimeType: '',
-        addedAt: 1000,
-        metaHlc: { wall: 1000, counter: 0, node: 'devA' },
-        completed: false,
-        completedHlc: { wall: 0, counter: 0, node: '' },
-        coverHash: 'oldCov',
-        coverHlc: { wall: 1000, counter: 0, node: 'devA' },
-        coverDataUrl: 'data:image/webp;base64,AA==',
-        coverDataHash: null,
-        hiddenLocally: true,
-        hasFile: false,
-        fullAckDeliveredTo: ['devA'],
-        deleteState: { proposedBy: 'devA', proposedAt: 2000, cancelledAt: 0, ackedBy: ['devA', 'devB'], confirmedBy: ['devA', 'devB'] },
+test('mergeSyncRecord is commutative, associative, and idempotent across all payloads', () => {
+    const hlc = { wall: 1000, counter: 0, node: 'local' }
+    const a = { key: Keys.bookMeta('b1'), hlc, value: { title: 'Alpha', author: 'A', fileName: 'a.epub' } }
+    const b = { key: Keys.bookMeta('b1'), hlc, value: { title: 'Beta', author: 'B', fileName: 'b.epub' } }
+    const c = { key: Keys.bookMeta('b1'), hlc: { wall: 1000, counter: 1, node: 'devB' }, value: { title: 'Gamma', author: 'C', fileName: 'c.epub' } }
+
+    const ab = mergeSyncRecord(a, b).record
+    const ba = mergeSyncRecord(b, a).record
+    assert.equal(recordCanonicalStr(ab), recordCanonicalStr(ba))
+    assert.equal(ab.value.title, 'Beta')
+
+    const ab_c = mergeSyncRecord(ab, c).record
+    const a_bc = mergeSyncRecord(a, mergeSyncRecord(b, c).record).record
+    assert.equal(recordCanonicalStr(ab_c), recordCanonicalStr(a_bc))
+
+    const idem = mergeSyncRecord(ab_c, ab_c)
+    assert.equal(idem.changed, false)
+    assert.equal(recordCanonicalStr(idem.record), recordCanonicalStr(ab_c))
+})
+
+test('switching a device from P2P relay to empty GW-Sync relay converges cleanly', () => {
+    const p2pRelay = {
+        key: Keys.devRelay('devA'),
+        hlc: { wall: 1000, counter: 0, node: 'devA' },
+        value: { relayUrl: 'https://relay.example/' },
     }
-    const remote = {
-        ...serializeBookMetaForSync(local),
-        coverHash: 'newCov',
-        coverHlc: { wall: 3000, counter: 0, node: 'devA' },
-        deleteState: { proposedBy: 'devA', proposedAt: 4000, cancelledAt: 3000, ackedBy: ['devA'], confirmedBy: [] },
+    const gwRelay = {
+        key: Keys.devRelay('devA'),
+        hlc: hlcTick(p2pRelay.hlc, 'devA', 2000),
+        value: { relayUrl: '' },
     }
-    const res = mergeRemoteBookMeta(local, remote, { myDeviceId: 'devB', now: 4100 })
-    assert.deepEqual(res.book.fullAckDeliveredTo, [])
-    assert.equal(res.book.coverHash, 'newCov')
-    assert.equal(res.book.coverDataHash, 'oldCov')
+    const m1 = mergeSyncRecord(p2pRelay, gwRelay).record
+    const m2 = mergeSyncRecord(gwRelay, p2pRelay).record
+    assert.equal(m1.value.relayUrl, '')
+    assert.equal(m2.value.relayUrl, '')
+    assert.equal(recordCanonicalStr(m1), recordCanonicalStr(m2))
+})
+
+test('parseSyncKey round-trips every key type', () => {
+    assert.deepEqual(parseSyncKey(Keys.devMember('devA')), { kind: 'device', deviceId: 'devA', field: 'member' })
+    assert.deepEqual(parseSyncKey(Keys.devProfile('devA')), { kind: 'device', deviceId: 'devA', field: 'profile' })
+    assert.deepEqual(parseSyncKey(Keys.devRelay('devA')), { kind: 'device', deviceId: 'devA', field: 'relay' })
+    assert.deepEqual(parseSyncKey(Keys.bookMeta('h1')), { kind: 'book', contentHash: 'h1', field: 'meta' })
+    assert.deepEqual(parseSyncKey(Keys.bookCompleted('h1')), { kind: 'book', contentHash: 'h1', field: 'completed' })
+    assert.deepEqual(parseSyncKey(Keys.bookCover('h1')), { kind: 'book', contentHash: 'h1', field: 'cover' })
+    assert.deepEqual(parseSyncKey(Keys.bookDelete('h1')), { kind: 'book', contentHash: 'h1', field: 'delete' })
+    assert.deepEqual(parseSyncKey(Keys.bookDelAck('h1', 'devA')), { kind: 'bookDelAck', contentHash: 'h1', deviceId: 'devA' })
+    assert.deepEqual(parseSyncKey(Keys.position('h1', 'devA')), { kind: 'position', contentHash: 'h1', deviceId: 'devA' })
+    assert.deepEqual(parseSyncKey(Keys.bookmark('h1', 'epubcfi(/6/4!/4/2)')), { kind: 'bookmark', contentHash: 'h1', cfi: 'epubcfi(/6/4!/4/2)' })
+    assert.deepEqual(parseSyncKey(Keys.theme('t1')), { kind: 'theme', id: 't1' })
+    assert.deepEqual(parseSyncKey(Keys.font('f1')), { kind: 'font', id: 'f1' })
+    assert.deepEqual(parseSyncKey(Keys.settings('devA')), { kind: 'settings', deviceId: 'devA' })
+    assert.deepEqual(parseSyncKey(Keys.groupConfig()), { kind: 'groupConfig' })
+})
+
+test('64-bucket Merkle diff + chunked sync converges 4-node multi-gateway cluster with >500 records', async () => {
+    const makeNode = () => new Map()
+    const put = (node, rec) => {
+        const cur = node.get(rec.key) || null
+        const { record, changed } = mergeSyncRecord(cur, rec)
+        if (changed && record) node.set(record.key, record)
+    }
+
+    const syncPair = async (a, b) => {
+        const ha = await computeSyncStateHashes([...a.values()])
+        const hb = await computeSyncStateHashes([...b.values()])
+        if (ha.rootHash === hb.rootHash) return 0
+
+        const wantFromB = []
+        const pushToB = []
+        for (let i = 0; i < NUM_BUCKETS; i++) {
+            if (ha.bucketHashes[i] === hb.bucketHashes[i]) continue
+            const keys = new Set([...Object.keys(ha.buckets[i]), ...Object.keys(hb.buckets[i])])
+            for (const k of keys) {
+                if (ha.buckets[i][k] === hb.buckets[i][k]) continue
+                if (hb.buckets[i][k]) wantFromB.push(k)
+                if (ha.buckets[i][k]) pushToB.push(a.get(k))
+            }
+        }
+        // Chunked pull & push (batch size 200)
+        for (let i = 0; i < wantFromB.length; i += 200) {
+            for (const k of wantFromB.slice(i, i + 200)) put(a, b.get(k))
+        }
+        for (let i = 0; i < pushToB.length; i += 200) {
+            for (const r of pushToB.slice(i, i + 200)) put(b, r)
+        }
+        return wantFromB.length + pushToB.length
+    }
+
+    // Topology: clientA <-> gw1 <-> gw2 <-> clientB
+    const clientA = makeNode()
+    const gw1 = makeNode()
+    const gw2 = makeNode()
+    const clientB = makeNode()
+
+    // Seed 520 records across clientA and clientB including concurrent edits & global delete tombstones
+    for (let i = 0; i < 260; i++) {
+        put(clientA, {
+            key: Keys.bookMeta(`book${i}`),
+            hlc: { wall: 1000 + i, counter: 0, node: 'clientA' },
+            value: { title: `Book A ${i}`, author: 'Auth', fileName: `b${i}.epub`, fileSize: 100 + i, mimeType: 'application/epub+zip', addedAt: 1000 + i },
+        })
+        put(clientB, {
+            key: Keys.bookmark(`book${i}`, `epubcfi(/6/${i})`),
+            hlc: { wall: 2000 + i, counter: 0, node: 'clientB' },
+            value: { label: '', chapter: `Ch ${i}`, fraction: 0.25, createdAt: 2000 + i, deleted: i % 5 === 0 },
+        })
+    }
+    // Global delete on book0 acked by clientA & gw1, clientB & gw2 (no purge deadlock!)
+    put(clientA, {
+        key: Keys.bookDelete('book0'),
+        hlc: { wall: 5000, counter: 0, node: 'clientA' },
+        value: { proposedBy: 'clientA', proposedAt: 5000, cancelledAt: 0 },
+    })
+    put(clientA, { key: Keys.bookDelAck('book0', 'clientA'), hlc: { wall: 5000, counter: 0, node: 'clientA' }, value: { proposalKey: 'clientA:5000', acked: true } })
+    put(gw1, { key: Keys.bookDelAck('book0', 'gw1'), hlc: { wall: 5001, counter: 0, node: 'gw1' }, value: { proposalKey: 'clientA:5000', acked: true } })
+    put(gw2, { key: Keys.bookDelAck('book0', 'gw2'), hlc: { wall: 5002, counter: 0, node: 'gw2' }, value: { proposalKey: 'clientA:5000', acked: true } })
+    put(clientB, { key: Keys.bookDelAck('book0', 'clientB'), hlc: { wall: 5003, counter: 0, node: 'clientB' }, value: { proposalKey: 'clientA:5000', acked: true } })
+
+    // Run 2 rounds of chain sync: A<->GW1, B<->GW2, GW1<->GW2, A<->GW1, B<->GW2
+    await syncPair(clientA, gw1)
+    await syncPair(clientB, gw2)
+    await syncPair(gw1, gw2)
+    await syncPair(clientA, gw1)
+    await syncPair(clientB, gw2)
+
+    const [ha, hgw1, hgw2, hb] = await Promise.all([
+        computeSyncStateHashes([...clientA.values()]),
+        computeSyncStateHashes([...gw1.values()]),
+        computeSyncStateHashes([...gw2.values()]),
+        computeSyncStateHashes([...clientB.values()]),
+    ])
+    assert.equal(ha.rootHash, hgw1.rootHash)
+    assert.equal(hgw1.rootHash, hgw2.rootHash)
+    assert.equal(hgw2.rootHash, hb.rootHash)
+    // Subsequent sync is 0 work (1-RTT fast path)
+    assert.equal(await syncPair(clientA, gw1), 0)
+    assert.equal(await syncPair(gw1, gw2), 0)
+    assert.equal(await syncPair(clientB, gw2), 0)
+})
+
+test('JS and Rust compute identical v9 rootHash and bucket indices on rich fixture', async () => {
+    const records = [
+        { key: Keys.devMember('devA'), hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { active: true } },
+        { key: Keys.devProfile('devA'), hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { name: 'Reader A', color: '#2e7d32', isGateway: false } },
+        { key: Keys.devRelay('devA'), hlc: { wall: 1100, counter: 0, node: 'devA' }, value: { relayUrl: 'https://relay.example/' } },
+        { key: Keys.devRelay('devB'), hlc: { wall: 1200, counter: 0, node: 'devB' }, value: { relayUrl: '' } },
+        {
+            key: Keys.bookMeta('bookhash1'),
+            hlc: { wall: 2000, counter: 0, node: 'devA' },
+            value: {
+                title: 'Dune',
+                author: 'Frank Herbert',
+                fileName: 'dune.epub',
+                fileSize: 12345,
+                mimeType: 'application/epub+zip',
+                addedAt: 2000,
+            },
+        },
+        { key: Keys.bookCompleted('bookhash1'), hlc: { wall: 2500, counter: 1, node: 'devA' }, value: { completed: true } },
+        { key: Keys.bookCover('bookhash1'), hlc: { wall: 2000, counter: 0, node: 'devA' }, value: { coverHash: 'coverhash1' } },
+        {
+            key: Keys.position('bookhash1', 'devA'),
+            hlc: { wall: 2100, counter: 0, node: 'devA' },
+            value: {
+                cfi: 'epubcfi(/6/4!/4/2)',
+                fraction: 0.42,
+                chapter: 'Ch 2',
+                locationLabel: '10 / 24',
+                readAt: 2100,
+            },
+        },
+        {
+            key: Keys.bookmark('bookhash1', 'epubcfi(/6/4!/4/2[，])'),
+            hlc: { wall: 2200, counter: 0, node: 'devA' },
+            value: { label: 'CJK', chapter: 'Ch 2', fraction: 0, createdAt: 2200, deleted: false },
+        },
+        {
+            key: Keys.bookmark('bookhash1', 'epubcfi(/6/4!/4/2[😀])'),
+            hlc: { wall: 2201, counter: 0, node: 'devA' },
+            value: { label: 'Emoji', chapter: 'Ch 2', fraction: 1, createdAt: 2201, deleted: false },
+        },
+        {
+            key: Keys.groupConfig(),
+            hlc: { wall: 1500, counter: 0, node: 'devA' },
+            value: { stunServers: 'stun:stun.example:3478', gatewayUrl: 'wss://gw.example/ws' },
+        },
+    ]
+
+    const jsHashes = await computeSyncStateHashes(records)
+    const out = execFileSync(
+        'cargo',
+        ['test', '--manifest-path', 'sync-gateway/Cargo.toml', 'rich_fixture_cross_language_parity_hash', '--', '--nocapture'],
+        { encoding: 'utf8' },
+    )
+    const match = out.match(/RICH_PARITY_V9 root=([0-9a-f]+) b0=([0-9a-f]*) b_cjk=(\d+) b_emoji=(\d+)/)
+    assert.ok(match, `Expected RICH_PARITY_V9 line in cargo test output, got:\n${out}`)
+    assert.equal(jsHashes.rootHash, match[1], 'rootHash mismatch between JS and Rust')
+    assert.equal(jsHashes.bucketHashes[0], match[2], 'bucket 0 hash mismatch between JS and Rust')
+    assert.equal(bucketForKey('bm:bookhash1:epubcfi(/6/4!/4/2[，])'), Number(match[3]), 'CJK bucket mismatch')
+    assert.equal(bucketForKey('bm:bookhash1:epubcfi(/6/4!/4/2[😀])'), Number(match[4]), 'Emoji bucket mismatch')
 })

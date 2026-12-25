@@ -1,5 +1,5 @@
 const DB_NAME = 'foliate-pwa-db'
-const DB_VERSION = 3
+const DB_VERSION = 4
 
 export const DEFAULT_SETTINGS = {
     theme: 'system', // system | light | sepia | dark | warm-dark | amoled | custom:<id> | custom-draft
@@ -131,6 +131,13 @@ function openDB() {
             }
             if (!db.objectStoreNames.contains('deviceSettings')) {
                 db.createObjectStore('deviceSettings', { keyPath: 'deviceId' })
+            }
+            if (!db.objectStoreNames.contains('syncRecords')) {
+                const syncStore = db.createObjectStore('syncRecords', { keyPath: 'key' })
+                syncStore.createIndex('seq', 'seq', { unique: false })
+            }
+            if (!db.objectStoreNames.contains('coverBlobs')) {
+                db.createObjectStore('coverBlobs', { keyPath: 'coverHash' })
             }
 
             // Automatic v2 -> v3 migration inside upgrade transaction
@@ -722,4 +729,114 @@ export async function getGroupConfig() {
 export async function saveGroupConfig(groupConfig) {
     return withStore('settings', 'readwrite', store =>
         store.put({ key: 'groupConfig', value: groupConfig }))
+}
+
+// -----------------------------------------------------------------------------
+// Unified LWW-KV Sync Records & Content-Addressed Cover Blobs (Protocol v9)
+// -----------------------------------------------------------------------------
+
+export async function getSyncRecord(key) {
+    if (!key) return null
+    return withStore('syncRecords', 'readonly', store => store.get(key))
+}
+
+export async function getAllSyncRecords() {
+    return withStore('syncRecords', 'readonly', store => store.getAll())
+}
+
+export async function getSyncRecordsByPrefix(prefix) {
+    if (!prefix) return getAllSyncRecords()
+    const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`)
+    return withStore('syncRecords', 'readonly', store => store.getAll(range))
+}
+
+export async function getSyncRecordsSinceSeq(sinceSeq, limit = 200) {
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readonly')
+        const idx = tx.objectStore('syncRecords').index('seq')
+        const range = IDBKeyRange.lowerBound(sinceSeq, true)
+        const out = []
+        let overflow = false
+        idx.openCursor(range).onsuccess = e => {
+            const cursor = e.target.result
+            if (!cursor) return resolve({ records: out, overflow })
+            if (out.length >= limit) {
+                overflow = true
+                return resolve({ records: out, overflow })
+            }
+            out.push(cursor.value)
+            cursor.continue()
+        }
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
+export async function getLatestSyncSeq() {
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readonly')
+        const idx = tx.objectStore('syncRecords').index('seq')
+        const req = idx.openCursor(null, 'prev')
+        req.onsuccess = () => resolve(req.result?.value?.seq || 0)
+        req.onerror = () => reject(req.error)
+    })
+}
+
+/**
+ * Atomically write a batch of SyncRecords with monotonically increasing `seq`
+ * values in a single IndexedDB transaction.
+ */
+export async function putSyncRecordsBatch(records) {
+    if (!records || records.length === 0) return { seq: await getLatestSyncSeq(), written: [] }
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readwrite')
+        const store = tx.objectStore('syncRecords')
+        const idx = store.index('seq')
+        const curReq = idx.openCursor(null, 'prev')
+        let written = []
+        let nextSeq = 0
+        curReq.onsuccess = () => {
+            nextSeq = curReq.result?.value?.seq || 0
+            for (const r of records) {
+                nextSeq += 1
+                const stored = { key: r.key, hlc: r.hlc, value: r.value, seq: nextSeq }
+                store.put(stored)
+                written.push(stored)
+            }
+        }
+        tx.oncomplete = () => resolve({ seq: nextSeq, written })
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
+export async function deleteSyncRecord(key) {
+    if (!key) return
+    return withStore('syncRecords', 'readwrite', store => store.delete(key))
+}
+
+export async function clearSyncRecords() {
+    return withStore('syncRecords', 'readwrite', store => store.clear())
+}
+
+export async function getCoverBlob(coverHash) {
+    if (!coverHash) return null
+    return withStore('coverBlobs', 'readonly', store => store.get(coverHash))
+}
+
+export async function hasCoverBlob(coverHash) {
+    if (!coverHash) return false
+    const rec = await withStore('coverBlobs', 'readonly', store => store.get(coverHash))
+    return Boolean(rec?.dataUrl)
+}
+
+export async function saveCoverBlob(coverHash, dataUrl, mimeType = 'image/webp') {
+    if (!coverHash || !dataUrl) return
+    return withStore('coverBlobs', 'readwrite', store => store.put({ coverHash, dataUrl, mimeType }))
+}
+
+export async function deleteCoverBlob(coverHash) {
+    if (!coverHash) return
+    return withStore('coverBlobs', 'readwrite', store => store.delete(coverHash))
 }

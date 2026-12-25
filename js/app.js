@@ -2500,7 +2500,7 @@ class FoliatePWA {
                     title: nextTitle,
                     author: nextAuthor,
                     ...(metaChanged ? { metaHlc: hlcTick(existing.metaHlc, deviceId, now) } : {}),
-                    coverDataUrl: existing.coverDataUrl || coverDataUrl,
+                    coverDataUrl: existing.coverDataUrl || meta.coverDataUrl || coverDataUrl,
                     coverHash: nextCoverHash,
                     coverDataHash: existing.coverDataUrl
                         ? (existing.coverDataHash ?? existing.coverHash ?? null)
@@ -2525,7 +2525,7 @@ class FoliatePWA {
                     contentHash: meta.contentHash,
                     title,
                     author,
-                    coverDataUrl,
+                    coverDataUrl: meta.coverDataUrl || coverDataUrl,
                     coverHash: meta.coverHash,
                     coverDataHash: meta.coverHash,
                     coverHlc: meta.coverHlc,
@@ -3060,9 +3060,10 @@ class FoliatePWA {
                 }
                 const compressed = await compressCoverForSync(dataUrl)
                 const coverHash = compressed?.hash || null
+                const coverData = compressed?.dataUrl || dataUrl
                 const coverHlc = hlcTick(record.coverHlc, this.sync?.deviceId || 'local', Date.now())
                 const updated = await updateBookProgress(id, {
-                    coverDataUrl: dataUrl,
+                    coverDataUrl: coverData,
                     coverHash,
                     coverDataHash: coverHash,
                     coverHlc,
@@ -3070,7 +3071,7 @@ class FoliatePWA {
                 })
                 if (coverHash) this.sync?.notifyBookMetaChanged(id)
                 if (this.currentBookId === id) {
-                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverHash, coverHlc })
+                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: coverData, coverHash, coverHlc })
                 }
             }).catch(() => {})
         }

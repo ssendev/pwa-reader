@@ -16,7 +16,6 @@ import {
     deletePosition,
     rekeyBookPositionsAndBookmarks,
     getAllBookmarks,
-    getBookmarksForBook,
     getBookmark,
     saveBookmark,
     getAllDeviceRecords,
@@ -43,46 +42,49 @@ import {
     saveSyncSettings,
     getGroupConfig,
     saveGroupConfig,
+    getSyncRecord,
+    getAllSyncRecords,
+    getSyncRecordsByPrefix,
+    getSyncRecordsSinceSeq,
+    getLatestSyncSeq,
+    putSyncRecordsBatch,
+    deleteSyncRecord,
+    clearSyncRecords,
+    getCoverBlob,
+    hasCoverBlob,
+    saveCoverBlob,
 } from './db.js'
 import {
     PROTOCOL_VERSION,
     sha256Hex,
     hlcCompare,
     hlcTick,
+    mergeSyncRecord,
+    computeLocalFilesHash,
+    computeSyncStateHashes,
+    Keys,
+    parseSyncKey,
     isDeviceActive,
-    mergeDeviceRecord,
-    serializeDeviceForSync,
     normalizeDeleteState,
     isBookGloballyDeleted,
     deleteProposalKey,
-    areAllDevicesDeleteAcked,
-    canPurgeDeletedBook,
-    mergeRemoteBookMeta,
-    serializeBookMetaForSync,
-    mergePositionRecord,
-    serializePositionForSync,
-    reconcileBookActivePosition,
-    mergeBookmarkRecord,
-    serializeBookmarkForSync,
-    mergeThemeRecord,
-    serializeThemeForSync,
-    mergeFontRecord,
-    serializeFontForSync,
+    normalizeThemeValue,
+    normalizeFontValue,
+    normalizeBookMetaValue,
+    normalizePositionValue,
+    normalizeBookmarkValue,
+    normalizeGroupConfigValue,
     extractSyncableReaderSettings,
-    mergeDeviceSettingsRecord,
-    serializeDeviceSettingsForSync,
-    mergeGroupConfig,
-    serializeGroupConfigForSync,
-    computeLocalFilesHash,
-    computeStateHashes,
+    reconcileBookActivePosition,
 } from './sync-model.js'
 import { GatewayNode, importEd25519Key } from './gw-transport.js'
 
 const PAIRING_PREFIX = 'reader-pair:v2:'
 const PAIRING_TTL_MS = 5 * 60 * 1000
-const RECONNECT_INTERVAL_MS = 60 * 60 * 1000
+const RECONNECT_INTERVAL_MS = 15 * 60 * 1000
 const PROGRESS_DEBOUNCE_MS = 3_000
 const SETTINGS_DEBOUNCE_MS = 2_000
+const RECORD_BATCH_SIZE = 200
 
 const TEXT_ENCODER = new TextEncoder()
 const TEXT_DECODER = new TextDecoder()
@@ -129,6 +131,10 @@ function constantTimeEqual(a, b) {
     return diff === 0
 }
 
+function stripSeq(rec) {
+    return { key: rec.key, hlc: rec.hlc, value: rec.value }
+}
+
 export function isOnMobileData() {
     const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
     if (!conn) return false
@@ -150,7 +156,7 @@ export function guessDefaultDeviceName() {
     if (/Edg\//i.test(ua)) browser = 'Edge'
     else if (/Firefox\//i.test(ua)) browser = 'Firefox'
     else if (/Chrome\//i.test(ua)) browser = 'Chrome'
-    else if (/Safari\//i.test(ua)) browser = 'Safari'
+    else if (/Safari/i.test(ua)) browser = 'Safari'
 
     return `${os} · ${browser}`
 }
@@ -181,7 +187,7 @@ export function parsePairingCode(raw) {
     const trimmed = (raw || '').replace(/\s+/g, '')
     if (!trimmed.startsWith(PAIRING_PREFIX)) {
         if (trimmed.startsWith('reader-pair:v1:')) {
-            throw new Error('This is a v1 sync code — please update the other device to sync v2')
+            throw new Error(`This is a v1 sync code — please update the other device to sync v${PROTOCOL_VERSION}`)
         }
         throw new Error('Invalid sync code format')
     }
@@ -192,7 +198,7 @@ export function parsePairingCode(raw) {
         throw new Error('Could not decode sync code')
     }
     if (!parsed || parsed.v !== PROTOCOL_VERSION || !parsed.id || !parsed.s) {
-        throw new Error('Incomplete sync code')
+        throw new Error(`Incomplete or incompatible sync code (expected v${PROTOCOL_VERSION})`)
     }
     return {
         endpointId: String(parsed.id),
@@ -228,8 +234,8 @@ async function dataUrlToBytes(dataUrl) {
 }
 
 /**
- * Compress a cover data URL into a lightweight thumbnail (~20-60 KB) for fast
- * automatic cover syncing.
+ * Compress a cover data URL into a lightweight thumbnail (~20-60 KB) and return
+ * both raw bytes, a dataUrl matching those exact bytes, and their SHA-256 hash.
  */
 export async function compressCoverForSync(coverDataUrl) {
     if (!coverDataUrl || !coverDataUrl.startsWith('data:image/')) return null
@@ -259,12 +265,14 @@ export async function compressCoverForSync(coverDataUrl) {
         if (!blob) throw new Error('toBlob returned null')
         const bytes = new Uint8Array(await blob.arrayBuffer())
         const hash = await sha256Hex(bytes)
-        return { bytes, mimeType: blob.type || 'image/jpeg', hash }
+        const mimeType = blob.type || 'image/jpeg'
+        const dataUrl = await bytesToDataUrl(bytes, mimeType)
+        return { bytes, mimeType, hash, dataUrl }
     } catch {
         try {
             const { bytes, mimeType } = await dataUrlToBytes(coverDataUrl)
             const hash = await sha256Hex(bytes)
-            return { bytes, mimeType, hash }
+            return { bytes, mimeType, hash, dataUrl: coverDataUrl }
         } catch {
             return null
         }
@@ -277,18 +285,17 @@ export class SyncManager {
     sharedGatewayUrl = ''
     _selfDevice = null
     node = null
-    status = 'disabled' // disabled | starting | online | offline | error | paused-mobile
+    _activeTransport = ''
+    status = 'disabled' // disabled | starting | online | offline | error | paused-mobile | manual
     lastError = ''
     endpointId = ''
     relayUrl = ''
     onlinePeers = new Set()
     peerErrors = new Map() // deviceId -> protocol/auth error string
+    peerRelayHints = new Map() // deviceId -> ephemeral local relayUrl hint (NOT synced!)
     peerAvailableFiles = new Map() // deviceId -> Set<contentHash>
     peerLocalFilesHash = new Map() // deviceId -> localFilesHash string
-    peerLastRemoteSeq = new Map() // deviceId -> last seq received from peer
-    _localSeq = 0
-    _changeLogBaseSeq = 0
-    _changeLog = new Map() // entityKey -> { seq: number, kind: string, record: object }
+    peerLastRemoteSeq = new Map() // deviceId -> last persistent seq received from peer
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
     activeDownloads = 0
@@ -305,15 +312,19 @@ export class SyncManager {
     _localChangeSeq = 0
     _unsyncedSeq = new Map() // entityKey -> latest local change seq
     _peerAckedSeq = new Map() // peerId -> Map<entityKey, seq>
-    _patchQueue = Promise.resolve()
+    _syncQueue = Promise.resolve()
 
     constructor(callbacks = {}) {
         this.callbacks = callbacks
     }
 
-    _withPatchLock(fn) {
-        const run = this._patchQueue.then(fn, fn)
-        this._patchQueue = run.catch(() => {})
+    /**
+     * Single serialized transaction queue for ALL syncRecords writes and
+     * materialized-store projections (both local mutations and remote merges).
+     */
+    _withSyncLock(fn) {
+        const run = this._syncQueue.then(fn, fn)
+        this._syncQueue = run.catch(() => {})
         return run
     }
 
@@ -352,10 +363,7 @@ export class SyncManager {
         }
         if (dirty) await saveSyncSettings(this.settings)
 
-        // Restore cached peer local-file lists & seq cursors so reloads skip GET_LOCAL_FILES / full reconcile
         this._loadPeerCaches()
-
-        // Migrate any legacy inline customFonts into `fonts` + `fontBlobs` stores
         await this.migrateLegacyFontsIfNeeded()
 
         const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
@@ -598,80 +606,786 @@ export class SyncManager {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Unified LWW-KV Write, Merge, and Materialized Store Projection
+    // -------------------------------------------------------------------------
+
+    /**
+     * Write one or more local LWW-KV mutations atomically through `_withSyncLock`.
+     * Each entry is `{ key, value, hlc? }`. If `hlc` is omitted, ticks from the
+     * current `syncRecords[key].hlc`. Projects changes onto materialized stores.
+     */
+    async _putLocalRecords(entries, { push = false, entityKey = null, includePeerId = null } = {}) {
+        if (!entries || !entries.length) return []
+        const { written } = await this._withSyncLock(async () => {
+            const now = Date.now()
+            const nodeId = this.endpointId || 'local'
+            const toWrite = []
+            for (const item of entries) {
+                if (!item?.key) continue
+                const existing = await getSyncRecord(item.key)
+                const hlc = item.hlc || hlcTick(existing?.hlc, nodeId, now)
+                const { record, changed } = mergeSyncRecord(existing, {
+                    key: item.key,
+                    hlc,
+                    value: item.value,
+                })
+                if (changed && record) {
+                    toWrite.push(record)
+                }
+            }
+            if (!toWrite.length) return { written: [] }
+            const { written } = await putSyncRecordsBatch(toWrite)
+            await this._projectRecordsLocked(written, { sourcePeerId: null })
+            return { written }
+        })
+
+        const wireRecords = written.map(stripSeq)
+        if (push && wireRecords.length > 0) {
+            if (entityKey) this._markUnsynced(entityKey)
+            await this._pushRecordsToOnlinePeers(wireRecords, entityKey, { includePeerId })
+        }
+        return wireRecords
+    }
+
+    /**
+     * Merge incoming remote SyncRecords through `_withSyncLock`, persist them,
+     * project onto materialized stores, invoke `onPersisted`, then run side effects.
+     */
+    async _applyIncomingRecords(peerId, remoteRecords, { onPersisted = null } = {}) {
+        if (!Array.isArray(remoteRecords) || remoteRecords.length === 0) {
+            if (onPersisted) await onPersisted()
+            return
+        }
+
+        const effects = await this._withSyncLock(async () => {
+            const toWrite = []
+            // Deduplicate batch by merging identical keys in-memory first
+            const batchMap = new Map()
+            for (const raw of remoteRecords) {
+                if (!raw?.key || !raw?.hlc) continue
+                const prev = batchMap.get(raw.key)
+                if (!prev) {
+                    batchMap.set(raw.key, raw)
+                } else {
+                    const m = mergeSyncRecord(prev, raw)
+                    if (m.record) batchMap.set(raw.key, m.record)
+                }
+            }
+
+            for (const [key, remoteRec] of batchMap.entries()) {
+                const localRec = await getSyncRecord(key)
+                const { record, changed } = mergeSyncRecord(localRec, remoteRec)
+                if (changed && record) {
+                    toWrite.push(record)
+                }
+            }
+
+            let eff = {
+                libraryChanged: false,
+                devicesChanged: false,
+                themesOrFontsChanged: false,
+                selfWasRemoved: false,
+                coverHashesToFetch: [],
+                fontBlobsToFetch: [],
+                newProposals: [],
+                autoAckEntries: [],
+                newlyAddedPeers: [],
+                positionSyncEvents: [],
+            }
+
+            if (toWrite.length > 0) {
+                const { written } = await putSyncRecordsBatch(toWrite)
+                eff = await this._projectRecordsLocked(written, { sourcePeerId: peerId })
+            }
+            return eff
+        })
+
+        if (onPersisted) await onPersisted()
+
+        if (effects.selfWasRemoved) {
+            console.warn('This device was removed from the sync group by another peer; disconnecting peers.')
+            await this._handleSelfRemoved()
+            return
+        }
+
+        for (const ev of effects.positionSyncEvents) {
+            this.callbacks.onBookPositionSynced?.(ev)
+        }
+
+        if (effects.autoAckEntries.length > 0) {
+            await this._putLocalRecords(effects.autoAckEntries, {
+                push: true,
+                includePeerId: peerId,
+            }).catch(() => {})
+        }
+
+        if (effects.devicesChanged) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            if (effects.newlyAddedPeers.length) {
+                const allPeers = await getAllPeers(this.endpointId)
+                const hasOnlineGw = allPeers.some(p => p.isGateway && this.onlinePeers.has(p.deviceId))
+                for (const item of effects.newlyAddedPeers) {
+                    if (item.isGateway || !hasOnlineGw) {
+                        this.syncWithPeer(item.deviceId).catch(() => {})
+                    }
+                }
+            }
+        }
+
+        if (effects.libraryChanged) {
+            this.callbacks.onLibraryChanged?.()
+        }
+        if (effects.themesOrFontsChanged) {
+            this.callbacks.onThemesOrFontsChanged?.()
+        }
+        if (effects.newProposals.length > 0) {
+            this.callbacks.onDeleteProposals?.(Array.from(this._pendingProposals.values()))
+        }
+
+        for (const coverHash of [...new Set(effects.coverHashesToFetch)]) {
+            this._fetchCoverBlobFromPeer(peerId, coverHash).catch(() => {})
+        }
+        for (const blobHash of [...new Set(effects.fontBlobsToFetch)]) {
+            this._fetchFontBlobFromPeer(peerId, blobHash).catch(() => {})
+        }
+    }
+
+    async _handleSelfRemoved() {
+        await this._withSyncLock(async () => {
+            const peers = await getAllPeers(this.endpointId)
+            for (const p of peers) {
+                this.onlinePeers.delete(p.deviceId)
+                this.peerAvailableFiles.delete(p.deviceId)
+                this.node?.disconnect_peer(p.deviceId)
+                // Mark old peers inactive locally so they aren't gossiped if user starts a new group
+                await saveDevice({
+                    ...p,
+                    active: false,
+                    removedAt: Math.max(Date.now(), (p.addedAt || 0) + 1),
+                })
+            }
+        })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+    }
+
+    /**
+     * Project a list of newly-written `syncRecords` onto the UI's materialized
+     * IndexedDB stores. Always runs inside `_withSyncLock`.
+     */
+    async _projectRecordsLocked(records, { sourcePeerId = null } = {}) {
+        const effects = {
+            libraryChanged: false,
+            devicesChanged: false,
+            themesOrFontsChanged: false,
+            selfWasRemoved: false,
+            coverHashesToFetch: [],
+            fontBlobsToFetch: [],
+            newProposals: [],
+            autoAckEntries: [],
+            newlyAddedPeers: [],
+            positionSyncEvents: [],
+        }
+
+        const touchedDevices = new Set()
+        const touchedBooks = new Set()
+        const touchedPositionBooks = new Set()
+        const touchedBookmarks = []
+        const touchedThemes = []
+        const touchedFonts = []
+        const touchedSettings = []
+        let touchedGroupConfig = null
+
+        for (const rec of records) {
+            const parsed = parseSyncKey(rec.key)
+            if (!parsed) continue
+            switch (parsed.kind) {
+                case 'device':
+                    touchedDevices.add(parsed.deviceId)
+                    break
+                case 'book':
+                case 'bookDelAck':
+                    touchedBooks.add(parsed.contentHash)
+                    break
+                case 'position':
+                    touchedPositionBooks.add(parsed.contentHash)
+                    await savePosition({
+                        contentHash: parsed.contentHash,
+                        deviceId: parsed.deviceId,
+                        ...normalizePositionValue(rec.value),
+                        hlc: rec.hlc,
+                    })
+                    effects.libraryChanged = true
+                    break
+                case 'bookmark':
+                    touchedBookmarks.push({ parsed, rec })
+                    break
+                case 'theme':
+                    touchedThemes.push({ parsed, rec })
+                    break
+                case 'font':
+                    touchedFonts.push({ parsed, rec })
+                    break
+                case 'settings':
+                    touchedSettings.push({ parsed, rec })
+                    break
+                case 'groupConfig':
+                    touchedGroupConfig = rec
+                    break
+            }
+        }
+
+        // 1. Project Devices
+        for (const deviceId of touchedDevices) {
+            const existing = await getDeviceRecord(deviceId)
+            const wasActive = isDeviceActive(existing)
+            const [memberRec, profileRec, relayRec] = await Promise.all([
+                getSyncRecord(Keys.devMember(deviceId)),
+                getSyncRecord(Keys.devProfile(deviceId)),
+                getSyncRecord(Keys.devRelay(deviceId)),
+            ])
+
+            const active = memberRec ? Boolean(memberRec.value?.active) : wasActive
+            const memberWall = memberRec?.hlc?.wall || Date.now()
+            const relayUrl = relayRec ? String(relayRec.value?.relayUrl || '') : (existing?.relayUrl || '')
+            const next = {
+                deviceId,
+                active,
+                addedAt: active ? Math.max(existing?.addedAt || 0, memberWall, (existing?.removedAt || 0) + 1) : (existing?.addedAt || 0),
+                removedAt: active ? (existing?.removedAt || 0) : Math.max(existing?.removedAt || 0, memberWall, (existing?.addedAt || 0) + 1),
+                name: profileRec?.value?.name || existing?.name || 'Paired Device',
+                color: profileRec?.value?.color ?? existing?.color ?? '',
+                profileHlc: profileRec?.hlc || existing?.profileHlc || { wall: 0, counter: 0, node: '' },
+                relayUrl,
+                relayUpdatedAt: relayUrl ? (relayRec?.hlc?.wall || existing?.relayUpdatedAt || 0) : 0,
+                isGateway: profileRec ? Boolean(profileRec.value?.isGateway) : Boolean(existing?.isGateway),
+                lastSeenAt: existing?.lastSeenAt || 0,
+            }
+            await saveDevice(next)
+            effects.devicesChanged = true
+
+            if (deviceId === this.endpointId) {
+                this._selfDevice = next
+                if (next.name !== this.settings.deviceName || (next.color || '') !== (this.settings.deviceColor || '')) {
+                    this.settings = { ...this.settings, deviceName: next.name, deviceColor: next.color || '' }
+                    await saveSyncSettings(this.settings)
+                }
+                if (wasActive && !active && sourcePeerId) {
+                    effects.selfWasRemoved = true
+                }
+            } else if (!wasActive && active && sourcePeerId) {
+                effects.newlyAddedPeers.push({ deviceId, isGateway: next.isGateway })
+            } else if (wasActive && !active) {
+                this.onlinePeers.delete(deviceId)
+                this.peerAvailableFiles.delete(deviceId)
+                this.node?.disconnect_peer(deviceId)
+            }
+        }
+
+        // 2. Project Books (meta, completed, cover, delete, delack:*)
+        for (const contentHash of touchedBooks) {
+            const [existing, metaRec, compRec, coverRec, delRec, delAckRecs] = await Promise.all([
+                getBookByContentHash(contentHash),
+                getSyncRecord(Keys.bookMeta(contentHash)),
+                getSyncRecord(Keys.bookCompleted(contentHash)),
+                getSyncRecord(Keys.bookCover(contentHash)),
+                getSyncRecord(Keys.bookDelete(contentHash)),
+                getSyncRecordsByPrefix(`book:${contentHash}:delack:`),
+            ])
+
+            const isNew = !existing
+            const now = Date.now()
+            const metaVal = metaRec ? normalizeBookMetaValue(metaRec.value) : null
+            const coverHash = coverRec ? (coverRec.value?.coverHash || null) : (existing?.coverHash || null)
+
+            // Reconstruct deleteState + ackedBy from delRec + delAckRecs
+            let deleteState = null
+            if (delRec?.value) {
+                const proposedBy = delRec.value.proposedBy || ''
+                const proposedAt = Number(delRec.value.proposedAt) || 0
+                const cancelledAt = Number(delRec.value.cancelledAt) || 0
+                const pKey = proposedAt > 0 ? `${proposedBy}:${proposedAt}` : ''
+                const ackedBy = []
+                if (pKey) {
+                    if (proposedBy) ackedBy.push(proposedBy)
+                    for (const ackRec of delAckRecs) {
+                        const p = parseSyncKey(ackRec.key)
+                        if (p?.kind === 'bookDelAck' && ackRec.value?.acked && ackRec.value?.proposalKey === pKey) {
+                            ackedBy.push(p.deviceId)
+                        }
+                    }
+                }
+                deleteState = normalizeDeleteState({ proposedBy, proposedAt, cancelledAt, ackedBy })
+            }
+
+            // Populate coverDataUrl from content-addressed coverBlobs if available
+            let coverDataUrl = existing?.coverDataUrl || null
+            let coverDataHash = existing?.coverDataHash ?? null
+            if (coverHash) {
+                if (coverDataHash !== coverHash || !coverDataUrl) {
+                    const blob = await getCoverBlob(coverHash)
+                    if (blob?.dataUrl) {
+                        coverDataUrl = blob.dataUrl
+                        coverDataHash = coverHash
+                    }
+                }
+            } else if (coverRec && !coverHash) {
+                coverDataUrl = null
+                coverDataHash = null
+            }
+
+            const base = existing
+                ? {
+                    ...existing,
+                    ...(metaVal ? {
+                        title: metaVal.title || existing.title,
+                        author: metaVal.author ?? existing.author,
+                        fileName: metaVal.fileName || existing.fileName,
+                        fileSize: metaVal.fileSize || existing.fileSize,
+                        mimeType: metaVal.mimeType || existing.mimeType,
+                        metaHlc: metaRec.hlc,
+                    } : {}),
+                    ...(compRec ? {
+                        completed: Boolean(compRec.value?.completed),
+                        completedHlc: compRec.hlc,
+                    } : {}),
+                    coverHash,
+                    coverHlc: coverRec?.hlc || existing.coverHlc || { wall: 0, counter: 0, node: '' },
+                    coverDataUrl,
+                    coverDataHash,
+                    deleteState,
+                }
+                : {
+                    id: contentHash,
+                    contentHash,
+                    title: metaVal?.title || 'Untitled',
+                    author: metaVal?.author || '',
+                    fileName: metaVal?.fileName || 'book.epub',
+                    fileSize: metaVal?.fileSize || 0,
+                    mimeType: metaVal?.mimeType || '',
+                    addedAt: metaVal?.addedAt || now,
+                    lastOpenedAt: metaVal?.addedAt || now,
+                    metaHlc: metaRec?.hlc || { wall: now, counter: 0, node: '' },
+                    completed: Boolean(compRec?.value?.completed),
+                    completedHlc: compRec?.hlc || { wall: 0, counter: 0, node: '' },
+                    coverHash,
+                    coverHlc: coverRec?.hlc || { wall: 0, counter: 0, node: '' },
+                    coverDataUrl,
+                    coverDataHash,
+                    hasFile: false,
+                    hiddenLocally: false,
+                    deleteState,
+                    progressFraction: 0,
+                    lastCfi: null,
+                    lastChapter: '',
+                    locationLabel: '',
+                    activeHlc: null,
+                    activeSource: null,
+                    positionHistory: [],
+                    syncNoticeShownAt: 0,
+                    dismissedDeleteProposals: {},
+                }
+
+            // Handle global deletion proposals
+            const activeDelete = isBookGloballyDeleted(base)
+            if (activeDelete && base.deleteState) {
+                const key = deleteProposalKey(base.deleteState)
+                const alreadyAcked = this.endpointId && (base.deleteState.ackedBy || []).includes(this.endpointId)
+                if (isNew && sourcePeerId) {
+                    // Brand-new book already globally deleted: keep hidden & auto-ack
+                    base.hiddenLocally = true
+                    if (this.endpointId && !alreadyAcked) {
+                        effects.autoAckEntries.push({
+                            key: Keys.bookDelAck(contentHash, this.endpointId),
+                            value: { proposalKey: key, acked: true },
+                        })
+                    }
+                } else if (base.hiddenLocally) {
+                    if (this.endpointId && !alreadyAcked) {
+                        effects.autoAckEntries.push({
+                            key: Keys.bookDelAck(contentHash, this.endpointId),
+                            value: { proposalKey: key, acked: true },
+                        })
+                    }
+                } else if (
+                    sourcePeerId
+                    && base.deleteState.proposedBy !== this.endpointId
+                    && !base.dismissedDeleteProposals?.[key]
+                    && !this._pendingProposals.has(key)
+                ) {
+                    const proposer = await getDeviceRecord(base.deleteState.proposedBy)
+                    const proposal = {
+                        contentHash,
+                        bookId: base.id,
+                        title: base.title,
+                        author: base.author,
+                        hasFile: Boolean(base.hasFile),
+                        deviceId: base.deleteState.proposedBy,
+                        deviceName: proposer?.name || 'another device',
+                        proposedAt: base.deleteState.proposedAt,
+                        key,
+                    }
+                    this._pendingProposals.set(key, proposal)
+                    effects.newProposals.push(proposal)
+                }
+            }
+
+            await saveBook(base)
+            if (isNew) touchedPositionBooks.add(contentHash)
+            effects.libraryChanged = true
+
+            if (sourcePeerId && !base.hiddenLocally && coverHash && (!base.coverDataUrl || base.coverDataHash !== coverHash)) {
+                effects.coverHashesToFetch.push(coverHash)
+            }
+        }
+
+        // 3. Reconcile active reading position for touched books
+        const maxPos = this.callbacks.getMaxPositionHistory
+            ? this.callbacks.getMaxPositionHistory()
+            : undefined
+        for (const contentHash of touchedPositionBooks) {
+            const book = await getBookByContentHash(contentHash)
+            if (!book) continue
+            const allPos = await getPositionsForBook(contentHash)
+            const rec = reconcileBookActivePosition(book, allPos, {
+                myDeviceId: this.endpointId,
+                now: Date.now(),
+                maxPositionHistory: maxPos,
+            })
+            if (rec.changed && rec.bookPatch) {
+                await updateBookProgress(book.id, rec.bookPatch)
+                effects.libraryChanged = true
+            }
+            if (rec.positionChanged && rec.appliedFrom && sourcePeerId) {
+                const dev = await getDeviceRecord(rec.appliedFrom.deviceId)
+                effects.positionSyncEvents.push({
+                    bookId: book.id,
+                    contentHash: book.contentHash,
+                    title: book.title,
+                    appliedFrom: {
+                        ...rec.appliedFrom,
+                        deviceName: dev?.name || 'another device',
+                    },
+                    displacedPosition: rec.displacedPosition,
+                })
+            }
+        }
+
+        // 4. Project Bookmarks
+        for (const { parsed, rec } of touchedBookmarks) {
+            await saveBookmark({
+                contentHash: parsed.contentHash,
+                cfi: parsed.cfi,
+                ...normalizeBookmarkValue(rec.value),
+                hlc: rec.hlc,
+            })
+            effects.libraryChanged = true
+        }
+
+        // 5. Project Themes
+        for (const { parsed, rec } of touchedThemes) {
+            await saveThemeRecord({
+                id: parsed.id,
+                ...normalizeThemeValue(rec.value),
+                hlc: rec.hlc,
+            })
+            effects.themesOrFontsChanged = true
+        }
+
+        // 6. Project Fonts
+        for (const { parsed, rec } of touchedFonts) {
+            const val = normalizeFontValue(rec.value)
+            await saveFontRecord({
+                id: parsed.id,
+                ...val,
+                hlc: rec.hlc,
+            })
+            effects.themesOrFontsChanged = true
+            if (sourcePeerId && !val.deleted && val.blobHash && !(await hasFontBlob(val.blobHash))) {
+                effects.fontBlobsToFetch.push(val.blobHash)
+            }
+        }
+
+        // 7. Project Per-Device Settings
+        for (const { parsed, rec } of touchedSettings) {
+            await saveDeviceSettingsRecord({
+                deviceId: parsed.deviceId,
+                settings: rec.value && typeof rec.value === 'object' ? rec.value : {},
+                hlc: rec.hlc,
+            })
+        }
+
+        // 8. Project Group Config
+        if (touchedGroupConfig) {
+            const val = normalizeGroupConfigValue(touchedGroupConfig.value)
+            await saveGroupConfig({ ...val, hlc: touchedGroupConfig.hlc })
+            this.sharedStunServers = val.stunServers
+            const prevGw = this.sharedGatewayUrl
+            this.sharedGatewayUrl = val.gatewayUrl
+            effects.devicesChanged = true
+            if (sourcePeerId && this.gwSyncMode !== 'off' && !(this.settings?.gatewayUrl || '').trim() && this.sharedGatewayUrl !== prevGw) {
+                this.stop().then(() => this._applyNetworkPolicy()).catch(() => {})
+            }
+        }
+
+        return effects
+    }
+
+    /**
+     * Backfill `syncRecords` and `coverBlobs` from existing materialized IndexedDB
+     * stores (seamless upgrade from Sync v8 / DB v3).
+     */
+    async _backfillSyncRecordsIfNeeded() {
+        await this._withSyncLock(async () => {
+            const [devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig, existingRecords] = await Promise.all([
+                getAllDeviceRecords(),
+                getAllBookRecords(),
+                getAllPositions(),
+                getAllBookmarks(),
+                getAllThemeRecords(),
+                getAllFontRecords(),
+                getAllDeviceSettings(),
+                getGroupConfig(),
+                getAllSyncRecords(),
+            ])
+
+            const existingByKey = new Map(existingRecords.map(r => [r.key, r]))
+            const toInsert = []
+            const now = Date.now()
+            const myId = this.endpointId || 'local'
+
+            const seedIfMissing = (key, hlc, value) => {
+                if (existingByKey.has(key)) return
+                const rec = { key, hlc, value }
+                existingByKey.set(key, rec)
+                toInsert.push(rec)
+            }
+
+            // 1. Devices
+            for (const d of devices) {
+                if (!d?.deviceId) continue
+                const active = isDeviceActive(d)
+                const memberWall = Math.max(d.addedAt || 0, d.removedAt || 0, 1)
+                seedIfMissing(
+                    Keys.devMember(d.deviceId),
+                    { wall: memberWall, counter: 0, node: d.deviceId },
+                    { active },
+                )
+                seedIfMissing(
+                    Keys.devProfile(d.deviceId),
+                    d.profileHlc?.wall || d.profileHlc?.node
+                        ? d.profileHlc
+                        : { wall: d.addedAt || now, counter: 0, node: d.deviceId },
+                    {
+                        name: d.name || 'Paired Device',
+                        color: d.color || '',
+                        isGateway: Boolean(d.isGateway),
+                    },
+                )
+                const relayUrl = d.relayUrl || ''
+                if (relayUrl || d.deviceId === this.endpointId) {
+                    seedIfMissing(
+                        Keys.devRelay(d.deviceId),
+                        { wall: relayUrl ? (d.relayUpdatedAt || d.addedAt || now) : now, counter: 0, node: d.deviceId },
+                        { relayUrl },
+                    )
+                }
+            }
+
+            // 2. Books + CoverBlobs
+            for (const b of books) {
+                if (!b?.contentHash) continue
+                const ch = b.contentHash
+                seedIfMissing(
+                    Keys.bookMeta(ch),
+                    b.metaHlc || { wall: b.addedAt || now, counter: 0, node: myId },
+                    normalizeBookMetaValue(b),
+                )
+                if (b.completed || b.completedHlc?.wall > 0 || b.completedHlc?.node) {
+                    seedIfMissing(
+                        Keys.bookCompleted(ch),
+                        b.completedHlc || { wall: b.lastOpenedAt || now, counter: 0, node: myId },
+                        { completed: Boolean(b.completed) },
+                    )
+                }
+                let coverHash = b.coverHash || null
+                if (b.coverDataUrl && (!coverHash || !(await hasCoverBlob(coverHash)))) {
+                    const compressed = await compressCoverForSync(b.coverDataUrl)
+                    if (compressed) {
+                        if (!coverHash) coverHash = compressed.hash
+                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                        if (coverHash !== compressed.hash) {
+                            await saveCoverBlob(coverHash, compressed.dataUrl, compressed.mimeType)
+                        }
+                    }
+                }
+                if (coverHash || b.coverHlc?.wall > 0 || b.coverHlc?.node) {
+                    seedIfMissing(
+                        Keys.bookCover(ch),
+                        b.coverHlc?.wall || b.coverHlc?.node
+                            ? b.coverHlc
+                            : { wall: b.addedAt || now, counter: 0, node: myId },
+                        { coverHash },
+                    )
+                }
+                const ds = normalizeDeleteState(b.deleteState)
+                if (ds) {
+                    const delWall = Math.max(ds.proposedAt, ds.cancelledAt, 1)
+                    seedIfMissing(
+                        Keys.bookDelete(ch),
+                        { wall: delWall, counter: 0, node: ds.proposedBy || myId },
+                        {
+                            proposedBy: ds.proposedBy,
+                            proposedAt: ds.proposedAt,
+                            cancelledAt: ds.cancelledAt,
+                        },
+                    )
+                    if (ds.proposedAt > 0) {
+                        const pKey = deleteProposalKey(ds)
+                        for (const ackDev of ds.ackedBy) {
+                            seedIfMissing(
+                                Keys.bookDelAck(ch, ackDev),
+                                { wall: ds.proposedAt, counter: 0, node: ackDev },
+                                { proposalKey: pKey, acked: true },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Positions
+            for (const p of positions) {
+                if (!p?.contentHash || !p?.deviceId || !p?.cfi) continue
+                seedIfMissing(
+                    Keys.position(p.contentHash, p.deviceId),
+                    p.hlc || { wall: p.readAt || now, counter: 0, node: p.deviceId },
+                    normalizePositionValue(p),
+                )
+            }
+
+            // 4. Bookmarks
+            for (const bm of bookmarks) {
+                if (!bm?.contentHash || !bm?.cfi) continue
+                seedIfMissing(
+                    Keys.bookmark(bm.contentHash, bm.cfi),
+                    bm.hlc || { wall: bm.createdAt || now, counter: 0, node: myId },
+                    normalizeBookmarkValue(bm),
+                )
+            }
+
+            // 5. Themes
+            for (const t of themes) {
+                if (!t?.id) continue
+                seedIfMissing(
+                    Keys.theme(t.id),
+                    t.hlc || { wall: now, counter: 0, node: myId },
+                    normalizeThemeValue(t),
+                )
+            }
+
+            // 6. Fonts
+            for (const f of fonts) {
+                if (!f?.id) continue
+                seedIfMissing(
+                    Keys.font(f.id),
+                    f.hlc || { wall: now, counter: 0, node: myId },
+                    normalizeFontValue(f),
+                )
+            }
+
+            // 7. Device Settings
+            for (const ds of deviceSettings) {
+                if (!ds?.deviceId) continue
+                seedIfMissing(
+                    Keys.settings(ds.deviceId),
+                    ds.hlc || { wall: now, counter: 0, node: ds.deviceId },
+                    ds.settings || {},
+                )
+            }
+
+            // 8. Group Config
+            if (groupConfig?.hlc) {
+                seedIfMissing(
+                    Keys.groupConfig(),
+                    groupConfig.hlc,
+                    normalizeGroupConfigValue(groupConfig),
+                )
+            }
+
+            if (toInsert.length > 0) {
+                await putSyncRecordsBatch(toInsert)
+            }
+        })
+    }
+
     async _ensureSelfDeviceRecord({ reactivate = false } = {}) {
         if (!this.endpointId) return null
-        const now = Date.now()
-        let selfDev = await getDeviceRecord(this.endpointId)
-        if (!selfDev) {
-            selfDev = {
-                deviceId: this.endpointId,
-                addedAt: now,
-                removedAt: 0,
-                name: this.settings.deviceName || guessDefaultDeviceName(),
-                color: this.settings.deviceColor || '',
-                profileHlc: { wall: now, counter: 0, node: this.endpointId },
-                relayUrl: this.relayUrl || '',
-                relayUpdatedAt: this.relayUrl ? now : 0,
-                isGateway: false,
-                lastSeenAt: now,
-            }
-            await saveDevice(selfDev)
-        } else {
-            let dirty = false
-            if (reactivate && !isDeviceActive(selfDev)) {
-                selfDev = { ...selfDev, addedAt: Math.max(now, (selfDev.removedAt || 0) + 1) }
-                dirty = true
-            }
-            if (this.relayUrl && this.relayUrl !== selfDev.relayUrl) {
-                selfDev = {
-                    ...selfDev,
-                    relayUrl: this.relayUrl,
-                    relayUpdatedAt: Math.max(now, (selfDev.relayUpdatedAt || 0) + 1),
-                }
-                dirty = true
-            }
-            if (dirty) await saveDevice(selfDev)
+        const effectiveRelay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
+
+        const entries = []
+        const [memberRec, profileRec, relayRec] = await Promise.all([
+            getSyncRecord(Keys.devMember(this.endpointId)),
+            getSyncRecord(Keys.devProfile(this.endpointId)),
+            getSyncRecord(Keys.devRelay(this.endpointId)),
+        ])
+
+        if (!memberRec || (reactivate && !memberRec.value?.active)) {
+            entries.push({
+                key: Keys.devMember(this.endpointId),
+                value: { active: true },
+            })
         }
+        if (!profileRec) {
+            entries.push({
+                key: Keys.devProfile(this.endpointId),
+                value: {
+                    name: this.settings.deviceName || guessDefaultDeviceName(),
+                    color: this.settings.deviceColor || '',
+                    isGateway: false,
+                },
+            })
+        }
+        if (!relayRec || (relayRec.value?.relayUrl || '') !== effectiveRelay) {
+            entries.push({
+                key: Keys.devRelay(this.endpointId),
+                value: { relayUrl: effectiveRelay },
+            })
+        }
+
+        if (entries.length > 0) {
+            await this._putLocalRecords(entries, { push: Boolean(this.node) })
+        }
+
+        const selfDev = await getDeviceRecord(this.endpointId)
         this._selfDevice = selfDev
-        if (selfDev.name !== this.settings.deviceName || (selfDev.color || '') !== (this.settings.deviceColor || '')) {
+        if (selfDev && (selfDev.name !== this.settings.deviceName || (selfDev.color || '') !== (this.settings.deviceColor || ''))) {
             this.settings = { ...this.settings, deviceName: selfDev.name, deviceColor: selfDev.color || '' }
             await saveSyncSettings(this.settings)
         }
         return selfDev
     }
 
-    /**
-     * Edit ANY device's name and/or color (self or any paired peer).
-     * Touches ONLY 1 DeviceRecord (0 books touched!) and propagates via SYNC_PATCH.
-     */
     async updateDeviceProfile(targetDeviceId, { name, color }) {
         if (!targetDeviceId) return null
         const existing = await getDeviceRecord(targetDeviceId)
         if (!existing) return null
-        const now = Date.now()
         const nextName = name !== undefined ? (name.trim() || existing.name || 'Device') : existing.name
         const nextColor = color !== undefined ? color.trim() : (existing.color || '')
         if (nextName === existing.name && nextColor === (existing.color || '')) return existing
 
-        const next = {
-            ...existing,
-            name: nextName,
-            color: nextColor,
-            profileHlc: hlcTick(existing.profileHlc, this.endpointId || 'local', now),
-        }
-        await saveDevice(next)
+        await this._putLocalRecords([{
+            key: Keys.devProfile(targetDeviceId),
+            value: {
+                name: nextName,
+                color: nextColor,
+                isGateway: Boolean(existing.isGateway),
+            },
+        }], { push: true, entityKey: `dev:${targetDeviceId}` })
 
-        if (targetDeviceId === this.endpointId) {
-            this._selfDevice = next
-            this.settings = { ...this.settings, deviceName: next.name, deviceColor: next.color }
-            await saveSyncSettings(this.settings)
-        }
-
+        const updated = await getDeviceRecord(targetDeviceId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         this.callbacks.onLibraryChanged?.()
-        this._markUnsynced(`dev:${targetDeviceId}`)
-        await this._pushPatchToOnlinePeers({ devices: [serializeDeviceForSync(next)] }, `dev:${targetDeviceId}`)
-        return next
+        return updated
     }
 
     async updateConfig({ deviceName, deviceColor, relayUrl, gatewayUrl, stunServers }) {
@@ -701,7 +1415,7 @@ export class SyncManager {
                 this.settings = {
                     ...this.settings,
                     ...(deviceName !== undefined ? { deviceName: deviceName.trim() || guessDefaultDeviceName() } : {}),
-                    ...(deviceColor !== undefined ? { deviceColor: deviceColor.trim() } : {}),
+                    ...(deviceColor !== undefined ? { color: deviceColor.trim() } : {}),
                 }
                 await saveSyncSettings(this.settings)
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
@@ -715,53 +1429,28 @@ export class SyncManager {
     }
 
     // -------------------------------------------------------------------------
-    // Synced Themes, Fonts & Per-Device Settings API
+    // Synced Themes, Fonts, Group Config & Per-Device Settings API
     // -------------------------------------------------------------------------
 
     async saveAndSyncTheme(themeObj) {
         if (!themeObj?.id) return null
-        const existing = await getThemeRecord(themeObj.id)
-        const now = Date.now()
-        const rec = {
-            id: themeObj.id,
-            name: themeObj.name || 'Custom',
-            bg: themeObj.bg || '#f4ecd8',
-            fg: themeObj.fg || '#3b2f2f',
-            pageMuted: themeObj.pageMuted || '#6e5c4f',
-            menuBg: themeObj.menuBg || themeObj.bg || '#f8f2e2',
-            menuFg: themeObj.menuFg || themeObj.fg || '#3b2f2f',
-            menuMuted: themeObj.menuMuted || '#6e5c4f',
-            menuActive: themeObj.menuActive || '#eae1cc',
-            accent: themeObj.accent || '#2e7d32',
-            accentMenu: themeObj.accentMenu || themeObj.accent || '#2e7d32',
-            ok: themeObj.ok || '#dfe9cf',
-            okText: themeObj.okText || '#1b5e20',
-            error: themeObj.error || '#f5d5cf',
-            errorText: themeObj.errorText || '#991b1b',
-            syncConnected: themeObj.syncConnected || themeObj.okText || '#2e9e4f',
-            syncOnline: themeObj.syncOnline || themeObj.menuMuted || '#b5a695',
-            syncOffline: themeObj.syncOffline || themeObj.errorText || '#e04f4f',
-            hlc: hlcTick(existing?.hlc, this.endpointId || 'local', now),
-            deleted: false,
-        }
-        await saveThemeRecord(rec)
-        this._markUnsynced(`theme:${rec.id}`)
-        this._pushPatchToOnlinePeers({ themes: [serializeThemeForSync(rec)] }, `theme:${rec.id}`).catch(() => {})
-        return rec
+        const val = normalizeThemeValue({ ...themeObj, deleted: false })
+        await this._putLocalRecords([{
+            key: Keys.theme(themeObj.id),
+            value: val,
+        }], { push: true, entityKey: `theme:${themeObj.id}` })
+        return getThemeRecord(themeObj.id)
     }
 
     async deleteAndSyncTheme(themeId) {
         if (!themeId) return
         const existing = await getThemeRecord(themeId)
         if (!existing) return
-        const rec = {
-            ...existing,
-            hlc: hlcTick(existing.hlc, this.endpointId || 'local', Date.now()),
-            deleted: true,
-        }
-        await saveThemeRecord(rec)
-        this._markUnsynced(`theme:${rec.id}`)
-        this._pushPatchToOnlinePeers({ themes: [serializeThemeForSync(rec)] }, `theme:${rec.id}`).catch(() => {})
+        const val = normalizeThemeValue({ ...existing, deleted: true })
+        await this._putLocalRecords([{
+            key: Keys.theme(themeId),
+            value: val,
+        }], { push: true, entityKey: `theme:${themeId}` })
     }
 
     async saveAndSyncFont({ id, name, kind, payload }) {
@@ -770,57 +1459,41 @@ export class SyncManager {
         const blobHash = await sha256Hex(bytes)
         await saveFontBlob(blobHash, payload)
 
-        // Replace any existing active font with the same name by marking it deleted
         const all = await getAllFontRecords()
-        const now = Date.now()
-        const changedFonts = []
+        const fontId = id || Date.now().toString(36)
+        const entries = []
         for (const existing of all) {
-            if (!existing.deleted && existing.name === name && existing.id !== id) {
-                const del = {
-                    ...existing,
-                    hlc: hlcTick(existing.hlc, this.endpointId || 'local', now),
-                    deleted: true,
-                }
-                await saveFontRecord(del)
-                changedFonts.push(serializeFontForSync(del))
+            if (!existing.deleted && existing.name === name && existing.id !== fontId) {
+                entries.push({
+                    key: Keys.font(existing.id),
+                    value: normalizeFontValue({ ...existing, deleted: true }),
+                })
             }
         }
-
-        const prev = id ? await getFontRecord(id) : null
-        const rec = {
-            id: id || Date.now().toString(36),
-            name: name || 'Custom Font',
-            kind: kind === 'css' ? 'css' : 'file',
-            blobHash,
-            blobSize: bytes.byteLength,
-            hlc: hlcTick(prev?.hlc, this.endpointId || 'local', now),
-            deleted: false,
-        }
-        await saveFontRecord(rec)
-        changedFonts.push(serializeFontForSync(rec))
-        this._markUnsynced(`font:${rec.id}`)
-        this._pushPatchToOnlinePeers({ fonts: changedFonts }, `font:${rec.id}`).catch(() => {})
-        return rec
+        entries.push({
+            key: Keys.font(fontId),
+            value: normalizeFontValue({
+                name: name || 'Custom Font',
+                kind: kind === 'css' ? 'css' : 'file',
+                blobHash,
+                blobSize: bytes.byteLength,
+                deleted: false,
+            }),
+        })
+        await this._putLocalRecords(entries, { push: true, entityKey: `font:${fontId}` })
+        return getFontRecord(fontId)
     }
 
     async deleteAndSyncFont(fontId) {
         if (!fontId) return
         const existing = await getFontRecord(fontId)
         if (!existing) return
-        const rec = {
-            ...existing,
-            hlc: hlcTick(existing.hlc, this.endpointId || 'local', Date.now()),
-            deleted: true,
-        }
-        await saveFontRecord(rec)
-        this._markUnsynced(`font:${rec.id}`)
-        this._pushPatchToOnlinePeers({ fonts: [serializeFontForSync(rec)] }, `font:${rec.id}`).catch(() => {})
+        await this._putLocalRecords([{
+            key: Keys.font(fontId),
+            value: normalizeFontValue({ ...existing, deleted: true }),
+        }], { push: true, entityKey: `font:${fontId}` })
     }
 
-    /**
-     * Snapshot this device's reader settings to `deviceSettings[self]` (debounced)
-     * so other devices / gateway store it for future inspection without auto-applying.
-     */
     notifyLocalReaderSettingsChanged(readerSettings) {
         if (!this.endpointId) return
         if (this.settingsPushTimer) clearTimeout(this.settingsPushTimer)
@@ -832,19 +1505,46 @@ export class SyncManager {
 
     async _saveAndPushLocalSettings(readerSettings) {
         if (!this.endpointId) return
-        const existing = await getDeviceSettingsRecord(this.endpointId)
         const syncable = extractSyncableReaderSettings(readerSettings)
-        const rec = {
-            deviceId: this.endpointId,
-            settings: syncable,
-            hlc: hlcTick(existing?.hlc, this.endpointId, Date.now()),
+        await this._putLocalRecords([{
+            key: Keys.settings(this.endpointId),
+            value: syncable,
+        }], { push: true, entityKey: `settings:${this.endpointId}` })
+    }
+
+    async setSharedStunServers(stunServers) {
+        const value = String(stunServers || '').trim()
+        const existing = await getGroupConfig().catch(() => null)
+        const nextVal = normalizeGroupConfigValue({
+            stunServers: value,
+            gatewayUrl: typeof existing?.gatewayUrl === 'string' ? existing.gatewayUrl : this.sharedGatewayUrl,
+        })
+        await this._putLocalRecords([{
+            key: Keys.groupConfig(),
+            value: nextVal,
+        }], { push: true, entityKey: 'groupConfig' })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        return getGroupConfig()
+    }
+
+    async setSharedGatewayUrl(gatewayUrl) {
+        const value = String(gatewayUrl || '').trim()
+        const existing = await getGroupConfig().catch(() => null)
+        const prevEffective = this.gatewayUrl
+        const nextVal = normalizeGroupConfigValue({
+            stunServers: typeof existing?.stunServers === 'string' ? existing.stunServers : this.sharedStunServers,
+            gatewayUrl: value,
+        })
+        await this._putLocalRecords([{
+            key: Keys.groupConfig(),
+            value: nextVal,
+        }], { push: true, entityKey: 'groupConfig' })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        if (this.gwSyncMode !== 'off' && this.gatewayUrl !== prevEffective) {
+            await this.stop()
+            await this._applyNetworkPolicy()
         }
-        await saveDeviceSettingsRecord(rec)
-        this._markUnsynced(`settings:${this.endpointId}`)
-        await this._pushPatchToOnlinePeers(
-            { deviceSettings: [serializeDeviceSettingsForSync(rec)] },
-            `settings:${this.endpointId}`,
-        )
+        return getGroupConfig()
     }
 
     // -------------------------------------------------------------------------
@@ -888,9 +1588,11 @@ export class SyncManager {
                 const node = new GatewayNode(this.endpointId, privateKey, this.gatewayUrl)
                 this.node = node
                 this._activeTransport = 'gateway'
+                this.relayUrl = ''
 
-                await this._ensureSelfDeviceRecord()
                 await this.ensureLocalBooksIndexed()
+                await this._backfillSyncRecordsIfNeeded()
+                await this._ensureSelfDeviceRecord()
 
                 node.set_on_incoming_stream((peerId, headerJson, body, responder) => {
                     this._handleIncomingStream(peerId, headerJson, body, responder).catch(err => {
@@ -909,15 +1611,11 @@ export class SyncManager {
                 this._setStatus(connected ? 'online' : 'offline')
 
                 const rawSettings = await getRawReaderSettings()
-                if (rawSettings) {
-                    const existingDs = await getDeviceSettingsRecord(this.endpointId)
-                    if (!existingDs) {
-                        await saveDeviceSettingsRecord({
-                            deviceId: this.endpointId,
-                            settings: extractSyncableReaderSettings(rawSettings),
-                            hlc: { wall: Date.now(), counter: 0, node: this.endpointId },
-                        })
-                    }
+                if (rawSettings && !(await getSyncRecord(Keys.settings(this.endpointId)))) {
+                    await this._putLocalRecords([{
+                        key: Keys.settings(this.endpointId),
+                        value: extractSyncableReaderSettings(rawSettings),
+                    }])
                 }
 
                 await this._emitPendingDeleteProposals()
@@ -950,8 +1648,9 @@ export class SyncManager {
                 await saveSyncSettings(this.settings)
             }
 
-            await this._ensureSelfDeviceRecord()
             await this.ensureLocalBooksIndexed()
+            await this._backfillSyncRecordsIfNeeded()
+            await this._ensureSelfDeviceRecord()
 
             node.set_on_incoming_stream((peerId, headerJson, body, responder) => {
                 this._handleIncomingStream(peerId, headerJson, body, responder).catch(err => {
@@ -964,7 +1663,6 @@ export class SyncManager {
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             })
 
-            // Wait for relay connection (bounded timeout so UI doesn't stall offline)
             const relay = await Promise.race([
                 node.wait_online(),
                 new Promise(resolve => setTimeout(() => resolve(null), 10_000)),
@@ -973,17 +1671,12 @@ export class SyncManager {
             await this._ensureSelfDeviceRecord()
             this._setStatus(this.relayUrl ? 'online' : 'offline')
 
-            // Ensure initial deviceSettings snapshot exists for this device
             const rawSettings = await getRawReaderSettings()
-            if (rawSettings) {
-                const existingDs = await getDeviceSettingsRecord(this.endpointId)
-                if (!existingDs) {
-                    await saveDeviceSettingsRecord({
-                        deviceId: this.endpointId,
-                        settings: extractSyncableReaderSettings(rawSettings),
-                        hlc: { wall: Date.now(), counter: 0, node: this.endpointId },
-                    })
-                }
+            if (rawSettings && !(await getSyncRecord(Keys.settings(this.endpointId)))) {
+                await this._putLocalRecords([{
+                    key: Keys.settings(this.endpointId),
+                    value: extractSyncableReaderSettings(rawSettings),
+                }])
             }
 
             await this._emitPendingDeleteProposals()
@@ -1048,10 +1741,6 @@ export class SyncManager {
         }, RECONNECT_INTERVAL_MS)
     }
 
-    /**
-     * Ensure every existing book has SHA-256 `contentHash`, `coverHash`, HLCs,
-     * and any legacy 'local' position is rekeyed to `this.endpointId`.
-     */
     async ensureLocalBooksIndexed() {
         const books = await getAllBookRecords()
         const now = Date.now()
@@ -1085,10 +1774,22 @@ export class SyncManager {
             if (book.coverDataUrl && !book.coverHash) {
                 const compressed = await compressCoverForSync(book.coverDataUrl)
                 if (compressed) {
+                    await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
                     updates.coverHash = compressed.hash
                     updates.coverDataHash = compressed.hash
-                    updates.coverHlc = book.coverHlc || { wall: book.addedAt || now, counter: 0, node: this.endpointId || 'local' }
+                    updates.coverDataUrl = compressed.dataUrl
+                    updates.coverHlc = (book.coverHlc?.wall || book.coverHlc?.node)
+                        ? book.coverHlc
+                        : { wall: book.addedAt || now, counter: 0, node: this.endpointId || 'local' }
                     dirty = true
+                }
+            } else if (book.coverDataUrl && book.coverHash && !(await hasCoverBlob(book.coverHash))) {
+                const compressed = await compressCoverForSync(book.coverDataUrl)
+                if (compressed) {
+                    await saveCoverBlob(book.coverHash, compressed.dataUrl, compressed.mimeType)
+                    if (compressed.hash !== book.coverHash) {
+                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                    }
                 }
             }
 
@@ -1108,18 +1809,20 @@ export class SyncManager {
             }
 
             if (this.endpointId) {
-                // Rekey legacy 'local' position to our real endpointId
                 const legacyPos = await getPosition(contentHash, 'local')
                 if (legacyPos) {
                     const existingSelf = await getPosition(contentHash, this.endpointId)
-                    if (!existingSelf) {
+                    if (!existingSelf || hlcCompare(legacyPos.hlc, existingSelf.hlc) > 0) {
                         await savePosition({
                             ...legacyPos,
                             deviceId: this.endpointId,
-                            hlc: legacyPos.hlc ? { ...legacyPos.hlc, node: this.endpointId } : { wall: legacyPos.readAt || now, counter: 0, node: this.endpointId },
+                            hlc: legacyPos.hlc
+                                ? { ...legacyPos.hlc, node: this.endpointId }
+                                : { wall: legacyPos.readAt || now, counter: 0, node: this.endpointId },
                         })
                     }
                     await deletePosition(contentHash, 'local')
+                    await deleteSyncRecord(Keys.position(contentHash, 'local'))
                     if (book.activeSource?.type === 'local' && book.activeSource.deviceId === 'local') {
                         updates.activeSource = { ...book.activeSource, deviceId: this.endpointId }
                         dirty = true
@@ -1152,7 +1855,7 @@ export class SyncManager {
             }
         }
 
-        // Deduplicate any books sharing the same contentHash (e.g. from legacy migration)
+        // Deduplicate any legacy books sharing the same contentHash
         const refreshed = await getAllBookRecords()
         const byHash = new Map()
         for (const b of refreshed) {
@@ -1168,14 +1871,9 @@ export class SyncManager {
                 const scoreB = (b.hasFile ? 4 : 0) + (b.id === b.contentHash ? 2 : 0) + (!b.hiddenLocally ? 1 : 0)
                 return scoreB - scoreA
             })
-            let keeper = dups[0]
+            const keeper = dups[0]
             for (let i = 1; i < dups.length; i++) {
                 const dup = dups[i]
-                const merged = mergeRemoteBookMeta(keeper, serializeBookMetaForSync(dup), {
-                    myDeviceId: this.endpointId,
-                    now,
-                })
-                if (merged.book) keeper = merged.book
                 if (!keeper.hasFile && dup.hasFile) {
                     const blob = await getBookFile(dup.id)
                     if (blob) {
@@ -1229,13 +1927,16 @@ export class SyncManager {
         const buf = await file.arrayBuffer()
         const contentHash = await sha256Hex(buf)
         let coverHash = null
+        let normalizedCoverDataUrl = coverDataUrl || null
         let coverHlc = { wall: 0, counter: 0, node: '' }
         const now = Date.now()
         if (coverDataUrl) {
             const compressed = await compressCoverForSync(coverDataUrl)
             if (compressed) {
                 coverHash = compressed.hash
+                normalizedCoverDataUrl = compressed.dataUrl
                 coverHlc = { wall: now, counter: 0, node: this.endpointId || 'local' }
+                await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
             }
         }
         return {
@@ -1243,6 +1944,7 @@ export class SyncManager {
             fileSize: file.size,
             mimeType: file.type || '',
             coverHash,
+            coverDataUrl: normalizedCoverDataUrl,
             coverHlc,
             metaHlc: { wall: now, counter: 0, node: this.endpointId || 'local' },
             completedHlc: { wall: 0, counter: 0, node: '' },
@@ -1250,7 +1952,7 @@ export class SyncManager {
     }
 
     // -------------------------------------------------------------------------
-    // Pairing (v2)
+    // Pairing (Protocol v9)
     // -------------------------------------------------------------------------
 
     async startPairingSession() {
@@ -1261,14 +1963,15 @@ export class SyncManager {
             await this.start()
         }
         if (!this.node) throw new Error(this.lastError || 'Sync node could not start')
-        if (!this.relayUrl) {
+
+        // NEVER copy GatewayNode's WebSocket URL into this.relayUrl!
+        if (this._activeTransport !== 'gateway' && !this.relayUrl) {
             const relay = await Promise.race([
                 this.node.wait_online(),
                 new Promise(resolve => setTimeout(() => resolve(null), 8_000)),
             ])
             this.relayUrl = relay || this.node.relay_url() || this.settings.relayUrl || ''
             if (this.relayUrl) {
-                await this._ensureSelfDeviceRecord({ reactivate: true })
                 this._setStatus('online')
             }
         }
@@ -1281,7 +1984,7 @@ export class SyncManager {
         const payload = {
             v: PROTOCOL_VERSION,
             id: this.endpointId,
-            r: this.relayUrl || '',
+            r: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
             s: secret,
             n: this.deviceName,
             ...(this.deviceColor ? { c: this.deviceColor } : {}),
@@ -1297,14 +2000,49 @@ export class SyncManager {
         this.activePairing = null
     }
 
+    _serializeDeviceWire(dev) {
+        return {
+            deviceId: dev.deviceId,
+            name: dev.name || 'Paired Device',
+            color: dev.color || '',
+            relayUrl: dev.relayUrl || '',
+            isGateway: Boolean(dev.isGateway),
+        }
+    }
+
+    async _recordPairedDevice(deviceId, info, { push = true } = {}) {
+        const relayUrl = info?.relayUrl || ''
+        if (relayUrl) this.peerRelayHints.set(deviceId, relayUrl)
+        const entries = [
+            { key: Keys.devMember(deviceId), value: { active: true } },
+            {
+                key: Keys.devProfile(deviceId),
+                value: {
+                    name: info?.name || 'Paired Device',
+                    color: info?.color || '',
+                    isGateway: Boolean(info?.isGateway),
+                },
+            },
+        ]
+        // Only seed relay if no record exists yet (owning device remains authoritative)
+        if (!(await getSyncRecord(Keys.devRelay(deviceId))) && relayUrl) {
+            entries.push({
+                key: Keys.devRelay(deviceId),
+                hlc: { wall: Date.now(), counter: 0, node: deviceId },
+                value: { relayUrl },
+            })
+        }
+        await this._putLocalRecords(entries, { push })
+        const peer = await getDeviceRecord(deviceId)
+        if (peer) {
+            await saveDevice({ ...peer, lastSeenAt: Date.now() })
+        }
+        return getDeviceRecord(deviceId)
+    }
+
     async pairWithCode(rawCode, { confirmRelaySwitch } = {}) {
         const ticket = parsePairingCode(rawCode)
 
-        // If the pairing code carries a custom (non-n0) relay URL:
-        // - If this device has no custom relay set, adopt it automatically before
-        //   starting the node so the new device never contacts n0.
-        // - If this device already has a different custom relay set, ask whether
-        //   to switch to the new relay URL.
         const ticketRelay = (ticket.relayUrl || '').trim()
         const currentRelay = (this.settings.relayUrl || '').trim()
         if (ticket.customRelay && ticketRelay) {
@@ -1319,9 +2057,7 @@ export class SyncManager {
             if (shouldAdopt) {
                 this.settings = { ...this.settings, relayUrl: ticketRelay }
                 await saveSyncSettings(this.settings)
-                if (this.node) {
-                    await this.stop()
-                }
+                if (this.node) await this.stop()
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             }
         }
@@ -1329,14 +2065,13 @@ export class SyncManager {
         if (ticket.gatewayUrl) {
             if (ticket.gatewayShared) {
                 if (!this.sharedGatewayUrl) {
+                    this.sharedGatewayUrl = ticket.gatewayUrl
                     const existing = await getGroupConfig().catch(() => null)
-                    const rec = {
+                    await saveGroupConfig({
                         stunServers: typeof existing?.stunServers === 'string' ? existing.stunServers.trim() : this.sharedStunServers,
                         gatewayUrl: ticket.gatewayUrl,
                         hlc: existing?.hlc || { wall: 0, counter: 0, node: '' },
-                    }
-                    await saveGroupConfig(rec)
-                    this.sharedGatewayUrl = ticket.gatewayUrl
+                    })
                     this.callbacks.onStatusChange?.(this.getStatusSnapshot())
                 }
             } else if (!(this.settings.gatewayUrl || '').trim()) {
@@ -1357,28 +2092,21 @@ export class SyncManager {
             throw new Error('Cannot pair a device with itself')
         }
 
-        if (!this.relayUrl) {
+        if (this._activeTransport !== 'gateway' && !this.relayUrl) {
             const relay = await Promise.race([
                 this.node.wait_online(),
                 new Promise(resolve => setTimeout(() => resolve(null), 8_000)),
             ])
             this.relayUrl = relay || this.node.relay_url() || this.settings.relayUrl || ''
-            if (this.relayUrl) {
-                await this._ensureSelfDeviceRecord({ reactivate: true })
-                this._setStatus('online')
-            }
+            if (this.relayUrl) this._setStatus('online')
         }
-        await this._ensureSelfDeviceRecord({ reactivate: true })
+        const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
 
-        // In GW Sync mode, if the pairing code is for another device (not the gateway itself):
-        // - If we are already paired with the gateway, ask the gateway to pair with the code (PAIR_WITH_CODE).
-        // - If we are NOT paired with the gateway yet, send PAIR_REQUEST with targetId so the gateway
-        //   forwards our pairing request to that paired device (which verifies the 128-bit secret).
         if (this._activeTransport === 'gateway') {
             const gwId = this.node.gateway_endpoint_id?.() || ''
             if (gwId && ticket.endpointId !== gwId) {
                 const knownGw = await getDeviceRecord(gwId)
-                const isPairedWithGw = Boolean(knownGw && (knownGw.removedAt || 0) <= (knownGw.addedAt || 0))
+                const isPairedWithGw = isDeviceActive(knownGw)
                 let gwResp
                 if (isPairedWithGw) {
                     gwResp = await this.node.send_rpc(
@@ -1392,7 +2120,6 @@ export class SyncManager {
                         null,
                     )
                 } else {
-                    const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
                     gwResp = await this.node.send_rpc(
                         gwId,
                         null,
@@ -1401,7 +2128,7 @@ export class SyncManager {
                             v: PROTOCOL_VERSION,
                             targetId: ticket.endpointId,
                             secret: ticket.secret,
-                            device: serializeDeviceForSync(selfDev),
+                            device: this._serializeDeviceWire(selfDev),
                         }),
                         null,
                     )
@@ -1410,50 +2137,26 @@ export class SyncManager {
                 if (!gwHeader.ok) {
                     throw new Error(gwHeader.error || 'Gateway pairing failed')
                 }
-                const now = Date.now()
                 if (gwHeader.gateway?.deviceId) {
-                    const g = gwHeader.gateway
-                    const existingGw = await getDeviceRecord(g.deviceId)
-                    const gwRemovedAt = existingGw?.removedAt || 0
-                    const gwRelay = g.relayUrl || ''
-                    await saveDevice({
-                        deviceId: g.deviceId,
-                        name: g.name || 'Gateway',
-                        color: g.color || '',
-                        relayUrl: gwRelay,
-                        addedAt: Math.max(now, g.addedAt || 0, existingGw?.addedAt || 0, gwRemovedAt + 1),
-                        removedAt: gwRemovedAt,
-                        lastSeenAt: now,
-                        profileHlc: g.profileHlc || { wall: now, counter: 0, node: g.deviceId },
-                        relayUpdatedAt: gwRelay ? Math.max(g.relayUpdatedAt || 0, existingGw?.relayUpdatedAt || 0, now) : 0,
+                    await this._recordPairedDevice(gwHeader.gateway.deviceId, {
+                        ...gwHeader.gateway,
                         isGateway: true,
-                    })
+                    }, { push: false })
                 }
                 const remoteDev = gwHeader.device || {}
-                const peerDeviceId = remoteDev.deviceId || ticket.endpointId
-                const existingPeer = await getDeviceRecord(peerDeviceId)
-                const peerRemovedAt = existingPeer?.removedAt || 0
-                const peerRelay = remoteDev.relayUrl || ticket.relayUrl || ''
-                const peer = {
-                    deviceId: peerDeviceId,
+                const peerId = remoteDev.deviceId || ticket.endpointId
+                const peer = await this._recordPairedDevice(peerId, {
                     name: remoteDev.name || ticket.deviceName || 'Paired Device',
                     color: remoteDev.color || ticket.deviceColor || '',
-                    relayUrl: peerRelay,
-                    addedAt: Math.max(now, remoteDev.addedAt || 0, existingPeer?.addedAt || 0, peerRemovedAt + 1),
-                    removedAt: peerRemovedAt,
-                    lastSeenAt: now,
-                    profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: ticket.endpointId },
-                    relayUpdatedAt: peerRelay ? Math.max(remoteDev.relayUpdatedAt || 0, existingPeer?.relayUpdatedAt || 0, now) : 0,
+                    relayUrl: remoteDev.relayUrl || ticket.relayUrl || '',
                     isGateway: Boolean(remoteDev.isGateway || ticket.isGateway),
-                }
-                await saveDevice(peer)
+                }, { push: false })
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
                 this.syncWithPeer(gwId).catch(() => {})
                 return peer
             }
         }
 
-        const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
         const resp = await this.node.send_rpc(
             ticket.endpointId,
             ticket.relayUrl || null,
@@ -1461,7 +2164,7 @@ export class SyncManager {
                 type: 'PAIR_REQUEST',
                 v: PROTOCOL_VERSION,
                 secret: ticket.secret,
-                device: serializeDeviceForSync(selfDev),
+                device: this._serializeDeviceWire(selfDev),
             }),
             null,
         )
@@ -1470,103 +2173,76 @@ export class SyncManager {
             throw new Error(header.error || 'Pairing rejected')
         }
 
-        const now = Date.now()
         const remoteDev = header.device || {}
-        const existingPeer = await getDeviceRecord(ticket.endpointId)
-        const peerRemovedAt = existingPeer?.removedAt || 0
-        const peerRelay = remoteDev.relayUrl || ticket.relayUrl || ''
-        const peer = {
-            deviceId: ticket.endpointId,
-            addedAt: Math.max(now, remoteDev.addedAt || 0, existingPeer?.addedAt || 0, peerRemovedAt + 1),
-            removedAt: peerRemovedAt,
+        const peer = await this._recordPairedDevice(ticket.endpointId, {
             name: remoteDev.name || ticket.deviceName || 'Paired Device',
             color: remoteDev.color || ticket.deviceColor || '',
-            profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: ticket.endpointId },
-            relayUrl: peerRelay,
-            relayUpdatedAt: peerRelay ? Math.max(remoteDev.relayUpdatedAt || 0, existingPeer?.relayUpdatedAt || 0, now) : 0,
+            relayUrl: remoteDev.relayUrl || ticket.relayUrl || '',
             isGateway: Boolean(remoteDev.isGateway || ticket.isGateway),
-            lastSeenAt: now,
-        }
-        await saveDevice(peer)
+        }, { push: true })
+
         this.onlinePeers.add(peer.deviceId)
         this.callbacks.onPeerPaired?.(peer)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-
-        // Broadcast updated device roster to all other online peers
-        this._broadcastDevices().catch(() => {})
-
-        // Immediately sync with the newly paired device
         this.syncWithPeer(peer.deviceId).catch(err => console.warn('Initial sync failed:', err))
         return peer
     }
 
     async removePeer(deviceId) {
-        const existing = await getDeviceRecord(deviceId)
-        const now = Date.now()
-        const updated = {
-            deviceId,
-            addedAt: existing?.addedAt || 0,
-            removedAt: Math.max(now, (existing?.addedAt || 0) + 1),
-            name: existing?.name || 'Removed Device',
-            color: existing?.color || '',
-            profileHlc: existing?.profileHlc || { wall: 0, counter: 0, node: '' },
-            relayUrl: existing?.relayUrl || '',
-            relayUpdatedAt: existing?.relayUpdatedAt || 0,
-            isGateway: Boolean(existing?.isGateway),
-            lastSeenAt: existing?.lastSeenAt || 0,
-        }
-        await saveDevice(updated)
+        await this._putLocalRecords([{
+            key: Keys.devMember(deviceId),
+            value: { active: false },
+        }], { push: true, entityKey: `dev:${deviceId}` })
+
         this.onlinePeers.delete(deviceId)
         this.peerErrors.delete(deviceId)
         this.peerAvailableFiles.delete(deviceId)
+        this.peerRelayHints.delete(deviceId)
         this.node?.disconnect_peer(deviceId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._broadcastDevices([updated]).catch(() => {})
-        await this.purgeFullyAckedDeletions()
     }
 
     async removeSelf() {
         const peers = await getAllPeers(this.endpointId)
-        const now = Date.now()
         if (this.node && this.endpointId && peers.length > 0) {
-            const selfDev = await this._ensureSelfDeviceRecord()
-            const tombstone = serializeDeviceForSync({
-                ...selfDev,
-                removedAt: Math.max(now, (selfDev.addedAt || 0) + 1),
+            const existing = await getSyncRecord(Keys.devMember(this.endpointId))
+            const tombstone = {
+                key: Keys.devMember(this.endpointId),
+                hlc: hlcTick(existing?.hlc, this.endpointId, Date.now()),
+                value: { active: false },
+            }
+            const payload = JSON.stringify({
+                type: 'SYNC_PATCH',
+                v: PROTOCOL_VERSION,
+                records: [tombstone],
             })
             await Promise.allSettled(
                 peers.map(peer => this.node.send_rpc(
                     peer.deviceId,
-                    peer.relayUrl || null,
-                    JSON.stringify({
-                        type: 'SYNC_PATCH',
-                        v: PROTOCOL_VERSION,
-                        devices: [tombstone],
-                    }),
+                    this._relayHintForPeer(peer),
+                    payload,
                     null,
                 )),
             )
         }
-        // Remove all local device records (do NOT write removedAt tombstones for
-        // other peers — if this device later re-pairs with the group, local peer
-        // tombstones would gossip and unpair those other devices from the group!).
-        for (const peer of peers) {
-            await deleteDevice(peer.deviceId)
-            this.onlinePeers.delete(peer.deviceId)
-            this.peerAvailableFiles.delete(peer.deviceId)
-            this.peerLocalFilesHash.delete(peer.deviceId)
-            this.peerLastRemoteSeq.delete(peer.deviceId)
-            this.node?.disconnect_peer(peer.deviceId)
-        }
+
+        await this._withSyncLock(async () => {
+            for (const peer of peers) {
+                await deleteDevice(peer.deviceId)
+                this.onlinePeers.delete(peer.deviceId)
+                this.peerAvailableFiles.delete(peer.deviceId)
+                this.peerLocalFilesHash.delete(peer.deviceId)
+                this.peerLastRemoteSeq.delete(peer.deviceId)
+                this.peerRelayHints.delete(peer.deviceId)
+                this.node?.disconnect_peer(peer.deviceId)
+            }
+            const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
+            if (oldEndpointId) await deleteDevice(oldEndpointId)
+            await clearSyncRecords()
+        })
         this._savePeerCaches()
 
-        const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
-        if (oldEndpointId) {
-            await deleteDevice(oldEndpointId)
-        }
-        if (this.node) {
-            await this.stop()
-        }
+        if (this.node) await this.stop()
         this.settings = {
             ...this.settings,
             enabled: false,
@@ -1580,11 +2256,15 @@ export class SyncManager {
         this.endpointId = ''
         this.relayUrl = ''
         this._setStatus('disabled')
-        await this.purgeFullyAckedDeletions()
+    }
+
+    _relayHintForPeer(peer) {
+        if (!peer) return null
+        return this.peerRelayHints.get(peer.deviceId) || peer.relayUrl || null
     }
 
     // -------------------------------------------------------------------------
-    // Incoming Stream Dispatch (v2)
+    // Incoming Stream Dispatch (Protocol v9)
     // -------------------------------------------------------------------------
 
     async _handleIncomingStream(peerId, headerJson, body, responder) {
@@ -1606,10 +2286,7 @@ export class SyncManager {
             const replyErr = incomingV < PROTOCOL_VERSION
                 ? `Protocol v${PROTOCOL_VERSION} required (yours is v${incomingV}) — please update this device`
                 : `Peer is on protocol v${PROTOCOL_VERSION} (yours is v${incomingV}) — please update peer`
-            await responder.reply(JSON.stringify({
-                ok: false,
-                error: replyErr,
-            }), null)
+            await responder.reply(JSON.stringify({ ok: false, error: replyErr }), null)
             return
         }
 
@@ -1625,26 +2302,26 @@ export class SyncManager {
             return
         }
 
-        // Update only connection metadata (lastSeenAt & relayUrl) — NEVER blindly overwrite peer.name!
-        await this._withPatchLock(async () => {
+        // Update purely local ephemeral transport hints (NEVER mutate synced CRDT records here!)
+        if (typeof msg.relayUrl === 'string' && msg.relayUrl) {
+            this.peerRelayHints.set(peerId, msg.relayUrl)
+        }
+        await this._withSyncLock(async () => {
             const fresh = await getPeer(peerId)
-            if (!fresh) return
-            const now = Date.now()
-            const peerPatch = { ...fresh, lastSeenAt: now }
-            if (msg.relayUrl && msg.relayUrl !== fresh.relayUrl) {
-                peerPatch.relayUrl = msg.relayUrl
-                peerPatch.relayUpdatedAt = Math.max(now, (fresh.relayUpdatedAt || 0) + 1)
+            if (fresh) {
+                await saveDevice({ ...fresh, lastSeenAt: Date.now() })
             }
-            if (msg.isGateway && !fresh.isGateway) peerPatch.isGateway = true
-            await saveDevice(peerPatch)
         })
 
         switch (msg.type) {
             case 'SYNC_HELLO':
                 await this._handleSyncHello(peerId, msg, responder)
                 break
-            case 'SYNC_RECONCILE':
-                await this._handleSyncReconcile(peerId, msg, responder)
+            case 'SYNC_BUCKETS':
+                await this._handleSyncBuckets(msg, responder)
+                break
+            case 'GET_RECORDS':
+                await this._handleGetRecords(msg, responder)
                 break
             case 'SYNC_PATCH':
                 await this._handleSyncPatch(peerId, msg, responder)
@@ -1652,14 +2329,8 @@ export class SyncManager {
             case 'GET_LOCAL_FILES':
                 await this._handleGetLocalFiles(responder)
                 break
-            case 'GET_COVER':
-                await this._handleGetCover(msg, responder)
-                break
-            case 'GET_FONT':
-                await this._handleGetFont(msg, responder)
-                break
-            case 'GET_BOOK':
-                await this._handleGetBook(peerId, msg, responder)
+            case 'GET_BLOB':
+                await this._handleGetBlob(peerId, msg, responder)
                 break
             case 'WEBRTC_GET_BOOK':
                 await this._handleWebRtcGetBook(peerId, msg, responder)
@@ -1693,24 +2364,13 @@ export class SyncManager {
         }
 
         this.activePairing = null
-        const now = Date.now()
         const remoteDev = msg.device || {}
-        const existingPeer = await getDeviceRecord(actualPeerId)
-        const peerRemovedAt = existingPeer?.removedAt || 0
-        const peerRelay = remoteDev.relayUrl || ''
-        const peer = {
-            deviceId: actualPeerId,
-            addedAt: Math.max(now, remoteDev.addedAt || 0, existingPeer?.addedAt || 0, peerRemovedAt + 1),
-            removedAt: peerRemovedAt,
+        const peer = await this._recordPairedDevice(actualPeerId, {
             name: remoteDev.name || 'Paired Device',
             color: remoteDev.color || '',
-            profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: actualPeerId },
-            relayUrl: peerRelay,
-            relayUpdatedAt: peerRelay ? Math.max(remoteDev.relayUpdatedAt || 0, existingPeer?.relayUpdatedAt || 0, now) : 0,
+            relayUrl: remoteDev.relayUrl || '',
             isGateway: Boolean(remoteDev.isGateway),
-            lastSeenAt: now,
-        }
-        await saveDevice(peer)
+        }, { push: true })
         this.onlinePeers.add(actualPeerId)
 
         const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
@@ -1718,13 +2378,12 @@ export class SyncManager {
             type: 'PAIR_ACCEPT',
             v: PROTOCOL_VERSION,
             ok: true,
-            device: serializeDeviceForSync(selfDev),
+            device: this._serializeDeviceWire(selfDev),
         }), null)
 
         this.callbacks.onPeerPaired?.(peer)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
 
-        this._broadcastDevices().catch(() => {})
         setTimeout(() => {
             this.syncWithPeer(peerId).catch(err => console.warn('Post-pair sync failed:', err))
         }, 300)
@@ -1736,21 +2395,14 @@ export class SyncManager {
         return books.filter(b => b.contentHash && b.hasFile && !b.hiddenLocally).map(b => b.contentHash)
     }
 
-    async _loadFullSyncSnapshot() {
-        const [devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig] = await Promise.all([
-            getAllDeviceRecords(),
-            getAllBookRecords(),
-            getAllPositions(),
-            getAllBookmarks(),
-            getAllThemeRecords(),
-            getAllFontRecords(),
-            getAllDeviceSettings(),
-            getGroupConfig(),
+    async _loadSyncSnapshot() {
+        const [records, seq] = await Promise.all([
+            getAllSyncRecords(),
+            getLatestSyncSeq(),
         ])
-        const hashes = await computeStateHashes({
-            devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig,
-        })
-        return { devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig, ...hashes }
+        const hashes = await computeSyncStateHashes(records)
+        const byKey = new Map(records.map(r => [r.key, r]))
+        return { records, byKey, seq, ...hashes }
     }
 
     async _handleGetLocalFiles(responder) {
@@ -1766,7 +2418,7 @@ export class SyncManager {
 
     _loadPeerCaches() {
         try {
-            const raw = localStorage.getItem('foliate-sync-peer-cache')
+            const raw = localStorage.getItem('foliate-sync-peer-cache-v9')
             if (!raw) return
             const parsed = JSON.parse(raw)
             if (parsed?.files && typeof parsed.files === 'object') {
@@ -1798,7 +2450,7 @@ export class SyncManager {
             for (const [pid, seq] of this.peerLastRemoteSeq.entries()) {
                 seqs[pid] = seq
             }
-            localStorage.setItem('foliate-sync-peer-cache', JSON.stringify({ files, seqs }))
+            localStorage.setItem('foliate-sync-peer-cache-v9', JSON.stringify({ files, seqs }))
         } catch { /* ignore */ }
     }
 
@@ -1832,85 +2484,6 @@ export class SyncManager {
         }
     }
 
-    _recordChangeLog(patch) {
-        if (!patch || typeof patch !== 'object') return
-        const entries = []
-        if (Array.isArray(patch.devices)) {
-            for (const r of patch.devices) if (r?.deviceId) entries.push([`dev:${r.deviceId}`, 'devices', r])
-        }
-        if (Array.isArray(patch.books)) {
-            for (const r of patch.books) if (r?.contentHash) entries.push([`book:${r.contentHash}`, 'books', r])
-        }
-        if (Array.isArray(patch.positions)) {
-            for (const r of patch.positions) if (r?.contentHash && r?.deviceId) entries.push([`pos:${r.contentHash}:${r.deviceId}`, 'positions', r])
-        }
-        if (Array.isArray(patch.bookmarks)) {
-            for (const r of patch.bookmarks) if (r?.contentHash && r?.cfi) entries.push([`bm:${r.contentHash}:${r.cfi}`, 'bookmarks', r])
-        }
-        if (Array.isArray(patch.themes)) {
-            for (const r of patch.themes) if (r?.id) entries.push([`theme:${r.id}`, 'themes', r])
-        }
-        if (Array.isArray(patch.fonts)) {
-            for (const r of patch.fonts) if (r?.id) entries.push([`font:${r.id}`, 'fonts', r])
-        }
-        if (Array.isArray(patch.deviceSettings)) {
-            for (const r of patch.deviceSettings) if (r?.deviceId) entries.push([`settings:${r.deviceId}`, 'deviceSettings', r])
-        }
-        if (patch.groupConfig) {
-            entries.push(['groupConfig', 'groupConfig', patch.groupConfig])
-        }
-        if (!entries.length) return
-
-        this._localSeq += 1
-        const seq = this._localSeq
-        for (const [key, kind, record] of entries) {
-            // Re-insert so Map iteration order stays sorted by seq (oldest first)
-            this._changeLog.delete(key)
-            this._changeLog.set(key, { seq, kind, record })
-        }
-        while (this._changeLog.size > 500) {
-            const oldestKey = this._changeLog.keys().next().value
-            const dropped = this._changeLog.get(oldestKey)
-            this._changeLog.delete(oldestKey)
-            if (dropped && dropped.seq > this._changeLogBaseSeq) {
-                this._changeLogBaseSeq = dropped.seq
-            }
-        }
-    }
-
-    _buildDeltaPatchSince(sinceSeq) {
-        if (typeof sinceSeq !== 'number' || !Number.isFinite(sinceSeq)) return null
-        if (sinceSeq < this._changeLogBaseSeq || sinceSeq >= this._localSeq) return null
-        const merged = {
-            devices: [],
-            books: [],
-            positions: [],
-            bookmarks: [],
-            themes: [],
-            fonts: [],
-            deviceSettings: [],
-            groupConfig: null,
-        }
-        let count = 0
-        for (const entry of this._changeLog.values()) {
-            if (entry.seq <= sinceSeq) continue
-            if (entry.kind === 'groupConfig') merged.groupConfig = entry.record
-            else merged[entry.kind].push(entry.record)
-            count += 1
-        }
-        if (count === 0) return null
-        return {
-            ...(merged.devices.length ? { devices: merged.devices } : {}),
-            ...(merged.books.length ? { books: merged.books } : {}),
-            ...(merged.positions.length ? { positions: merged.positions } : {}),
-            ...(merged.bookmarks.length ? { bookmarks: merged.bookmarks } : {}),
-            ...(merged.themes.length ? { themes: merged.themes } : {}),
-            ...(merged.fonts.length ? { fonts: merged.fonts } : {}),
-            ...(merged.deviceSettings.length ? { deviceSettings: merged.deviceSettings } : {}),
-            ...(merged.groupConfig ? { groupConfig: merged.groupConfig } : {}),
-        }
-    }
-
     async _handleSyncHello(peerId, msg, responder) {
         if (typeof msg.localFilesHash === 'string') {
             const remoteHash = msg.localFilesHash
@@ -1921,189 +2494,192 @@ export class SyncManager {
         }
         const [localFileHashes, snap] = await Promise.all([
             this._localFileHashes(),
-            this._loadFullSyncSnapshot(),
+            this._loadSyncSnapshot(),
         ])
         const localFilesHash = await computeLocalFilesHash(localFileHashes)
-        const deltaPatch = this._buildDeltaPatchSince(msg.sinceSeq)
+
+        let deltaRecords = null
+        if (typeof msg.sinceSeq === 'number' && Number.isFinite(msg.sinceSeq) && msg.sinceSeq >= 0 && msg.sinceSeq < snap.seq) {
+            const { records, overflow } = await getSyncRecordsSinceSeq(msg.sinceSeq, RECORD_BATCH_SIZE)
+            if (!overflow && records.length > 0) {
+                deltaRecords = records.map(stripSeq)
+            }
+        }
+
         await responder.reply(JSON.stringify({
             type: 'SYNC_HELLO_ACK',
             v: PROTOCOL_VERSION,
             ok: true,
-            relayUrl: this.relayUrl || '',
+            relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
             isGateway: false,
             rootHash: snap.rootHash,
-            hashes: snap.hashes,
             localFilesHash,
-            seq: this._localSeq,
-            ...(deltaPatch ? { deltaPatch } : {}),
+            seq: snap.seq,
+            ...(deltaRecords ? { deltaRecords } : {}),
         }), null)
-
-        const booksMatched = (msg.rootHash && msg.rootHash === snap.rootHash)
-            || (msg.hashes?.books && msg.hashes.books === snap.hashes.books)
-        if (booksMatched) {
-            this._recordPeerConvergedBooks(peerId)
-                .then(() => this.purgeFullyAckedDeletions({ sourcePeerId: peerId }))
-                .catch(() => {})
-        }
     }
 
-    async _handleSyncReconcile(peerId, msg, responder) {
-        // Apply any incoming small collections first (devices, themes, fonts)
-        const incomingSmallPatch = {
-            devices: Array.isArray(msg.devices) ? msg.devices : [],
-            themes: Array.isArray(msg.themes) ? msg.themes : [],
-            fonts: Array.isArray(msg.fonts) ? msg.fonts : [],
-            ...(msg.groupConfig && typeof msg.groupConfig === 'object' ? { groupConfig: msg.groupConfig } : {}),
-        }
-        if (incomingSmallPatch.devices.length || incomingSmallPatch.themes.length || incomingSmallPatch.fonts.length || incomingSmallPatch.groupConfig) {
-            await this._applyIncomingPatch(peerId, incomingSmallPatch)
-        }
-
-        const snap = await this._loadFullSyncSnapshot()
-        const replyPatch = {}
-        const needBooks = []
-        const needSettings = []
-
-        if (Array.isArray(msg.devices)) {
-            replyPatch.devices = snap.devices.map(serializeDeviceForSync)
-        }
-        if (Array.isArray(msg.themes)) {
-            replyPatch.themes = snap.themes.map(serializeThemeForSync)
-        }
-        if (Array.isArray(msg.fonts)) {
-            replyPatch.fonts = snap.fonts.map(serializeFontForSync)
-        }
-        if ('groupConfig' in msg && snap.groupConfig) {
-            replyPatch.groupConfig = serializeGroupConfigForSync(snap.groupConfig)
-        }
-
-        // Compare per-device settings HLCs
-        if (msg.settingsHlcs && typeof msg.settingsHlcs === 'object') {
-            const ourByDev = new Map(snap.deviceSettings.map(s => [s.deviceId, s]))
-            const allIds = new Set([...ourByDev.keys(), ...Object.keys(msg.settingsHlcs)])
-            const toSend = []
-            for (const devId of allIds) {
-                const ours = ourByDev.get(devId)
-                const peerHlc = msg.settingsHlcs[devId]
-                const cmp = hlcCompare(ours?.hlc, peerHlc)
-                if (ours && (!peerHlc || cmp > 0)) {
-                    toSend.push(serializeDeviceSettingsForSync(ours))
-                } else if (peerHlc && (!ours || cmp < 0)) {
-                    needSettings.push(devId)
-                }
+    async _handleSyncBuckets(msg, responder) {
+        const peerBuckets = Array.isArray(msg.bucketHashes) ? msg.bucketHashes : []
+        const snap = await this._loadSyncSnapshot()
+        const diffBuckets = {}
+        for (let i = 0; i < snap.bucketHashes.length; i++) {
+            const peerH = typeof peerBuckets[i] === 'string' ? peerBuckets[i] : ''
+            if (snap.bucketHashes[i] !== peerH) {
+                diffBuckets[i] = snap.buckets[i]
             }
-            if (toSend.length) replyPatch.deviceSettings = toSend
         }
-
-        // Compare per-book hashes
-        const matchedBookHashes = []
-        if (msg.bookHashes && typeof msg.bookHashes === 'object') {
-            const ourBookByHash = new Map(snap.books.filter(b => b.contentHash).map(b => [b.contentHash, b]))
-            const posByBook = new Map()
-            for (const p of snap.positions) {
-                let list = posByBook.get(p.contentHash)
-                if (!list) { list = []; posByBook.set(p.contentHash, list) }
-                list.push(p)
-            }
-            const bmByBook = new Map()
-            for (const bm of snap.bookmarks) {
-                let list = bmByBook.get(bm.contentHash)
-                if (!list) { list = []; bmByBook.set(bm.contentHash, list) }
-                list.push(bm)
-            }
-
-            const allHashes = new Set([...Object.keys(snap.perBookHashes), ...Object.keys(msg.bookHashes)])
-            const booksToSend = []
-            const posToSend = []
-            const bmToSend = []
-            for (const ch of allHashes) {
-                const ourH = snap.perBookHashes[ch]
-                const peerH = msg.bookHashes[ch]
-                if (ourH === peerH) {
-                    if (ourH) matchedBookHashes.push(ch)
-                    continue
-                }
-                if (peerH) needBooks.push(ch)
-                if (ourH) {
-                    const b = ourBookByHash.get(ch)
-                    if (b) booksToSend.push(serializeBookMetaForSync(b))
-                    for (const p of posByBook.get(ch) || []) posToSend.push(serializePositionForSync(p))
-                    for (const bm of bmByBook.get(ch) || []) bmToSend.push(serializeBookmarkForSync(bm))
-                }
-            }
-            if (booksToSend.length) replyPatch.books = booksToSend
-            if (posToSend.length) replyPatch.positions = posToSend
-            if (bmToSend.length) replyPatch.bookmarks = bmToSend
-        }
-
-        const sentBooks = Array.isArray(replyPatch.books) ? replyPatch.books : []
-
         await responder.reply(JSON.stringify({
-            type: 'SYNC_RECONCILE_ACK',
+            type: 'SYNC_BUCKETS_ACK',
             v: PROTOCOL_VERSION,
             ok: true,
-            patch: replyPatch,
-            needBooks,
-            needSettings,
+            diffBuckets,
         }), null)
+    }
 
-        if (sentBooks.length > 0) {
-            await this._recordFullAckDeliveredToPeer(peerId, sentBooks)
+    async _handleGetRecords(msg, responder) {
+        const keys = Array.isArray(msg.keys) ? msg.keys.slice(0, RECORD_BATCH_SIZE) : []
+        const records = []
+        for (const k of keys) {
+            if (typeof k !== 'string') continue
+            const rec = await getSyncRecord(k)
+            if (rec) records.push(stripSeq(rec))
         }
-        if (matchedBookHashes.length > 0) {
-            await this._recordPeerConvergedBooks(peerId, matchedBookHashes)
-        }
-        if (sentBooks.length > 0 || matchedBookHashes.length > 0) {
-            this.purgeFullyAckedDeletions({ sourcePeerId: peerId }).catch(() => {})
-        }
+        await responder.reply(JSON.stringify({
+            type: 'GET_RECORDS_ACK',
+            v: PROTOCOL_VERSION,
+            ok: true,
+            records,
+        }), null)
     }
 
     async _handleSyncPatch(peerId, msg, responder) {
-        await this._applyIncomingPatch(peerId, msg, {
+        const records = Array.isArray(msg.records) ? msg.records : []
+        await this._applyIncomingRecords(peerId, records, {
             onPersisted: () => responder.reply(JSON.stringify({ ok: true, v: PROTOCOL_VERSION }), null),
         })
     }
 
-    async _handleGetCover(msg, responder) {
-        const book = await getBookByContentHash(msg.contentHash)
-        if (!book || !book.coverDataUrl) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Cover not found' }), null)
+    // -------------------------------------------------------------------------
+    // Unified Content-Addressed Binary Blob Handler (`GET_BLOB`)
+    // -------------------------------------------------------------------------
+
+    async _handleGetBlob(peerId, msg, responder) {
+        const kind = msg.kind
+        const hash = msg.hash
+        if (!kind || !hash) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Missing kind or hash' }), null)
             return
         }
-        const compressed = await compressCoverForSync(book.coverDataUrl)
-        if (!compressed) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Cover unreadable' }), null)
+
+        if (kind === 'cover') {
+            const blob = await getCoverBlob(hash)
+            if (!blob?.dataUrl) {
+                await responder.reply(JSON.stringify({ ok: false, error: 'Cover not found' }), null)
+                return
+            }
+            const { bytes, mimeType } = await dataUrlToBytes(blob.dataUrl)
+            await responder.reply(JSON.stringify({
+                ok: true,
+                v: PROTOCOL_VERSION,
+                kind: 'cover',
+                hash,
+                mimeType: blob.mimeType || mimeType || 'image/webp',
+            }), bytes)
             return
         }
-        await responder.reply(JSON.stringify({
-            ok: true,
-            v: PROTOCOL_VERSION,
-            contentHash: book.contentHash,
-            mimeType: compressed.mimeType,
-            coverHash: book.coverHash || compressed.hash,
-            coverHlc: book.coverHlc || { wall: book.addedAt || Date.now(), counter: 0, node: this.endpointId || '' },
-        }), compressed.bytes)
+
+        if (kind === 'font') {
+            const payload = await getFontBlob(hash)
+            if (!payload) {
+                await responder.reply(JSON.stringify({ ok: false, error: 'Font blob not found' }), null)
+                return
+            }
+            const bytes = TEXT_ENCODER.encode(payload)
+            await responder.reply(JSON.stringify({
+                ok: true,
+                v: PROTOCOL_VERSION,
+                kind: 'font',
+                hash,
+                blobSize: bytes.byteLength,
+            }), bytes)
+            return
+        }
+
+        if (kind === 'book') {
+            await this._handleGetBookBlob(peerId, msg, responder)
+            return
+        }
+
+        await responder.reply(JSON.stringify({ ok: false, error: `Unknown blob kind: ${kind}` }), null)
     }
 
-    async _handleGetFont(msg, responder) {
-        const blobHash = msg.blobHash
-        if (!blobHash) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Missing blobHash' }), null)
+    async _handleGetBookBlob(peerId, msg, responder) {
+        if (!this.canUploadNow()) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Uploads disabled on this device' }), null)
             return
         }
-        const payload = await getFontBlob(blobHash)
-        if (!payload) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Font blob not found' }), null)
+        const contentHash = msg.hash
+        const book = await getBookByContentHash(contentHash)
+        const fileBlob = book ? await getBookFile(book.id) : null
+        if (!book || !book.hasFile || !fileBlob) {
+            await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
             return
         }
-        const bytes = TEXT_ENCODER.encode(payload)
-        await responder.reply(JSON.stringify({
-            ok: true,
-            v: PROTOCOL_VERSION,
-            blobHash,
-            blobSize: bytes.byteLength,
-        }), bytes)
+        const peer = await getPeer(peerId)
+        const transferId = ++this._transferSeq
+        this.activeUploads++
+        this.activeTransfers.set(transferId, {
+            id: transferId,
+            direction: 'upload',
+            transport: 'Iroh',
+            title: book.title || book.fileName || 'Book',
+            peerName: peer?.name || 'Peer',
+            received: 0,
+            total: book.fileSize || fileBlob.size || 0,
+        })
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        this._emitTransfers(true)
+        try {
+            const buf = await fileBlob.arrayBuffer()
+            const bytes = new Uint8Array(buf)
+            const reqOffset = Number(msg.offset) || 0
+            const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
+            const slice = offset > 0 ? bytes.subarray(offset) : bytes
+            const curInit = this.activeTransfers.get(transferId)
+            if (curInit) {
+                curInit.received = offset
+                curInit.total = bytes.byteLength
+                this._emitTransfers(true)
+            }
+            await responder.reply(JSON.stringify({
+                ok: true,
+                v: PROTOCOL_VERSION,
+                kind: 'book',
+                hash: book.contentHash,
+                fileName: book.fileName || 'book.epub',
+                fileSize: bytes.byteLength,
+                offset,
+                mimeType: book.mimeType || fileBlob.type || '',
+            }), slice, (sent, _total) => {
+                const cur = this.activeTransfers.get(transferId)
+                if (cur) {
+                    cur.received = offset + sent
+                    cur.total = bytes.byteLength
+                    this._emitTransfers(false)
+                }
+            })
+        } finally {
+            this.activeTransfers.delete(transferId)
+            this.activeUploads = Math.max(0, this.activeUploads - 1)
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            this._emitTransfers(true)
+        }
     }
+
+    // -------------------------------------------------------------------------
+    // WebRTC Book Transfer
+    // -------------------------------------------------------------------------
 
     get webrtcEnabled() {
         try {
@@ -2143,51 +2719,7 @@ export class SyncManager {
         })
     }
 
-    async setSharedStunServers(stunServers) {
-        const value = String(stunServers || '').trim()
-        const existing = await getGroupConfig().catch(() => null)
-        const rec = {
-            stunServers: value,
-            gatewayUrl: typeof existing?.gatewayUrl === 'string' ? existing.gatewayUrl.trim() : this.sharedGatewayUrl,
-            hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
-        }
-        await saveGroupConfig(rec)
-        this.sharedStunServers = value
-        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._markUnsynced('groupConfig')
-        this._pushPatchToOnlinePeers(
-            { groupConfig: serializeGroupConfigForSync(rec) },
-            'groupConfig',
-        ).catch(() => {})
-        return rec
-    }
-
-    async setSharedGatewayUrl(gatewayUrl) {
-        const value = String(gatewayUrl || '').trim()
-        const existing = await getGroupConfig().catch(() => null)
-        const rec = {
-            stunServers: typeof existing?.stunServers === 'string' ? existing.stunServers.trim() : this.sharedStunServers,
-            gatewayUrl: value,
-            hlc: hlcTick(existing?.hlc, this.endpointId || 'local'),
-        }
-        await saveGroupConfig(rec)
-        const prevEffective = this.gatewayUrl
-        this.sharedGatewayUrl = value
-        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._markUnsynced('groupConfig')
-        this._pushPatchToOnlinePeers(
-            { groupConfig: serializeGroupConfigForSync(rec) },
-            'groupConfig',
-        ).catch(() => {})
-        if (this.gwSyncMode !== 'off' && this.gatewayUrl !== prevEffective) {
-            await this.stop()
-            await this._applyNetworkPolicy()
-        }
-        return rec
-    }
-
     getIceServers() {
-        // Local override takes precedence over the synced shared STUN setting
         const localRaw = (this.settings.stunServers || '').trim()
         const raw = localRaw || (this.sharedStunServers || '').trim()
         if (!raw) {
@@ -2227,10 +2759,7 @@ export class SyncManager {
         const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
         const slice = offset > 0 ? bytes.subarray(offset) : bytes
 
-        const pc = new RTCPeerConnection({
-            iceServers: this.getIceServers(),
-        })
-
+        const pc = new RTCPeerConnection({ iceServers: this.getIceServers() })
         let finished = false
         let transferId = null
         const cleanup = () => {
@@ -2293,7 +2822,6 @@ export class SyncManager {
                             this._emitTransfers(false)
                         }
                     }
-                    // Wait briefly for buffered data to flush before closing
                     while (!finished && dc.readyState === 'open' && dc.bufferedAmount > 0) {
                         await new Promise(r => setTimeout(r, 25))
                     }
@@ -2333,9 +2861,7 @@ export class SyncManager {
 
     async _downloadBookViaWebRTC(peer, contentHash, reqOffset, onProgress) {
         if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined') return null
-        const pc = new RTCPeerConnection({
-            iceServers: this.getIceServers(),
-        })
+        const pc = new RTCPeerConnection({ iceServers: this.getIceServers() })
         const dc = pc.createDataChannel('book', { ordered: true })
         dc.binaryType = 'arraybuffer'
 
@@ -2347,7 +2873,7 @@ export class SyncManager {
 
             const rawResp = await this.node.send_rpc(
                 peer.deviceId,
-                peer.relayUrl || null,
+                this._relayHintForPeer(peer),
                 JSON.stringify({
                     type: 'WEBRTC_GET_BOOK',
                     v: PROTOCOL_VERSION,
@@ -2444,69 +2970,8 @@ export class SyncManager {
         }
     }
 
-    async _handleGetBook(peerId, msg, responder) {
-        if (!this.canUploadNow()) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Uploads disabled on this device' }), null)
-            return
-        }
-        const book = await getBookByContentHash(msg.contentHash)
-        const fileBlob = book ? await getBookFile(book.id) : null
-        if (!book || !book.hasFile || !fileBlob) {
-            await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
-            return
-        }
-        const peer = await getPeer(peerId)
-        const transferId = ++this._transferSeq
-        this.activeUploads++
-        this.activeTransfers.set(transferId, {
-            id: transferId,
-            direction: 'upload',
-            transport: 'Iroh',
-            title: book.title || book.fileName || 'Book',
-            peerName: peer?.name || 'Peer',
-            received: 0,
-            total: book.fileSize || fileBlob.size || 0,
-        })
-        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._emitTransfers(true)
-        try {
-            const buf = await fileBlob.arrayBuffer()
-            const bytes = new Uint8Array(buf)
-            const reqOffset = Number(msg.offset) || 0
-            const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
-            const slice = offset > 0 ? bytes.subarray(offset) : bytes
-            const curInit = this.activeTransfers.get(transferId)
-            if (curInit) {
-                curInit.received = offset
-                curInit.total = bytes.byteLength
-                this._emitTransfers(true)
-            }
-            await responder.reply(JSON.stringify({
-                ok: true,
-                v: PROTOCOL_VERSION,
-                contentHash: book.contentHash,
-                fileName: book.fileName || 'book.epub',
-                fileSize: bytes.byteLength,
-                offset,
-                mimeType: book.mimeType || fileBlob.type || '',
-            }), slice, (sent, _total) => {
-                const cur = this.activeTransfers.get(transferId)
-                if (cur) {
-                    cur.received = offset + sent
-                    cur.total = bytes.byteLength
-                    this._emitTransfers(false)
-                }
-            })
-        } finally {
-            this.activeTransfers.delete(transferId)
-            this.activeUploads = Math.max(0, this.activeUploads - 1)
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            this._emitTransfers(true)
-        }
-    }
-
     // -------------------------------------------------------------------------
-    // Outgoing Sync (1-RTT Hello + Targeted Reconcile)
+    // Outgoing Sync (1-RTT Hello -> 64-Bucket Merkle Diff -> Chunked Transfer)
     // -------------------------------------------------------------------------
 
     _targetPeersForBroadcast(peers) {
@@ -2550,10 +3015,10 @@ export class SyncManager {
 
         try {
             this.peerErrors.delete(peerId)
-            const relayHint = peer.relayUrl || null
+            const relayHint = this._relayHintForPeer(peer)
             const [localFileHashes, initialSnap] = await Promise.all([
                 this._localFileHashes(),
-                this._loadFullSyncSnapshot(),
+                this._loadSyncSnapshot(),
             ])
             let snap = initialSnap
             const localFilesHash = await computeLocalFilesHash(localFileHashes)
@@ -2568,10 +3033,9 @@ export class SyncManager {
                 JSON.stringify({
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
-                    relayUrl: this.relayUrl || '',
+                    relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
                     isGateway: false,
                     rootHash: snap.rootHash,
-                    hashes: snap.hashes,
                     localFilesHash,
                     ...(sinceSeq !== null ? { sinceSeq } : {}),
                 }),
@@ -2580,129 +3044,116 @@ export class SyncManager {
             const helloAck = JSON.parse(helloResp.headerJson)
             if (!helloAck.ok) {
                 const rawErr = helloAck.error || 'SYNC_HELLO rejected'
-                const friendly = rawErr.includes('Unknown message type: SYNC_HELLO')
-                    ? `Needs update to sync v${PROTOCOL_VERSION}`
-                    : rawErr
-                this.peerErrors.set(peerId, friendly)
-                throw new Error(friendly)
+                this.peerErrors.set(peerId, rawErr)
+                throw new Error(rawErr)
             }
             this.peerErrors.delete(peerId)
+
+            // Update ephemeral local connection hint & lastSeenAt (never touches syncRecords!)
+            if (typeof helloAck.relayUrl === 'string' && helloAck.relayUrl) {
+                this.peerRelayHints.set(peerId, helloAck.relayUrl)
+            }
+            await this._withSyncLock(async () => {
+                const freshPeer = await getDeviceRecord(peerId)
+                if (freshPeer) await saveDevice({ ...freshPeer, lastSeenAt: Date.now() })
+            })
 
             if (typeof helloAck.seq === 'number') {
                 this.peerLastRemoteSeq.set(peerId, helloAck.seq)
                 this._savePeerCaches()
             }
-            if (helloAck.deltaPatch && typeof helloAck.deltaPatch === 'object') {
-                await this._applyIncomingPatch(peerId, helloAck.deltaPatch)
-                snap = await this._loadFullSyncSnapshot()
+            if (Array.isArray(helloAck.deltaRecords) && helloAck.deltaRecords.length > 0) {
+                await this._applyIncomingRecords(peerId, helloAck.deltaRecords)
+                snap = await this._loadSyncSnapshot()
             }
             if (typeof helloAck.localFilesHash === 'string') {
                 await this._syncPeerLocalFiles(peerId, relayHint, helloAck.localFilesHash)
             }
-            await this._withPatchLock(async () => {
-                const now = Date.now()
-                const freshPeer = await getDeviceRecord(peerId) || peer
-                await saveDevice({
-                    ...freshPeer,
-                    ...(helloAck.relayUrl && helloAck.relayUrl !== freshPeer.relayUrl
-                        ? {
-                            relayUrl: helloAck.relayUrl,
-                            relayUpdatedAt: Math.max(now, (freshPeer.relayUpdatedAt || 0) + 1),
-                        }
-                        : {}),
-                    isGateway: Boolean(helloAck.isGateway || freshPeer.isGateway),
-                    lastSeenAt: now,
-                })
-            })
 
-            // Fast path: root hashes match -> DONE in 1 RTT!
+            // Fast path: identical rootHash -> DONE in 1 RTT!
             if (helloAck.rootHash && helloAck.rootHash === snap.rootHash) {
-                await this._recordPeerConvergedBooks(peerId)
-                await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
                 this._markPeerAckedUpTo(peerId, seqAtStart)
                 this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
                 return true
             }
 
-            // 2. Targeted SYNC_RECONCILE for only the collections whose hash differs
-            const ph = helloAck.hashes || {}
-            if (ph.books && ph.books === snap.hashes.books) {
-                await this._recordPeerConvergedBooks(peerId)
-            }
-            const reconcileReq = { type: 'SYNC_RECONCILE', v: PROTOCOL_VERSION }
-            if (snap.hashes.devices !== ph.devices) {
-                reconcileReq.devices = snap.devices.map(serializeDeviceForSync)
-            }
-            if (snap.hashes.themes !== ph.themes) {
-                reconcileReq.themes = snap.themes.map(serializeThemeForSync)
-            }
-            if (snap.hashes.fonts !== ph.fonts) {
-                reconcileReq.fonts = snap.fonts.map(serializeFontForSync)
-            }
-            if (snap.hashes.groupConfig !== ph.groupConfig) {
-                reconcileReq.groupConfig = snap.groupConfig ? serializeGroupConfigForSync(snap.groupConfig) : null
-            }
-            if (snap.hashes.settings !== ph.settings) {
-                const settingsHlcs = {}
-                for (const s of snap.deviceSettings) settingsHlcs[s.deviceId] = s.hlc
-                reconcileReq.settingsHlcs = settingsHlcs
-            }
-            if (snap.hashes.books !== ph.books) {
-                reconcileReq.bookHashes = snap.perBookHashes
-            }
-
-            const recResp = await this.node.send_rpc(
+            // 2. 64-Bucket Merkle diff (SYNC_BUCKETS)
+            const bucketsResp = await this.node.send_rpc(
                 peerId,
                 relayHint,
-                JSON.stringify(reconcileReq),
+                JSON.stringify({
+                    type: 'SYNC_BUCKETS',
+                    v: PROTOCOL_VERSION,
+                    bucketHashes: snap.bucketHashes,
+                }),
                 null,
             )
-            const recAck = JSON.parse(recResp.headerJson)
-            if (!recAck.ok) throw new Error(recAck.error || 'SYNC_RECONCILE failed')
+            const bucketsAck = JSON.parse(bucketsResp.headerJson)
+            if (!bucketsAck.ok) throw new Error(bucketsAck.error || 'SYNC_BUCKETS failed')
 
-            // 3. Apply incoming entities from peer (defer purge until after step 4 push)
-            if (recAck.patch) {
-                await this._applyIncomingPatch(peerId, recAck.patch, { deferPurge: true })
-            }
+            const diffBuckets = bucketsAck.diffBuckets || {}
+            const wantKeys = []
+            const pushRecords = []
 
-            // 4. Send back ONLY the exact books/settings peer asked for
-            const needBooks = Array.isArray(recAck.needBooks) ? recAck.needBooks : []
-            const needSettings = Array.isArray(recAck.needSettings) ? recAck.needSettings : []
-            if (needBooks.length > 0 || needSettings.length > 0) {
-                const pushPatch = { type: 'SYNC_PATCH', v: PROTOCOL_VERSION }
-                if (needBooks.length > 0) {
-                    const booksToSend = []
-                    const posToSend = []
-                    const bmToSend = []
-                    for (const ch of needBooks) {
-                        const b = await getBookByContentHash(ch)
-                        if (b) booksToSend.push(serializeBookMetaForSync(b))
-                        const ps = await getPositionsForBook(ch)
-                        for (const p of ps) posToSend.push(serializePositionForSync(p))
-                        const bms = await getBookmarksForBook(ch, { includeDeleted: true })
-                        for (const bm of bms) bmToSend.push(serializeBookmarkForSync(bm))
-                    }
-                    if (booksToSend.length) pushPatch.books = booksToSend
-                    if (posToSend.length) pushPatch.positions = posToSend
-                    if (bmToSend.length) pushPatch.bookmarks = bmToSend
-                }
-                if (needSettings.length > 0) {
-                    const dsToSend = []
-                    for (const devId of needSettings) {
-                        const ds = await getDeviceSettingsRecord(devId)
-                        if (ds) dsToSend.push(serializeDeviceSettingsForSync(ds))
-                    }
-                    if (dsToSend.length) pushPatch.deviceSettings = dsToSend
-                }
-                if (pushPatch.books || pushPatch.positions || pushPatch.bookmarks || pushPatch.deviceSettings) {
-                    await this.node.send_rpc(peerId, relayHint, JSON.stringify(pushPatch), null)
-                    if (pushPatch.books?.length) {
-                        await this._recordFullAckDeliveredToPeer(peerId, pushPatch.books)
+            for (const [idxStr, peerKeyMap] of Object.entries(diffBuckets)) {
+                const idx = Number(idxStr)
+                if (!Number.isInteger(idx) || idx < 0 || idx >= snap.buckets.length) continue
+                const ourKeyMap = snap.buckets[idx] || {}
+                const peerMap = peerKeyMap && typeof peerKeyMap === 'object' ? peerKeyMap : {}
+                const allKeys = new Set([...Object.keys(ourKeyMap), ...Object.keys(peerMap)])
+                for (const k of allKeys) {
+                    const ourH = ourKeyMap[k]
+                    const peerH = peerMap[k]
+                    if (ourH === peerH) continue
+                    if (peerH) wantKeys.push(k)
+                    if (ourH) {
+                        const rec = snap.byKey.get(k)
+                        if (rec) pushRecords.push(stripSeq(rec))
                     }
                 }
             }
 
-            await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
+            // 3. Pull missing/differing records from peer in bounded chunks, then apply atomically
+            const pulledRecords = []
+            for (let i = 0; i < wantKeys.length; i += RECORD_BATCH_SIZE) {
+                const chunk = wantKeys.slice(i, i + RECORD_BATCH_SIZE)
+                const getResp = await this.node.send_rpc(
+                    peerId,
+                    relayHint,
+                    JSON.stringify({
+                        type: 'GET_RECORDS',
+                        v: PROTOCOL_VERSION,
+                        keys: chunk,
+                    }),
+                    null,
+                )
+                const getAck = JSON.parse(getResp.headerJson)
+                if (!getAck.ok) throw new Error(getAck.error || 'GET_RECORDS failed')
+                if (Array.isArray(getAck.records) && getAck.records.length > 0) {
+                    pulledRecords.push(...getAck.records)
+                }
+            }
+            if (pulledRecords.length > 0) {
+                await this._applyIncomingRecords(peerId, pulledRecords)
+            }
+
+            // 4. Push our differing records to peer in bounded chunks
+            for (let i = 0; i < pushRecords.length; i += RECORD_BATCH_SIZE) {
+                const chunk = pushRecords.slice(i, i + RECORD_BATCH_SIZE)
+                const patchResp = await this.node.send_rpc(
+                    peerId,
+                    relayHint,
+                    JSON.stringify({
+                        type: 'SYNC_PATCH',
+                        v: PROTOCOL_VERSION,
+                        records: chunk,
+                    }),
+                    null,
+                )
+                const patchAck = JSON.parse(patchResp.headerJson)
+                if (!patchAck.ok) throw new Error(patchAck.error || 'SYNC_PATCH failed')
+            }
+
             this._markPeerAckedUpTo(peerId, seqAtStart)
             this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
             return true
@@ -2720,337 +3171,8 @@ export class SyncManager {
     }
 
     // -------------------------------------------------------------------------
-    // Universal Incoming Patch Merger (All 7 Entities)
+    // Content-Addressed Asset Fetching (Covers & Fonts)
     // -------------------------------------------------------------------------
-
-    async _applyIncomingPatch(peerId, patch, { deferPurge = false, onPersisted = null } = {}) {
-        if (!patch) {
-            if (onPersisted) await onPersisted()
-            return
-        }
-        const postActions = await this._withPatchLock(async () => {
-            let libraryChanged = false
-            let devicesChanged = false
-            let themesOrFontsChanged = false
-            let selfWasRemoved = false
-            const coverHashesToFetch = []
-            const fontBlobsToFetch = []
-            const newProposals = []
-            const ackedBookHashes = []
-            const newlyAddedPeers = []
-            const touchedPositionBooks = new Set()
-
-            // 1. Devices
-            for (const remoteDev of Array.isArray(patch.devices) ? patch.devices : []) {
-                if (!remoteDev?.deviceId) continue
-                const localDev = await getDeviceRecord(remoteDev.deviceId)
-                const wasActive = isDeviceActive(localDev)
-                const { record, changed } = mergeDeviceRecord(localDev, remoteDev)
-                if (changed && record) {
-                    await saveDevice(record)
-                    devicesChanged = true
-                    const nowActive = isDeviceActive(record)
-
-                    if (record.deviceId === this.endpointId) {
-                        this._selfDevice = record
-                        this.settings = { ...this.settings, deviceName: record.name, deviceColor: record.color || '' }
-                        await saveSyncSettings(this.settings)
-                        if (wasActive && !nowActive) {
-                            selfWasRemoved = true
-                        }
-                    } else if (!wasActive && nowActive) {
-                        newlyAddedPeers.push({ deviceId: record.deviceId, isGateway: record.isGateway })
-                    } else if (wasActive && !nowActive) {
-                        this.onlinePeers.delete(record.deviceId)
-                        this.peerAvailableFiles.delete(record.deviceId)
-                        this.node?.disconnect_peer(record.deviceId)
-                    }
-                }
-            }
-
-            const activeDeviceIds = await this._getActiveDeviceIds()
-
-            // 2. Book metadata
-            for (const remoteBook of Array.isArray(patch.books) ? patch.books : []) {
-                if (!remoteBook?.contentHash) continue
-                const localBook = await getBookByContentHash(remoteBook.contentHash)
-                const remoteDs = normalizeDeleteState(remoteBook.deleteState)
-                // Never resurrect a book that every active device has already confirmed for purge
-                if (
-                    !localBook
-                    && remoteDs
-                    && canPurgeDeletedBook({ deleteState: remoteDs, hiddenLocally: true, hasFile: false }, activeDeviceIds)
-                ) {
-                    continue
-                }
-                let res = null
-                if (localBook) {
-                    // Atomic read-modify-write: re-merge against live `existing` so concurrent local edits are never clobbered
-                    await updateBookProgress(localBook.id, existing => {
-                        res = mergeRemoteBookMeta(existing, remoteBook, {
-                            myDeviceId: this.endpointId,
-                            now: Date.now(),
-                        })
-                        if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
-                            const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
-                            if (!delivered.has(peerId)) {
-                                delivered.add(peerId)
-                                res.book.fullAckDeliveredTo = [...delivered]
-                                res.changed = true
-                            }
-                        }
-                        if (!res.changed || !res.book) return null
-                        return {
-                            title: res.book.title,
-                            author: res.book.author,
-                            fileName: res.book.fileName,
-                            fileSize: res.book.fileSize || existing.fileSize,
-                            mimeType: res.book.mimeType || existing.mimeType,
-                            metaHlc: res.book.metaHlc,
-                            completed: res.book.completed,
-                            completedHlc: res.book.completedHlc,
-                            coverHash: res.book.coverHash,
-                            coverHlc: res.book.coverHlc,
-                            coverDataHash: res.book.coverDataHash ?? existing.coverDataHash ?? null,
-                            deleteState: res.book.deleteState,
-                            hiddenLocally: existing.hiddenLocally || res.book.hiddenLocally,
-                            fullAckDeliveredTo: res.book.fullAckDeliveredTo ?? existing.fullAckDeliveredTo,
-                        }
-                    })
-                    if (res?.changed && res?.book) libraryChanged = true
-                } else {
-                    res = mergeRemoteBookMeta(null, remoteBook, {
-                        myDeviceId: this.endpointId,
-                        now: Date.now(),
-                    })
-                    if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
-                        const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
-                        if (!delivered.has(peerId)) {
-                            delivered.add(peerId)
-                            res.book.fullAckDeliveredTo = [...delivered]
-                            res.changed = true
-                        }
-                    }
-                    if (res.changed && res.book) {
-                        await saveBook(res.book)
-                        // Reconcile any positions that arrived out-of-order before book metadata
-                        touchedPositionBooks.add(res.book.contentHash)
-                        libraryChanged = true
-                    }
-                }
-                if (!res) continue
-                if (res.ackAdded && res.book?.contentHash) {
-                    ackedBookHashes.push(res.book.contentHash)
-                }
-                if (res.needsCover) {
-                    coverHashesToFetch.push(remoteBook.contentHash)
-                }
-                if (res.incomingDeleteProposal) {
-                    const p = res.incomingDeleteProposal
-                    if (!this._pendingProposals.has(p.key)) {
-                        const proposer = await getDeviceRecord(p.deviceId)
-                        p.deviceName = proposer?.name || 'another device'
-                        this._pendingProposals.set(p.key, p)
-                        newProposals.push(p)
-                    }
-                }
-            }
-
-            // 3. Positions (ignore orphans for purged/non-existent books)
-            for (const remotePos of Array.isArray(patch.positions) ? patch.positions : []) {
-                if (!remotePos?.contentHash || !remotePos?.deviceId) continue
-                const book = await getBookByContentHash(remotePos.contentHash)
-                if (!book) continue
-                const localPos = await getPosition(remotePos.contentHash, remotePos.deviceId)
-                const { record, changed } = mergePositionRecord(localPos, remotePos)
-                if (changed && record) {
-                    await savePosition(record)
-                    touchedPositionBooks.add(remotePos.contentHash)
-                    libraryChanged = true
-                }
-            }
-
-            // Reconcile active reading position for each book whose positions changed
-            const maxPos = this.callbacks.getMaxPositionHistory
-                ? this.callbacks.getMaxPositionHistory()
-                : undefined
-            for (const contentHash of touchedPositionBooks) {
-                const book = await getBookByContentHash(contentHash)
-                if (!book) continue
-                const allPos = await getPositionsForBook(contentHash)
-                const rec = reconcileBookActivePosition(book, allPos, {
-                    myDeviceId: this.endpointId,
-                    now: Date.now(),
-                    maxPositionHistory: maxPos,
-                })
-                if (rec.changed && rec.bookPatch) {
-                    await updateBookProgress(book.id, rec.bookPatch)
-                    libraryChanged = true
-                }
-                if (rec.positionChanged && rec.appliedFrom) {
-                    const dev = await getDeviceRecord(rec.appliedFrom.deviceId)
-                    this.callbacks.onBookPositionSynced?.({
-                        bookId: book.id,
-                        contentHash: book.contentHash,
-                        title: book.title,
-                        appliedFrom: {
-                            ...rec.appliedFrom,
-                            deviceName: dev?.name || 'another device',
-                        },
-                        displacedPosition: rec.displacedPosition,
-                    })
-                }
-            }
-
-            // 4. Bookmarks (ignore orphans for purged/non-existent books)
-            for (const remoteBm of Array.isArray(patch.bookmarks) ? patch.bookmarks : []) {
-                if (!remoteBm?.contentHash || !remoteBm?.cfi) continue
-                const book = await getBookByContentHash(remoteBm.contentHash)
-                if (!book) continue
-                const localBm = await getBookmark(remoteBm.contentHash, remoteBm.cfi)
-                const { record, changed } = mergeBookmarkRecord(localBm, remoteBm)
-                if (changed && record) {
-                    await saveBookmark(record)
-                    libraryChanged = true
-                }
-            }
-
-            // 5. Shared Custom Themes
-            for (const remoteTheme of Array.isArray(patch.themes) ? patch.themes : []) {
-                if (!remoteTheme?.id) continue
-                const localTheme = await getThemeRecord(remoteTheme.id)
-                const { record, changed } = mergeThemeRecord(localTheme, remoteTheme)
-                if (changed && record) {
-                    await saveThemeRecord(record)
-                    themesOrFontsChanged = true
-                }
-            }
-
-            // 6. Shared Custom Fonts (metadata + lazy blob fetch)
-            for (const remoteFont of Array.isArray(patch.fonts) ? patch.fonts : []) {
-                if (!remoteFont?.id) continue
-                const localFont = await getFontRecord(remoteFont.id)
-                const { record, changed } = mergeFontRecord(localFont, remoteFont)
-                if (changed && record) {
-                    await saveFontRecord(record)
-                    themesOrFontsChanged = true
-                }
-                const activeFont = record || localFont
-                if (activeFont && !activeFont.deleted && activeFont.blobHash) {
-                    if (!(await hasFontBlob(activeFont.blobHash))) {
-                        fontBlobsToFetch.push(activeFont.blobHash)
-                    }
-                }
-            }
-
-            // 7. Per-Device Reader Settings (stored silently; never auto-applied!)
-            for (const remoteDs of Array.isArray(patch.deviceSettings) ? patch.deviceSettings : []) {
-                if (!remoteDs?.deviceId) continue
-                const localDs = await getDeviceSettingsRecord(remoteDs.deviceId)
-                const { record, changed } = mergeDeviceSettingsRecord(localDs, remoteDs)
-                if (changed && record) {
-                    await saveDeviceSettingsRecord(record)
-                }
-            }
-
-            // 8. Group Sync Config (e.g. shared STUN servers)
-            if (patch.groupConfig && typeof patch.groupConfig === 'object') {
-                const localGc = await getGroupConfig()
-                const { record, changed } = mergeGroupConfig(localGc, patch.groupConfig)
-                if (changed && record) {
-                    await saveGroupConfig(record)
-                    this.sharedStunServers = record.stunServers || ''
-                    const prevGw = this.sharedGatewayUrl
-                    this.sharedGatewayUrl = record.gatewayUrl || ''
-                    if (this.gwSyncMode !== 'off' && !(this.settings?.gatewayUrl || '').trim() && this.sharedGatewayUrl !== prevGw) {
-                        this.stop().then(() => this._applyNetworkPolicy()).catch(() => {})
-                    }
-                    this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-                }
-            }
-
-            return {
-                libraryChanged,
-                devicesChanged,
-                themesOrFontsChanged,
-                selfWasRemoved,
-                coverHashesToFetch,
-                fontBlobsToFetch,
-                newProposals,
-                ackedBookHashes,
-                newlyAddedPeers,
-            }
-        })
-
-        if (onPersisted) await onPersisted()
-
-        const {
-            libraryChanged,
-            devicesChanged,
-            themesOrFontsChanged,
-            selfWasRemoved,
-            coverHashesToFetch,
-            fontBlobsToFetch,
-            newProposals,
-            ackedBookHashes,
-            newlyAddedPeers,
-        } = postActions
-
-        if (selfWasRemoved) {
-            console.warn('This device was removed from the sync group by another peer; disconnecting peers.')
-            const peers = await getAllPeers(this.endpointId)
-            for (const p of peers) {
-                this.onlinePeers.delete(p.deviceId)
-                this.node?.disconnect_peer(p.deviceId)
-            }
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            return
-        }
-
-        // Follow-up pushes & callbacks
-        if (ackedBookHashes.length) {
-            const books = []
-            for (const ch of ackedBookHashes) {
-                const b = await getBookByContentHash(ch)
-                if (b) books.push(serializeBookMetaForSync(b))
-            }
-            if (books.length) {
-                await this._pushPatchToOnlinePeers({ books }, null, { includePeerId: peerId }).catch(() => [])
-            }
-        }
-
-        if (devicesChanged) {
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            if (!deferPurge) await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
-            if (newlyAddedPeers.length) {
-                const allPeers = await getAllPeers(this.endpointId)
-                const hasOnlineGw = allPeers.some(p => p.isGateway && this.onlinePeers.has(p.deviceId))
-                for (const item of newlyAddedPeers) {
-                    if (item.isGateway || !hasOnlineGw) {
-                        this.syncWithPeer(item.deviceId).catch(() => {})
-                    }
-                }
-            }
-        }
-
-        if (libraryChanged) {
-            if (!deferPurge) await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
-            this.callbacks.onLibraryChanged?.()
-        }
-        if (themesOrFontsChanged) {
-            this.callbacks.onThemesOrFontsChanged?.()
-        }
-        if (newProposals.length > 0) {
-            this.callbacks.onDeleteProposals?.(Array.from(this._pendingProposals.values()))
-        }
-
-        for (const contentHash of coverHashesToFetch) {
-            this._fetchCoverFromPeer(peerId, contentHash).catch(() => {})
-        }
-        for (const blobHash of [...new Set(fontBlobsToFetch)]) {
-            this._fetchFontFromPeer(peerId, blobHash).catch(() => {})
-        }
-    }
 
     async _fetchMissingAssetsFromPeer(peerId) {
         if (!this.node || !peerId) return
@@ -3058,13 +3180,26 @@ export class SyncManager {
             getAllBookRecords(),
             getAllFontRecords(),
         ])
+        const missingCovers = new Set()
         for (const b of books) {
             if (!b?.contentHash || b.hiddenLocally || !b.coverHash) continue
-            const localCoverHash = b.coverDataUrl ? (b.coverDataHash ?? b.coverHash) : null
-            if (!b.coverDataUrl || localCoverHash !== b.coverHash) {
-                this._fetchCoverFromPeer(peerId, b.contentHash).catch(() => {})
+            if (!b.coverDataUrl || b.coverDataHash !== b.coverHash) {
+                const cached = await getCoverBlob(b.coverHash)
+                if (cached?.dataUrl) {
+                    await updateBookProgress(b.id, {
+                        coverDataUrl: cached.dataUrl,
+                        coverDataHash: b.coverHash,
+                    })
+                    this.callbacks.onLibraryChanged?.()
+                } else {
+                    missingCovers.add(b.coverHash)
+                }
             }
         }
+        for (const coverHash of missingCovers) {
+            this._fetchCoverBlobFromPeer(peerId, coverHash).catch(() => {})
+        }
+
         const missingFonts = new Set()
         for (const f of fonts) {
             if (f && !f.deleted && f.blobHash && !(await hasFontBlob(f.blobHash))) {
@@ -3072,54 +3207,51 @@ export class SyncManager {
             }
         }
         for (const blobHash of missingFonts) {
-            this._fetchFontFromPeer(peerId, blobHash).catch(() => {})
+            this._fetchFontBlobFromPeer(peerId, blobHash).catch(() => {})
         }
     }
 
-    async _fetchCoverFromPeer(peerId, contentHash) {
-        if (!this.node) return
+    async _fetchCoverBlobFromPeer(peerId, coverHash) {
+        if (!this.node || !coverHash) return
+        if (await hasCoverBlob(coverHash)) return
         const peer = await getPeer(peerId)
         const resp = await this.node.send_rpc(
             peerId,
-            peer?.relayUrl || null,
-            JSON.stringify({ type: 'GET_COVER', v: PROTOCOL_VERSION, contentHash }),
+            this._relayHintForPeer(peer),
+            JSON.stringify({ type: 'GET_BLOB', v: PROTOCOL_VERSION, kind: 'cover', hash: coverHash }),
             null,
         )
         const header = JSON.parse(resp.headerJson)
         if (!header.ok || !resp.body || resp.body.length === 0) return
 
-        const dataUrl = await bytesToDataUrl(resp.body, header.mimeType)
-        const book = await getBookByContentHash(contentHash)
-        if (!book) return
-        const fetchedHash = header.coverHash || book.coverHash || null
-        const fetchedHlc = header.coverHlc || null
-        await updateBookProgress(book.id, existing => {
-            const hlcCmp = fetchedHlc ? hlcCompare(fetchedHlc, existing.coverHlc) : 0
-            // Ignore stale cover response if the cover was explicitly cleared or replaced with a newer HLC
-            if (fetchedHlc && hlcCmp < 0 && existing.coverHash !== fetchedHash) return null
-            const patch = {
-                coverDataUrl: dataUrl,
-                coverDataHash: fetchedHash,
+        const actualHash = await sha256Hex(resp.body)
+        if (actualHash !== coverHash) {
+            console.warn(`Cover blob hash mismatch for ${coverHash} (got ${actualHash})`)
+            return
+        }
+        const mimeType = header.mimeType || 'image/webp'
+        const dataUrl = await bytesToDataUrl(resp.body, mimeType)
+        await saveCoverBlob(coverHash, dataUrl, mimeType)
+
+        const books = await getAllBookRecords()
+        let updated = false
+        for (const b of books) {
+            if (b.coverHash === coverHash && b.coverDataHash !== coverHash) {
+                await updateBookProgress(b.id, { coverDataUrl: dataUrl, coverDataHash: coverHash })
+                updated = true
             }
-            if (fetchedHlc && hlcCmp > 0) {
-                patch.coverHash = fetchedHash
-                patch.coverHlc = fetchedHlc
-            } else if (!existing.coverHash && fetchedHash && (!fetchedHlc || hlcCmp >= 0)) {
-                patch.coverHash = fetchedHash
-            }
-            return patch
-        })
-        this.callbacks.onLibraryChanged?.()
+        }
+        if (updated) this.callbacks.onLibraryChanged?.()
     }
 
-    async _fetchFontFromPeer(peerId, blobHash) {
+    async _fetchFontBlobFromPeer(peerId, blobHash) {
         if (!this.node || !blobHash) return
         if (await hasFontBlob(blobHash)) return
         const peer = await getPeer(peerId)
         const resp = await this.node.send_rpc(
             peerId,
-            peer?.relayUrl || null,
-            JSON.stringify({ type: 'GET_FONT', v: PROTOCOL_VERSION, blobHash }),
+            this._relayHintForPeer(peer),
+            JSON.stringify({ type: 'GET_BLOB', v: PROTOCOL_VERSION, kind: 'font', hash: blobHash }),
             null,
         )
         const header = JSON.parse(resp.headerJson)
@@ -3179,9 +3311,8 @@ export class SyncManager {
         return false
     }
 
-    async _pushPatchToOnlinePeers(patchBody, entityKey = null, { includePeerId = null } = {}) {
-        this._recordChangeLog(patchBody)
-        if (!this.node) return []
+    async _pushRecordsToOnlinePeers(records, entityKey = null, { includePeerId = null } = {}) {
+        if (!this.node || !Array.isArray(records) || records.length === 0) return []
         const seq = entityKey ? (this._unsyncedSeq.get(entityKey) || this._localChangeSeq) : null
         const peers = await getAllPeers(this.endpointId)
         const targets = [...this._targetPeersForBroadcast(peers)]
@@ -3191,49 +3322,49 @@ export class SyncManager {
         }
         if (!targets.length) return []
 
-        const payload = JSON.stringify({
-            type: 'SYNC_PATCH',
-            v: PROTOCOL_VERSION,
-            ...patchBody,
-        })
-        const results = await Promise.allSettled(targets.map(peer =>
-            this.node.send_rpc(peer.deviceId, peer.relayUrl || null, payload, null)
-                .then(() => peer.deviceId),
-        ))
-        const deliveredPeerIds = []
-        let anyAcked = false
-        for (const r of results) {
-            if (r.status === 'fulfilled') {
-                deliveredPeerIds.push(r.value)
-                if (entityKey) {
-                    this._recordPeerAck(r.value, entityKey, seq)
-                    anyAcked = true
-                }
+        const deliveredSet = new Set()
+        for (let i = 0; i < records.length; i += RECORD_BATCH_SIZE) {
+            const chunk = records.slice(i, i + RECORD_BATCH_SIZE)
+            const payload = JSON.stringify({
+                type: 'SYNC_PATCH',
+                v: PROTOCOL_VERSION,
+                records: chunk,
+            })
+            const results = await Promise.allSettled(targets.map(peer =>
+                this.node.send_rpc(peer.deviceId, this._relayHintForPeer(peer), payload, null)
+                    .then(() => peer.deviceId),
+            ))
+            for (const r of results) {
+                if (r.status === 'fulfilled') deliveredSet.add(r.value)
             }
         }
-        if (anyAcked && this._checkAnyPeerHasAllUnsynced()) {
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        const deliveredPeerIds = Array.from(deliveredSet)
+        if (entityKey && deliveredPeerIds.length > 0) {
+            for (const pid of deliveredPeerIds) this._recordPeerAck(pid, entityKey, seq)
+            if (this._checkAnyPeerHasAllUnsynced()) {
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            }
         }
         return deliveredPeerIds
-    }
-
-    async _broadcastDevices(subset = null) {
-        const list = subset || await getAllDeviceRecords()
-        await this._pushPatchToOnlinePeers({ devices: list.map(serializeDeviceForSync) })
     }
 
     notifyPositionChanged(contentHash, { immediate = false } = {}) {
         if (!contentHash) return
         const key = `pos:${contentHash}`
         this._markUnsynced(key)
-        if (!this.node) return
         const existing = this.positionPushTimers.get(contentHash)
         if (existing) clearTimeout(existing)
 
         const doPush = async () => {
-            const pos = await getPosition(contentHash, this.endpointId)
+            const devId = this.endpointId || 'local'
+            const pos = await getPosition(contentHash, devId)
             if (!pos) return
-            await this._pushPatchToOnlinePeers({ positions: [serializePositionForSync(pos)] }, key)
+            await this._putLocalRecords([{
+                key: Keys.position(contentHash, devId),
+                hlc: pos.hlc,
+                value: normalizePositionValue(pos),
+            }], { push: Boolean(this.node), entityKey: key })
         }
 
         if (immediate) {
@@ -3252,11 +3383,52 @@ export class SyncManager {
         if (!bookId) return
         const key = `book:${bookId}`
         this._markUnsynced(key)
-        if (!this.node) return
         ;(async () => {
             const book = await getBook(bookId)
             if (!book?.contentHash) return
-            await this._pushPatchToOnlinePeers({ books: [serializeBookMetaForSync(book)] }, key)
+            const ch = book.contentHash
+            const entries = [
+                {
+                    key: Keys.bookMeta(ch),
+                    hlc: book.metaHlc,
+                    value: normalizeBookMetaValue(book),
+                },
+            ]
+            if (book.completed || book.completedHlc?.wall > 0 || book.completedHlc?.node) {
+                entries.push({
+                    key: Keys.bookCompleted(ch),
+                    hlc: book.completedHlc,
+                    value: { completed: Boolean(book.completed) },
+                })
+            }
+            if (book.coverHash && book.coverDataUrl && !(await hasCoverBlob(book.coverHash))) {
+                const compressed = await compressCoverForSync(book.coverDataUrl)
+                if (compressed) {
+                    await saveCoverBlob(book.coverHash, compressed.dataUrl, compressed.mimeType)
+                    if (compressed.hash !== book.coverHash) {
+                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                    }
+                }
+            }
+            if (book.coverHash || book.coverHlc?.wall > 0 || book.coverHlc?.node) {
+                entries.push({
+                    key: Keys.bookCover(ch),
+                    hlc: book.coverHlc,
+                    value: { coverHash: book.coverHash || null },
+                })
+            }
+            const ds = normalizeDeleteState(book.deleteState)
+            if (ds) {
+                entries.push({
+                    key: Keys.bookDelete(ch),
+                    value: {
+                        proposedBy: ds.proposedBy,
+                        proposedAt: ds.proposedAt,
+                        cancelledAt: ds.cancelledAt,
+                    },
+                })
+            }
+            await this._putLocalRecords(entries, { push: Boolean(this.node), entityKey: key })
         })().catch(() => {})
     }
 
@@ -3264,11 +3436,14 @@ export class SyncManager {
         if (!contentHash || !cfi) return
         const key = `bm:${contentHash}:${cfi}`
         this._markUnsynced(key)
-        if (!this.node) return
         ;(async () => {
             const bm = await getBookmark(contentHash, cfi)
             if (!bm) return
-            await this._pushPatchToOnlinePeers({ bookmarks: [serializeBookmarkForSync(bm)] }, key)
+            await this._putLocalRecords([{
+                key: Keys.bookmark(contentHash, cfi),
+                hlc: bm.hlc,
+                value: normalizeBookmarkValue(bm),
+            }], { push: Boolean(this.node), entityKey: key })
         })().catch(() => {})
     }
 
@@ -3291,21 +3466,20 @@ export class SyncManager {
         if (!this.node) return
         const [localFileHashes, snap] = await Promise.all([
             this._localFileHashes(),
-            this._loadFullSyncSnapshot(),
+            this._loadSyncSnapshot(),
         ])
         const localFilesHash = await computeLocalFilesHash(localFileHashes)
         const peers = await getAllPeers(this.endpointId)
         for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
                 peer.deviceId,
-                peer.relayUrl || null,
+                this._relayHintForPeer(peer),
                 JSON.stringify({
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
-                    relayUrl: this.relayUrl || '',
+                    relayUrl: this._activeTransport === 'gateway' ? '' : (this.relayUrl || ''),
                     isGateway: false,
                     rootHash: snap.rootHash,
-                    hashes: snap.hashes,
                     localFilesHash,
                 }),
                 null,
@@ -3323,16 +3497,19 @@ export class SyncManager {
 
     async undeleteBook(book) {
         if (!book?.id) return
+        const ch = book.contentHash || book.id
         const ds = normalizeDeleteState(book.deleteState)
-        const updates = { hiddenLocally: false, fullAckDeliveredTo: [] }
+        await updateBookProgress(book.id, { hiddenLocally: false })
         if (ds && ds.proposedAt > ds.cancelledAt) {
-            updates.deleteState = normalizeDeleteState({
-                ...ds,
-                cancelledAt: Math.max(Date.now(), ds.proposedAt + 1),
-            })
+            await this._putLocalRecords([{
+                key: Keys.bookDelete(ch),
+                value: {
+                    proposedBy: ds.proposedBy,
+                    proposedAt: ds.proposedAt,
+                    cancelledAt: Math.max(Date.now(), ds.proposedAt + 1),
+                },
+            }], { push: true, entityKey: `book:${ch}` })
         }
-        await updateBookProgress(book.id, updates)
-        this.notifyBookMetaChanged(book.id)
         this.broadcastAvailableFiles().catch(() => {})
     }
 
@@ -3400,8 +3577,14 @@ export class SyncManager {
                     if (!resp) {
                         resp = await this.node.download_blob(
                             peer.deviceId,
-                            peer.relayUrl || null,
-                            JSON.stringify({ type: 'GET_BOOK', v: PROTOCOL_VERSION, contentHash, offset: reqOffset }),
+                            this._relayHintForPeer(peer),
+                            JSON.stringify({
+                                type: 'GET_BLOB',
+                                v: PROTOCOL_VERSION,
+                                kind: 'book',
+                                hash: contentHash,
+                                offset: reqOffset,
+                            }),
                             makeProgress('Iroh'),
                         )
                     }
@@ -3467,7 +3650,7 @@ export class SyncManager {
     }
 
     // -------------------------------------------------------------------------
-    // Safe Delete Proposals (Set-Union Acks)
+    // Delete Proposals (Tombstone-Based, Zero Distributed GC)
     // -------------------------------------------------------------------------
 
     async resolveDeleteProposals(selectedKeys) {
@@ -3475,204 +3658,64 @@ export class SyncManager {
         const proposals = Array.from(this._pendingProposals.values())
         this._pendingProposals.clear()
 
+        const ackEntries = []
         for (const p of proposals) {
             const book = await getBookByContentHash(p.contentHash)
             if (!book) continue
             const dismissed = { ...(book.dismissedDeleteProposals || {}), [p.key]: Date.now() }
             if (selected.has(p.key)) {
-                const ds = normalizeDeleteState(book.deleteState) || {
-                    proposedBy: p.deviceId,
-                    proposedAt: p.proposedAt,
-                    cancelledAt: 0,
-                    ackedBy: [],
-                    confirmedBy: [],
-                }
-                const ackedBy = this.endpointId && !ds.ackedBy.includes(this.endpointId)
-                    ? [...ds.ackedBy, this.endpointId]
-                    : ds.ackedBy
                 await deleteBookFile(book.id)
-                const updated = await updateBookProgress(book.id, {
+                await updateBookProgress(book.id, {
                     hasFile: false,
                     coverDataUrl: null,
                     coverDataHash: null,
                     hiddenLocally: true,
-                    fullAckDeliveredTo: [],
-                    deleteState: normalizeDeleteState({ ...ds, ackedBy }),
                     dismissedDeleteProposals: dismissed,
                 })
-                if (updated) {
-                    await this._pushPatchToOnlinePeers({ books: [serializeBookMetaForSync(updated)] })
+                if (this.endpointId) {
+                    ackEntries.push({
+                        key: Keys.bookDelAck(book.contentHash, this.endpointId),
+                        value: { proposalKey: p.key, acked: true },
+                    })
                 }
             } else {
                 await updateBookProgress(book.id, { dismissedDeleteProposals: dismissed })
             }
         }
-        await this.purgeFullyAckedDeletions()
+        if (ackEntries.length > 0) {
+            await this._putLocalRecords(ackEntries, { push: true })
+        }
         this.callbacks.onLibraryChanged?.()
         this.broadcastAvailableFiles().catch(() => {})
-    }
-
-    async _getActiveDeviceIds() {
-        const devices = await getAllDeviceRecords()
-        const activeDeviceIds = devices.filter(isDeviceActive).map(d => d.deviceId)
-        if (this.endpointId && !activeDeviceIds.includes(this.endpointId)) {
-            activeDeviceIds.push(this.endpointId)
-        }
-        return activeDeviceIds
-    }
-
-    _isWireBookPurgeReady(wireBook, activeDeviceIds) {
-        const ds = normalizeDeleteState(wireBook?.deleteState)
-        if (!ds) return false
-        return canPurgeDeletedBook({ deleteState: ds, hiddenLocally: true, hasFile: false }, activeDeviceIds)
-    }
-
-    async _recordFullAckDeliveredToPeer(peerId, sentWireBooks) {
-        if (!peerId || !sentWireBooks?.length) return
-        const activeDeviceIds = await this._getActiveDeviceIds()
-        for (const wb of sentWireBooks) {
-            if (!wb?.contentHash || !this._isWireBookPurgeReady(wb, activeDeviceIds)) continue
-            const sentKey = deleteProposalKey(normalizeDeleteState(wb.deleteState))
-            const book = await getBookByContentHash(wb.contentHash)
-            if (!book || !canPurgeDeletedBook(book, activeDeviceIds)) continue
-            if (deleteProposalKey(normalizeDeleteState(book.deleteState)) !== sentKey) continue
-            await updateBookProgress(book.id, existing => {
-                if (!canPurgeDeletedBook(existing, activeDeviceIds)) return null
-                if (deleteProposalKey(normalizeDeleteState(existing.deleteState)) !== sentKey) return null
-                const delivered = new Set(Array.isArray(existing.fullAckDeliveredTo) ? existing.fullAckDeliveredTo : [])
-                if (delivered.has(peerId)) return null
-                delivered.add(peerId)
-                return { fullAckDeliveredTo: [...delivered] }
-            })
-        }
-    }
-
-    async _recordPeerConvergedBooks(peerId, contentHashes = null) {
-        if (!peerId) return
-        const activeDeviceIds = await this._getActiveDeviceIds()
-        const books = contentHashes
-            ? (await Promise.all(contentHashes.map(ch => getBookByContentHash(ch)))).filter(Boolean)
-            : await getAllBookRecords()
-        for (const book of books) {
-            if (!book || !canPurgeDeletedBook(book, activeDeviceIds)) continue
-            const expectedKey = deleteProposalKey(normalizeDeleteState(book.deleteState))
-            await updateBookProgress(book.id, existing => {
-                if (!canPurgeDeletedBook(existing, activeDeviceIds)) return null
-                if (deleteProposalKey(normalizeDeleteState(existing.deleteState)) !== expectedKey) return null
-                const delivered = new Set(Array.isArray(existing.fullAckDeliveredTo) ? existing.fullAckDeliveredTo : [])
-                if (delivered.has(peerId)) return null
-                delivered.add(peerId)
-                return { fullAckDeliveredTo: [...delivered] }
-            })
-        }
-    }
-
-    async purgeFullyAckedDeletions({ sourcePeerId = null } = {}) {
-        const devices = await getAllDeviceRecords()
-        const activeDevices = devices.filter(isDeviceActive)
-        const activeDeviceIds = activeDevices.map(d => d.deviceId)
-        if (this.endpointId && !activeDeviceIds.includes(this.endpointId)) {
-            activeDeviceIds.push(this.endpointId)
-        }
-        const otherActivePeers = activeDeviceIds.filter(id => id !== this.endpointId)
-        const activeGateways = activeDevices
-            .filter(d => d.isGateway && d.deviceId !== this.endpointId)
-            .map(d => d.deviceId)
-        const connectedGwId = this._activeTransport === 'gateway'
-            ? (this.node?.gateway_endpoint_id?.() || '')
-            : ''
-        const requiredDeliveryPeers = connectedGwId && activeGateways.includes(connectedGwId)
-            ? [connectedGwId]
-            : (activeGateways.length > 0 ? activeGateways : otherActivePeers)
-
-        const books = await getAllBookRecords()
-        const booksToPush = []
-        const updatedBooks = new Map()
-
-        // Phase 1 -> Phase 2: once every active device has acked deletion, add self to confirmedBy
-        for (const book of books) {
-            if (!areAllDevicesDeleteAcked(book, activeDeviceIds)) continue
-            const ds = normalizeDeleteState(book.deleteState)
-            if (!ds) continue
-            let current = book
-            if (this.endpointId && !ds.confirmedBy.includes(this.endpointId)) {
-                const nextDs = normalizeDeleteState({
-                    ...ds,
-                    confirmedBy: [...ds.confirmedBy, this.endpointId],
-                })
-                const saved = await updateBookProgress(book.id, { deleteState: nextDs })
-                if (saved) {
-                    current = saved
-                    updatedBooks.set(book.id, saved)
-                    booksToPush.push(saved)
-                }
-            } else if (canPurgeDeletedBook(current, activeDeviceIds) && requiredDeliveryPeers.length > 0) {
-                const delivered = new Set(Array.isArray(current.fullAckDeliveredTo) ? current.fullAckDeliveredTo : [])
-                if (requiredDeliveryPeers.some(id => !delivered.has(id))) {
-                    booksToPush.push(current)
-                }
-            }
-        }
-
-        if (booksToPush.length > 0 && this.node) {
-            const serialized = booksToPush.map(serializeBookMetaForSync)
-            const deliveredPeers = await this._pushPatchToOnlinePeers(
-                { books: serialized },
-                null,
-                { includePeerId: sourcePeerId },
-            ).catch(() => [])
-            if (deliveredPeers.length > 0) {
-                for (const pid of deliveredPeers) {
-                    await this._recordFullAckDeliveredToPeer(pid, serialized)
-                }
-                for (const book of booksToPush) {
-                    const fresh = await getBook(book.id)
-                    if (fresh) updatedBooks.set(book.id, fresh)
-                }
-            }
-        }
-
-        // Phase 2 -> Purge: only delete tombstone once confirmed by all active devices
-        // AND delivered to required peer(s) so offline peers cannot resurrect it.
-        let purged = false
-        for (const orig of books) {
-            const book = updatedBooks.get(orig.id) || orig
-            if (!canPurgeDeletedBook(book, activeDeviceIds)) continue
-            const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
-            if (requiredDeliveryPeers.every(id => delivered.has(id))) {
-                await deleteBook(book.id)
-                purged = true
-            }
-        }
-        if (purged) this.callbacks.onLibraryChanged?.()
     }
 
     async proposeDeleteOnAllDevices(book) {
         const now = Date.now()
         const proposer = this.endpointId || 'local'
+        const ch = book.contentHash || book.id
         const prevCancelled = book.deleteState?.cancelledAt || 0
         const prevProposed = book.deleteState?.proposedAt || 0
         const proposedAt = Math.max(now, prevCancelled + 1, prevProposed + 1)
-        const ds = normalizeDeleteState({
-            proposedBy: proposer,
-            proposedAt,
-            cancelledAt: prevCancelled,
-            ackedBy: [proposer],
-            confirmedBy: [],
-        })
-        const key = deleteProposalKey(ds)
+        const pKey = `${proposer}:${proposedAt}`
+
         await deleteBookFile(book.id)
         await updateBookProgress(book.id, {
             hasFile: false,
             coverDataUrl: null,
             coverDataHash: null,
             hiddenLocally: true,
-            fullAckDeliveredTo: [],
-            deleteState: ds,
-            dismissedDeleteProposals: { ...(book.dismissedDeleteProposals || {}), [key]: now },
+            dismissedDeleteProposals: { ...(book.dismissedDeleteProposals || {}), [pKey]: now },
         })
-        this.notifyBookMetaChanged(book.id)
-        await this.purgeFullyAckedDeletions()
+        await this._putLocalRecords([
+            {
+                key: Keys.bookDelete(ch),
+                value: { proposedBy: proposer, proposedAt, cancelledAt: prevCancelled },
+            },
+            {
+                key: Keys.bookDelAck(ch, proposer),
+                value: { proposalKey: pKey, acked: true },
+            },
+        ], { push: true, entityKey: `book:${ch}` })
         this.broadcastAvailableFiles().catch(() => {})
     }
 
@@ -3682,6 +3725,14 @@ export class SyncManager {
 
         if (!hasPeers) {
             await deleteBook(book.id)
+            const ch = book.contentHash || book.id
+            if (ch) {
+                const prefixes = [`book:${ch}:`, `pos:${ch}:`, `bm:${ch}:`]
+                for (const pfx of prefixes) {
+                    const recs = await getSyncRecordsByPrefix(pfx)
+                    for (const r of recs) await deleteSyncRecord(r.key)
+                }
+            }
             return 'deleted'
         }
 

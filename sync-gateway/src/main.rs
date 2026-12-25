@@ -85,49 +85,37 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let key = store.load_or_create_secret_key()?;
             let endpoint_id = key.public().to_string();
-            let active_peers: Vec<_> = store
-                .state()
-                .devices
-                .values()
-                .filter(|d| d.device_id != endpoint_id && d.is_active())
+            let all_devices = store.all_device_ids();
+            let active_peers: Vec<String> = all_devices
+                .iter()
+                .filter(|id| *id != &endpoint_id && store.is_device_active(id))
+                .cloned()
                 .collect();
-            let removed_peers = store
-                .state()
-                .devices
-                .values()
-                .filter(|d| d.device_id != endpoint_id && !d.is_active())
+            let removed_peers = all_devices
+                .iter()
+                .filter(|id| *id != &endpoint_id && !store.is_device_active(id))
                 .count();
-            let total_books = store
-                .state()
-                .books
-                .values()
-                .filter(|b| !b.hidden_locally)
+            let all_books = store.all_book_hashes();
+            let total_books = all_books
+                .iter()
+                .filter(|ch| !store.local_book(ch).hidden_locally && !store.book_is_globally_deleted(ch))
                 .count();
-            let downloaded_books = store
-                .state()
-                .books
-                .values()
-                .filter(|b| b.has_file && !b.hidden_locally)
+            let downloaded_books = all_books
+                .iter()
+                .filter(|ch| {
+                    let lb = store.local_book(ch);
+                    lb.has_file && !lb.hidden_locally && !store.book_is_globally_deleted(ch)
+                })
                 .count();
-            let themes_count = store
-                .state()
-                .themes
-                .values()
-                .filter(|t| !t.deleted)
-                .count();
-            let fonts_count = store
-                .state()
-                .fonts
-                .values()
-                .filter(|f| !f.deleted)
-                .count();
+            let themes_count = store.active_themes_count();
+            let fonts_count = store.active_fonts_count();
 
             println!("Data dir:    {}", store.data_dir().display());
             println!("Device name: {}", store.device_name());
             println!("Endpoint ID: {endpoint_id}");
             println!("Peers:       {} ({} removed)", active_peers.len(), removed_peers);
-            for p in active_peers {
-                println!("  - {} ({})", p.name, p.device_id);
+            for pid in &active_peers {
+                println!("  - {} ({pid})", store.device_name_for(pid));
             }
             println!("Books:       {downloaded_books}/{total_books} downloaded");
             println!("Themes:      {themes_count}  Fonts: {fonts_count}");
