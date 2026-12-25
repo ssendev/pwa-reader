@@ -109,16 +109,19 @@ async fn main() -> Result<()> {
                 .count();
             let themes_count = store.active_themes_count();
             let fonts_count = store.active_fonts_count();
+            let gc = store.gc_state();
+            let tombstones = store.tombstone_count();
 
             println!("Data dir:    {}", store.data_dir().display());
             println!("Device name: {}", store.device_name());
             println!("Endpoint ID: {endpoint_id}");
+            println!("Group/Gen:   {} (gen {})", if gc.group_id.is_empty() { "unassigned" } else { &gc.group_id }, gc.generation);
             println!("Peers:       {} ({} removed)", active_peers.len(), removed_peers);
             for pid in &active_peers {
                 println!("  - {} ({pid})", store.device_name_for(pid));
             }
             println!("Books:       {downloaded_books}/{total_books} downloaded");
-            println!("Themes:      {themes_count}  Fonts: {fonts_count}");
+            println!("Themes:      {themes_count}  Fonts: {fonts_count}  Tombstones: {tombstones}");
             Ok(())
         }
         Commands::Run {

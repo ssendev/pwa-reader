@@ -1,10 +1,11 @@
 /**
- * Sync Protocol v9 — Unified LWW-KV CRDT data model, HLC clock, canonical JSON,
- * deterministic 64-bucket Merkle hashing, key codecs, and local position
+ * Sync Protocol v10 — Unified LWW-KV CRDT data model, monotonic HLC clock,
+ * canonical JSON, deterministic 64-bucket Merkle hashing, key codecs,
+ * out-of-band causal stability GC + generation rollover, and local position
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 9
+export const PROTOCOL_VERSION = 10
 export const NUM_BUCKETS = 64
 export const MAX_POSITION_HISTORY = 10
 
@@ -119,6 +120,30 @@ export function hlcTick(prevHlc, nodeId, now = Date.now()) {
         return { wall: Math.floor(now), counter: 0, node: nodeId || '' }
     }
     return { wall: Math.floor(prevWall), counter: (prevHlc?.counter || 0) + 1, node: nodeId || '' }
+}
+
+export function hlcIsZero(h) {
+    return !h || ((h.wall || 0) === 0 && (h.counter || 0) === 0 && !(h.node || ''))
+}
+
+export function hlcMax(a, b) {
+    const na = normalizeHlc(a)
+    const nb = normalizeHlc(b)
+    return hlcCompare(na, nb) >= 0 ? na : nb
+}
+
+export function hlcMin(a, b) {
+    const na = normalizeHlc(a)
+    const nb = normalizeHlc(b)
+    return hlcCompare(na, nb) <= 0 ? na : nb
+}
+
+/**
+ * Tick a strictly monotonic per-node HLC above both `lastLocalHlc` and `keyHlc`.
+ */
+export function hlcTickMonotonic(lastLocalHlc, keyHlc, nodeId, now = Date.now()) {
+    const base = hlcMax(lastLocalHlc, keyHlc)
+    return hlcTick(hlcIsZero(base) ? null : base, nodeId, now)
 }
 
 /**
@@ -344,6 +369,342 @@ export function isBookGloballyDeleted(book) {
 export function deleteProposalKey(deleteState) {
     if (!deleteState?.proposedAt) return ''
     return `${deleteState.proposedBy || ''}:${deleteState.proposedAt}`
+}
+
+// -----------------------------------------------------------------------------
+// Out-of-Band Causal Stability GC & Generation Rollover (Protocol v10)
+// -----------------------------------------------------------------------------
+
+export async function deriveInitialGroupId(activeDeviceIds = []) {
+    const sorted = [...new Set((activeDeviceIds || []).filter(Boolean))].sort(cmpStr)
+    if (!sorted.length) return ''
+    return shortHash(`group-v10:${sorted[0]}`)
+}
+
+export function genCompare(a, b) {
+    const ag = Number.isFinite(a?.gen) ? Math.floor(a.gen) : 0
+    const bg = Number.isFinite(b?.gen) ? Math.floor(b.gen) : 0
+    if (ag !== bg) return ag - bg
+    return cmpStr(a?.genId || '', b?.genId || '')
+}
+
+export function normalizeHlcMap(raw) {
+    const out = {}
+    if (!raw || typeof raw !== 'object') return out
+    for (const [k, v] of Object.entries(raw)) {
+        if (!k) continue
+        const n = normalizeHlc(v)
+        if (!hlcIsZero(n)) out[k] = n
+    }
+    return out
+}
+
+export function normalizeGcState(raw) {
+    const groupId = typeof raw?.groupId === 'string' ? raw.groupId.trim() : ''
+    const gen = Number.isFinite(raw?.gen) && raw.gen >= 1 ? Math.floor(raw.gen) : 1
+    const genId = typeof raw?.genId === 'string' ? raw.genId : ''
+    const seenMatrix = {}
+    if (raw?.seenMatrix && typeof raw.seenMatrix === 'object') {
+        for (const [devId, vec] of Object.entries(raw.seenMatrix)) {
+            if (!devId) continue
+            const normVec = normalizeHlcMap(vec)
+            if (Object.keys(normVec).length > 0) seenMatrix[devId] = normVec
+        }
+    }
+    const gcFloor = normalizeHlcMap(raw?.gcFloor)
+    return { groupId, gen, genId, seenMatrix, gcFloor }
+}
+
+export function mergeGcStateSameGen(localRaw, remoteRaw, selfDeviceId = '') {
+    const local = normalizeGcState(localRaw)
+    const remote = normalizeGcState(remoteRaw)
+    if (!local.groupId || local.groupId !== remote.groupId || genCompare(local, remote) !== 0) {
+        return { state: local, changed: false }
+    }
+    let changed = false
+    const gcFloor = { ...local.gcFloor }
+    for (const [origin, rHlc] of Object.entries(remote.gcFloor)) {
+        const prev = gcFloor[origin]
+        if (!prev || hlcCompare(rHlc, prev) > 0) {
+            gcFloor[origin] = rHlc
+            changed = true
+        }
+    }
+    const seenMatrix = {}
+    for (const [devId, vec] of Object.entries(local.seenMatrix)) {
+        seenMatrix[devId] = { ...vec }
+    }
+    for (const [devId, rVec] of Object.entries(remote.seenMatrix)) {
+        if (devId === selfDeviceId) continue
+        const target = seenMatrix[devId] ? { ...seenMatrix[devId] } : {}
+        let devChanged = false
+        for (const [origin, rHlc] of Object.entries(rVec)) {
+            const prev = target[origin]
+            if (!prev || hlcCompare(rHlc, prev) > 0) {
+                target[origin] = rHlc
+                devChanged = true
+            }
+        }
+        if (devChanged) {
+            seenMatrix[devId] = target
+            changed = true
+        }
+    }
+    return {
+        state: { ...local, seenMatrix, gcFloor },
+        changed,
+    }
+}
+
+/**
+ * Record that `selfDeviceId` authored `hlc` locally.
+ */
+export function recordSelfLocalWrite(gcStateRaw, selfDeviceId, hlc) {
+    const state = normalizeGcState(gcStateRaw)
+    const norm = normalizeHlc(hlc)
+    if (!selfDeviceId || !norm.node || hlcIsZero(norm)) {
+        return { state, changed: false }
+    }
+    const prevRow = state.seenMatrix[selfDeviceId] || {}
+    const prev = prevRow[norm.node]
+    if (prev && hlcCompare(norm, prev) <= 0) {
+        return { state, changed: false }
+    }
+    return {
+        state: {
+            ...state,
+            seenMatrix: {
+                ...state.seenMatrix,
+                [selfDeviceId]: { ...prevRow, [norm.node]: norm },
+            },
+        },
+        changed: true,
+    }
+}
+
+/**
+ * Advance `selfDeviceId`'s seen vector after full Merkle data convergence
+ * (`localRootHash === remoteRootHash`) at the same `(groupId, gen, genId)`.
+ */
+export function advanceSelfSeenFromPeer(gcStateRaw, selfDeviceId, peerId, remoteGcRaw) {
+    const state = normalizeGcState(gcStateRaw)
+    const remote = normalizeGcState(remoteGcRaw)
+    if (!selfDeviceId || !peerId || !state.groupId || state.groupId !== remote.groupId || genCompare(state, remote) !== 0) {
+        return { state, changed: false }
+    }
+    const peerRow = remote.seenMatrix[peerId]
+    if (!peerRow) return { state, changed: false }
+
+    let changed = false
+    const selfRow = { ...(state.seenMatrix[selfDeviceId] || {}) }
+    for (const [origin, rHlc] of Object.entries(peerRow)) {
+        const prev = selfRow[origin]
+        if (!prev || hlcCompare(rHlc, prev) > 0) {
+            selfRow[origin] = rHlc
+            changed = true
+        }
+    }
+    if (!changed) return { state, changed: false }
+    return {
+        state: {
+            ...state,
+            seenMatrix: {
+                ...state.seenMatrix,
+                [selfDeviceId]: selfRow,
+            },
+        },
+        changed: true,
+    }
+}
+
+export function computeStableVector(gcStateRaw, activeDeviceIds = []) {
+    const state = normalizeGcState(gcStateRaw)
+    const active = [...new Set((activeDeviceIds || []).filter(Boolean))]
+    if (!active.length) return {}
+    const firstRow = state.seenMatrix[active[0]]
+    if (!firstRow) return {}
+
+    const stable = {}
+    for (const [origin, firstHlc] of Object.entries(firstRow)) {
+        let minHlc = firstHlc
+        let allHave = true
+        for (let i = 1; i < active.length; i++) {
+            const h = state.seenMatrix[active[i]]?.[origin]
+            if (!h || hlcIsZero(h)) {
+                allHave = false
+                break
+            }
+            if (hlcCompare(h, minHlc) < 0) minHlc = h
+        }
+        if (allHave && !hlcIsZero(minHlc)) {
+            stable[origin] = minHlc
+        }
+    }
+    return stable
+}
+
+export function advanceGcFloor(gcStateRaw, activeDeviceIds = []) {
+    const state = normalizeGcState(gcStateRaw)
+    const stable = computeStableVector(state, activeDeviceIds)
+    let changed = false
+    const gcFloor = { ...state.gcFloor }
+    for (const [origin, sHlc] of Object.entries(stable)) {
+        const prev = gcFloor[origin]
+        if (!prev || hlcCompare(sHlc, prev) > 0) {
+            gcFloor[origin] = sHlc
+            changed = true
+        }
+    }
+    return {
+        state: changed ? { ...state, gcFloor } : state,
+        stable,
+        changed,
+    }
+}
+
+export function computeCompactedFloor(gcStateRaw, deviceId) {
+    const state = normalizeGcState(gcStateRaw)
+    const seenRow = state.seenMatrix[deviceId]
+    if (!seenRow) return {}
+    const out = {}
+    for (const [origin, floorHlc] of Object.entries(state.gcFloor)) {
+        const seenHlc = seenRow[origin]
+        if (seenHlc && !hlcIsZero(seenHlc)) {
+            out[origin] = hlcMin(floorHlc, seenHlc)
+        }
+    }
+    return out
+}
+
+export function isHlcAtOrBelowFloor(hlc, floorMap) {
+    const origin = hlc?.node || ''
+    if (!origin || !floorMap) return false
+    const floor = floorMap[origin]
+    if (!floor || hlcIsZero(floor)) return false
+    return hlcCompare(hlc, floor) <= 0
+}
+
+export function isPurgeableTombstone(rec) {
+    if (!rec?.key || !rec?.value) return false
+    const p = parseSyncKey(rec.key)
+    if (!p) return false
+    if (p.kind === 'bookmark' || p.kind === 'theme' || p.kind === 'font') {
+        return Boolean(rec.value.deleted)
+    }
+    if (p.kind === 'book' && p.field === 'delete') {
+        return Boolean(rec.value.purged)
+    }
+    return false
+}
+
+export function bookContentHashFromKey(key) {
+    const p = parseSyncKey(key)
+    if (!p) return null
+    if (p.kind === 'book' || p.kind === 'bookDelAck' || p.kind === 'position' || p.kind === 'bookmark') {
+        return p.contentHash
+    }
+    return null
+}
+
+export function isBookAuxiliaryKey(key, contentHash) {
+    const p = parseSyncKey(key)
+    if (!p) return false
+    if (p.kind === 'book') {
+        return p.contentHash === contentHash && p.field !== 'delete'
+    }
+    if (p.kind === 'bookDelAck' || p.kind === 'position' || p.kind === 'bookmark') {
+        return p.contentHash === contentHash
+    }
+    return false
+}
+
+export function isBlockedByPurgedBook(rec, purgedDeleteRec) {
+    if (!rec?.key || !purgedDeleteRec?.value?.purged) return false
+    const delParsed = parseSyncKey(purgedDeleteRec.key)
+    if (!delParsed || delParsed.kind !== 'book' || delParsed.field !== 'delete') return false
+    if (!isBookAuxiliaryKey(rec.key, delParsed.contentHash)) return false
+    return hlcCompare(rec.hlc, purgedDeleteRec.hlc) <= 0
+}
+
+/**
+ * Step 1 of 2-step book purge: identify globally deleted books whose delete
+ * record and active devices' delack records are all causally stable.
+ */
+export function findBooksReadyForPurgeStep1(records = [], activeDeviceIds = [], stableVector = {}) {
+    const active = [...new Set((activeDeviceIds || []).filter(Boolean))]
+    if (!active.length) return []
+
+    const byKey = new Map()
+    for (const r of records) {
+        if (r?.key) byKey.set(r.key, r)
+    }
+
+    const ready = []
+    for (const rec of byKey.values()) {
+        const p = parseSyncKey(rec.key)
+        if (!p || p.kind !== 'book' || p.field !== 'delete') continue
+        const val = rec.value || {}
+        if (val.purged) continue
+        const proposedAt = Number(val.proposedAt) || 0
+        const cancelledAt = Number(val.cancelledAt) || 0
+        if (proposedAt <= 0 || proposedAt <= cancelledAt) continue
+        if (!isHlcAtOrBelowFloor(rec.hlc, stableVector)) continue
+
+        const proposedBy = val.proposedBy || ''
+        const pKey = `${proposedBy}:${proposedAt}`
+        let allAckedStable = true
+        for (const devId of active) {
+            const ackRec = byKey.get(Keys.bookDelAck(p.contentHash, devId))
+            const ackOk = Boolean(
+                ackRec?.value?.acked
+                && ackRec.value.proposalKey === pKey
+                && isHlcAtOrBelowFloor(ackRec.hlc, stableVector),
+            )
+            if (!ackOk && devId !== proposedBy) {
+                allAckedStable = false
+                break
+            }
+        }
+        if (allAckedStable) {
+            ready.push({ contentHash: p.contentHash, deleteRecord: rec })
+        }
+    }
+    return ready
+}
+
+/**
+ * Compute all record keys that can be deleted right now under `gcFloor`:
+ * 1. Auxiliary keys of any book whose `book:<ch>:delete` has `purged: true`
+ *    (with auxiliary `hlc <= deleteRec.hlc`).
+ * 2. Any single-key purgeable tombstone (`deleted: true` or `purged: true`)
+ *    whose `hlc <= gcFloor[hlc.node]`.
+ */
+export function computeCompactionDeletes(records = [], gcFloor = {}) {
+    const purgedBooks = new Map()
+    for (const r of records) {
+        if (!r?.key) continue
+        const p = parseSyncKey(r.key)
+        if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
+            purgedBooks.set(p.contentHash, r)
+        }
+    }
+
+    const toDelete = []
+    for (const r of records) {
+        if (!r?.key) continue
+        const ch = bookContentHashFromKey(r.key)
+        if (ch && purgedBooks.has(ch)) {
+            const delRec = purgedBooks.get(ch)
+            if (isBookAuxiliaryKey(r.key, ch) && hlcCompare(r.hlc, delRec.hlc) <= 0) {
+                toDelete.push(r.key)
+                continue
+            }
+        }
+        if (isPurgeableTombstone(r) && isHlcAtOrBelowFloor(r.hlc, gcFloor)) {
+            toDelete.push(r.key)
+        }
+    }
+    return toDelete
 }
 
 export function normalizeThemeValue(t) {

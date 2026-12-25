@@ -9,10 +9,15 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::model::{
-    Hlc, ParsedKey, SyncRecord, SyncStateHashes, compute_sync_state_hashes, hlc_tick,
-    key_book_completed, key_book_cover, key_book_delack, key_book_delete, key_book_meta,
-    key_bookmark, key_dev_member, key_dev_profile, key_dev_relay, key_font, key_group_config,
-    key_position, key_settings, key_theme, merge_sync_record, now_ms, parse_sync_key,
+    GcState, Hlc, HlcMap, ParsedKey, SyncRecord, SyncStateHashes, advance_gc_floor,
+    book_content_hash_from_key, compute_compacted_floor, compute_compaction_deletes,
+    compute_sync_state_hashes, derive_initial_group_id, find_books_ready_for_purge_step1,
+    hlc_is_zero, hlc_max, hlc_tick_monotonic, is_blocked_by_purged_book,
+    is_hlc_at_or_below_floor, is_purgeable_tombstone, key_book_completed, key_book_cover,
+    key_book_delack, key_book_delete, key_book_meta, key_bookmark, key_dev_member,
+    key_dev_profile, key_dev_relay, key_font, key_group_config, key_position, key_settings,
+    key_theme, merge_sync_record, normalize_gc_state, now_ms, parse_sync_key,
+    record_self_local_write,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = 3;
@@ -38,6 +43,8 @@ pub struct Store {
     conn: Connection,
     device_name: String,
     next_seq: u64,
+    gc_state: GcState,
+    last_local_hlc: Hlc,
     records: HashMap<String, (u64, SyncRecord)>,
     local_books: HashMap<String, LocalBookState>,
     peer_meta: HashMap<String, PeerMeta>,
@@ -139,6 +146,8 @@ impl Store {
         let mut device_name = String::new();
         let mut next_seq: u64 = 0;
         let mut legacy_group_config: Option<Value> = None;
+        let mut gc_state = GcState::default();
+        let mut last_local_hlc = Hlc::default();
 
         {
             let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
@@ -150,6 +159,16 @@ impl Store {
                     "device_name" => device_name = v,
                     "next_seq" => next_seq = v.parse().unwrap_or(0),
                     "group_config" => legacy_group_config = serde_json::from_str(&v).ok(),
+                    "gc_state" => {
+                        if let Ok(parsed) = serde_json::from_str::<GcState>(&v) {
+                            gc_state = normalize_gc_state(&parsed);
+                        }
+                    }
+                    "last_local_hlc" => {
+                        if let Ok(parsed) = serde_json::from_str::<Hlc>(&v) {
+                            last_local_hlc = parsed;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -177,6 +196,8 @@ impl Store {
             conn,
             device_name,
             next_seq,
+            gc_state,
+            last_local_hlc,
             records: HashMap::new(),
             local_books: HashMap::new(),
             peer_meta: HashMap::new(),
@@ -614,6 +635,8 @@ impl Store {
     }
 
     fn persist_meta(&self) -> Result<()> {
+        let gc_json = serde_json::to_string(&self.gc_state)?;
+        let hlc_json = serde_json::to_string(&self.last_local_hlc)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
@@ -626,6 +649,14 @@ impl Store {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_seq', ?1)",
             params![self.next_seq.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_state', ?1)",
+            params![gc_json],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_local_hlc', ?1)",
+            params![hlc_json],
         )?;
         tx.commit()?;
         Ok(())
@@ -704,6 +735,95 @@ impl Store {
         self.next_seq
     }
 
+    pub fn gc_state(&self) -> &GcState {
+        &self.gc_state
+    }
+
+    pub fn gc_state_mut(&mut self) -> &mut GcState {
+        &mut self.gc_state
+    }
+
+    pub fn persist_gc_state(&self) -> Result<()> {
+        let gc_json = serde_json::to_string(&self.gc_state)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_state', ?1)",
+            params![gc_json],
+        )?;
+        Ok(())
+    }
+
+    /// Ensure `gc_state.group_id` is initialized if active peers exist (deterministic
+    /// v9 -> v10 migration) and seed `seen_matrix[self_id]` with any records authored by `self_id`.
+    pub fn ensure_gc_state_initialized(&mut self, self_id: &str) -> Result<()> {
+        let mut changed = false;
+        if self.gc_state.group_id.is_empty() {
+            let active = self.active_device_ids();
+            if active.len() > 1 {
+                let derived = derive_initial_group_id(&active);
+                if !derived.is_empty() {
+                    self.gc_state.group_id = derived;
+                    self.gc_state.generation = 1;
+                    self.gc_state.gen_id.clear();
+                    changed = true;
+                }
+            }
+        }
+        // Ensure last_local_hlc and seen_matrix[self_id] cover all locally authored records
+        let mut max_self_hlc = self.last_local_hlc.clone();
+        for (_, rec) in self.records.values() {
+            if rec.hlc.node == self_id {
+                max_self_hlc = hlc_max(Some(&max_self_hlc), Some(&rec.hlc));
+            }
+            if !rec.hlc.node.is_empty() && !hlc_is_zero(&rec.hlc) {
+                if record_self_local_write(&mut self.gc_state, self_id, &rec.hlc) {
+                    changed = true;
+                }
+            }
+        }
+        if max_self_hlc != self.last_local_hlc {
+            self.last_local_hlc = max_self_hlc;
+            changed = true;
+        }
+        if changed {
+            self.persist_meta()?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_group_id_for_pairing(&mut self) -> Result<String> {
+        if self.gc_state.group_id.is_empty() {
+            let mut buf = [0u8; 16];
+            rand::rng().fill_bytes(&mut buf);
+            let mut hex = String::with_capacity(32);
+            for b in buf {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            self.gc_state.group_id = hex;
+            self.gc_state.generation = 1;
+            self.gc_state.gen_id.clear();
+            self.persist_gc_state()?;
+        }
+        Ok(self.gc_state.group_id.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn adopt_group_gen(&mut self, group_id: String, generation: u64, gen_id: String) -> Result<()> {
+        if group_id.is_empty() {
+            return Ok(());
+        }
+        if self.gc_state.group_id != group_id
+            || self.gc_state.generation != generation.max(1)
+            || self.gc_state.gen_id != gen_id
+        {
+            self.gc_state.group_id = group_id;
+            self.gc_state.generation = generation.max(1);
+            self.gc_state.gen_id = gen_id;
+            self.persist_gc_state()?;
+        }
+        Ok(())
+    }
+
     pub fn get_record(&self, key: &str) -> Option<&SyncRecord> {
         self.records.get(key).map(|(_, r)| r)
     }
@@ -736,6 +856,16 @@ impl Store {
     /// Merge a batch of incoming/local SyncRecords transactionally into SQLite,
     /// returning the list of winning records that actually changed state.
     pub fn merge_records_batch(&mut self, incoming: &[SyncRecord]) -> Result<Vec<SyncRecord>> {
+        self.merge_records_batch_guarded(incoming, None)
+    }
+
+    /// Same as `merge_records_batch`, with optional `compacted_floor` anti-resurrection
+    /// guard and purged-book auxiliary guard.
+    pub fn merge_records_batch_guarded(
+        &mut self,
+        incoming: &[SyncRecord],
+        compacted_floor: Option<&HlcMap>,
+    ) -> Result<Vec<SyncRecord>> {
         if incoming.is_empty() {
             return Ok(Vec::new());
         }
@@ -753,6 +883,40 @@ impl Store {
             }
         }
 
+        // Collect purged book delete records (combining local + incoming batch)
+        let mut purged_deletes: HashMap<String, SyncRecord> = HashMap::new();
+        for (_, rec) in self.records.values() {
+            if let Some(ParsedKey::Book {
+                content_hash,
+                field: "delete",
+            }) = parse_sync_key(&rec.key)
+            {
+                if rec.value.get("purged").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    purged_deletes.insert(content_hash.to_string(), rec.clone());
+                }
+            }
+        }
+        for rec in dedup.values() {
+            if let Some(ParsedKey::Book {
+                content_hash,
+                field: "delete",
+            }) = parse_sync_key(&rec.key)
+            {
+                let local = self.records.get(&rec.key).map(|(_, r)| r);
+                let (winner, _) = merge_sync_record(local, rec);
+                if winner
+                    .value
+                    .get("purged")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
+                    purged_deletes.insert(content_hash.to_string(), winner);
+                } else {
+                    purged_deletes.remove(content_hash);
+                }
+            }
+        }
+
         let mut changed_records = Vec::new();
         let tx = self.conn.transaction()?;
         {
@@ -761,6 +925,23 @@ impl Store {
             )?;
             for (_, candidate) in dedup {
                 let local = self.records.get(&candidate.key).map(|(_, r)| r);
+                // Anti-resurrection guard: ignore absent keys at or below compacted_floor
+                if local.is_none() {
+                    if let Some(floor) = compacted_floor {
+                        if is_hlc_at_or_below_floor(&candidate.hlc, floor) {
+                            continue;
+                        }
+                    }
+                }
+                // Purged-book auxiliary guard
+                if let Some(ch) = book_content_hash_from_key(&candidate.key) {
+                    if let Some(del_rec) = purged_deletes.get(ch) {
+                        if is_blocked_by_purged_book(&candidate, del_rec) {
+                            continue;
+                        }
+                    }
+                }
+
                 let (merged, changed) = merge_sync_record(local, &candidate);
                 if changed {
                     self.next_seq += 1;
@@ -784,7 +965,85 @@ impl Store {
         Ok(changed_records)
     }
 
-    /// Tick a local key's HLC and write it transactionally.
+    pub fn delete_records_batch(&mut self, keys: &[String]) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM sync_records WHERE key = ?1")?;
+            for k in keys {
+                if self.records.remove(k).is_some() {
+                    stmt.execute(params![k])?;
+                    deleted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Replace the entire `sync_records` store atomically (used during generation
+    /// snapshot catch-up on a headless gateway).
+    pub fn replace_all_records(
+        &mut self,
+        incoming: &[SyncRecord],
+        new_gc: GcState,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM sync_records", [])?;
+        self.records.clear();
+        self.next_seq = 0;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sync_records (key, seq, hlc, value) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for rec in incoming {
+                if rec.key.is_empty() {
+                    continue;
+                }
+                self.next_seq += 1;
+                let seq = self.next_seq;
+                let hlc_json = serde_json::to_string(&rec.hlc)?;
+                let val_json = serde_json::to_string(&rec.value)?;
+                stmt.execute(params![rec.key, seq as i64, hlc_json, val_json])?;
+                self.records.insert(rec.key.clone(), (seq, rec.clone()));
+            }
+        }
+        self.gc_state = normalize_gc_state(&new_gc);
+        let gc_json = serde_json::to_string(&self.gc_state)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_seq', ?1)",
+            params![self.next_seq.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_state', ?1)",
+            params![gc_json],
+        )?;
+        tx.commit()?;
+
+        // Clean up local_books and on-disk book files no longer in the snapshot
+        let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
+        let stale_books: Vec<String> = self
+            .local_books
+            .keys()
+            .filter(|ch| !live_books.contains(*ch))
+            .cloned()
+            .collect();
+        for ch in &stale_books {
+            let _ = self.delete_book_file(ch);
+            self.local_books.remove(ch);
+            let _ = self
+                .conn
+                .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+        }
+        let _ = self.gc_unreferenced_blobs();
+        Ok(stale_books)
+    }
+
+    /// Tick a local key's monotonic HLC and write it transactionally.
     pub fn put_local_record(
         &mut self,
         key: String,
@@ -792,10 +1051,171 @@ impl Store {
         value: Value,
     ) -> Result<Option<SyncRecord>> {
         let prev_hlc = self.get_record(&key).map(|r| &r.hlc);
-        let hlc = hlc_tick(prev_hlc, node_id, now_ms());
-        let rec = SyncRecord { key, hlc, value };
+        let hlc = hlc_tick_monotonic(Some(&self.last_local_hlc), prev_hlc, node_id, now_ms());
+        let rec = SyncRecord {
+            key,
+            hlc: hlc.clone(),
+            value,
+        };
         let changed = self.merge_records_batch(&[rec])?;
-        Ok(changed.into_iter().next())
+        if let Some(written) = changed.into_iter().next() {
+            self.last_local_hlc = hlc_max(Some(&self.last_local_hlc), Some(&written.hlc));
+            record_self_local_write(&mut self.gc_state, node_id, &written.hlc);
+            self.persist_meta()?;
+            return Ok(Some(written));
+        }
+        Ok(None)
+    }
+
+    /// Run causal-stability compaction:
+    /// 1. Advance `gc_floor` from `seen_matrix` across all active devices.
+    /// 2. Step-1 book purge: mark fully-acked stable deleted books as `{ purged: true }`.
+    /// 3. Delete purged books' auxiliary keys and all stable single-key tombstones.
+    /// 4. Clean up orphaned `local_books` rows and unreferenced cover/font blobs.
+    /// Returns `(step1_records_written, keys_deleted)`.
+    pub fn run_compaction(&mut self, self_id: &str) -> Result<(Vec<SyncRecord>, usize)> {
+        let active = self.active_device_ids();
+        let (stable, floor_changed) = advance_gc_floor(&mut self.gc_state, &active);
+
+        // Step 1: mark eligible deleted books as `{ purged: true }`
+        let ready_books: Vec<(String, Value)> = {
+            find_books_ready_for_purge_step1(self.all_records(), &active, &stable)
+                .into_iter()
+                .map(|(ch, del_rec)| {
+                    let mut val = del_rec.value.clone();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("purged".to_string(), json!(true));
+                    }
+                    (ch, val)
+                })
+                .collect()
+        };
+
+        let mut step1_written = Vec::new();
+        for (ch, val) in ready_books {
+            if let Some(rec) = self.put_local_record(key_book_delete(&ch), self_id, val)? {
+                step1_written.push(rec);
+            }
+        }
+
+        // Step 2: compute & delete all purgeable keys
+        let to_delete = compute_compaction_deletes(self.all_records(), &self.gc_state.gc_floor);
+        let deleted_count = self.delete_records_batch(&to_delete)?;
+
+        if deleted_count > 0 || floor_changed {
+            // Remove local_books rows for books that no longer have any meta/delete record
+            let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
+            let orphan_books: Vec<String> = self
+                .local_books
+                .keys()
+                .filter(|ch| !live_books.contains(*ch))
+                .cloned()
+                .collect();
+            for ch in orphan_books {
+                let _ = self.delete_book_file(&ch);
+                self.local_books.remove(&ch);
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+            }
+            self.persist_gc_state()?;
+            let _ = self.gc_unreferenced_blobs();
+        }
+
+        Ok((step1_written, deleted_count))
+    }
+
+    pub fn compacted_floor_for(&self, device_id: &str) -> HlcMap {
+        compute_compacted_floor(&self.gc_state, device_id)
+    }
+
+    pub fn active_device_ids(&self) -> Vec<String> {
+        self.all_device_ids()
+            .into_iter()
+            .filter(|id| self.is_device_active(id))
+            .collect()
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.all_records()
+            .filter(|r| {
+                is_purgeable_tombstone(r)
+                    || matches!(
+                        parse_sync_key(&r.key),
+                        Some(ParsedKey::Book {
+                            field: "delete",
+                            ..
+                        }) if r
+                            .value
+                            .get("proposedAt")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0)
+                            > r.value
+                                .get("cancelledAt")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0)
+                    )
+                    || matches!(
+                        parse_sync_key(&r.key),
+                        Some(ParsedKey::Device {
+                            field: "member",
+                            ..
+                        }) if !r
+                            .value
+                            .get("active")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false)
+                    )
+            })
+            .count()
+    }
+
+    /// Garbage-collect on-disk covers and fonts that are no longer referenced by any record.
+    pub fn gc_unreferenced_blobs(&mut self) -> Result<(usize, usize)> {
+        let mut live_covers: HashSet<String> = HashSet::new();
+        for ch in self.all_book_hashes() {
+            if let Some(cov) = self.book_cover_hash(&ch) {
+                live_covers.insert(cov);
+            }
+        }
+        let live_fonts: HashSet<String> = self.active_font_blob_hashes().into_iter().collect();
+
+        let mut removed_covers = 0usize;
+        if let Ok(entries) = std::fs::read_dir(self.data_dir.join("covers")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !live_covers.contains(&name) && entry.path().is_file() {
+                    if std::fs::remove_file(entry.path()).is_ok() {
+                        removed_covers += 1;
+                    }
+                }
+            }
+        }
+        let stale_mimes: Vec<String> = self
+            .cover_mimes
+            .keys()
+            .filter(|h| !live_covers.contains(*h))
+            .cloned()
+            .collect();
+        for h in stale_mimes {
+            self.cover_mimes.remove(&h);
+            let _ = self
+                .conn
+                .execute("DELETE FROM cover_blobs WHERE cover_hash = ?1", params![h]);
+        }
+
+        let mut removed_fonts = 0usize;
+        if let Ok(entries) = std::fs::read_dir(self.data_dir.join("fonts")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !live_fonts.contains(&name) && entry.path().is_file() {
+                    if std::fs::remove_file(entry.path()).is_ok() {
+                        removed_fonts += 1;
+                    }
+                }
+            }
+        }
+        Ok((removed_covers, removed_fonts))
     }
 
     // -------------------------------------------------------------------------
@@ -1274,6 +1694,121 @@ mod tests {
         assert!(store.book_is_globally_deleted("deadbeef"));
         assert!(store.book_has_delack("deadbeef", "devA", "devA:3000"));
         assert!(store.local_book("deadbeef").hidden_locally);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_purges_tombstones_two_step_book_and_gc_blobs() {
+        let dir = temp_dir("compaction");
+        let mut store = Store::open(dir.clone(), Some("GW".into())).unwrap();
+
+        store
+            .put_local_record(key_dev_member("gw"), "gw", json!({ "active": true }))
+            .unwrap();
+        store
+            .put_local_record(key_dev_member("devA"), "gw", json!({ "active": true }))
+            .unwrap();
+        store.ensure_gc_state_initialized("gw").unwrap();
+        assert!(!store.gc_state().group_id.is_empty());
+
+        // Write a live cover + an orphaned cover + an orphaned font file
+        store.write_cover_file("aaaa", b"livecover").unwrap();
+        store.write_cover_file("bbbb", b"orphancover").unwrap();
+        store.write_font_file("cccc", b"orphanfont").unwrap();
+
+        store
+            .put_local_record(
+                key_book_meta("book1"),
+                "gw",
+                json!({ "title": "Live", "author": "", "fileName": "a.epub", "fileSize": 10, "mimeType": "", "addedAt": 100 }),
+            )
+            .unwrap();
+        store
+            .put_local_record(key_book_cover("book1"), "gw", json!({ "coverHash": "aaaa" }))
+            .unwrap();
+
+        // Deleted bookmark + deleted book2 with acks
+        let bm_rec = store
+            .put_local_record(
+                key_bookmark("book1", "cfi1"),
+                "gw",
+                json!({ "label": "", "chapter": "", "fraction": 0.1, "createdAt": 100, "deleted": true }),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .put_local_record(
+                key_book_meta("book2"),
+                "gw",
+                json!({ "title": "Gone", "author": "", "fileName": "b.epub", "fileSize": 10, "mimeType": "", "addedAt": 100 }),
+            )
+            .unwrap();
+        let del_rec = store
+            .put_local_record(
+                key_book_delete("book2"),
+                "gw",
+                json!({ "proposedBy": "gw", "proposedAt": 200, "cancelledAt": 0 }),
+            )
+            .unwrap()
+            .unwrap();
+        let ack_a = SyncRecord {
+            key: key_book_delack("book2", "devA"),
+            hlc: Hlc {
+                wall: 201,
+                counter: 0,
+                node: "devA".into(),
+            },
+            value: json!({ "proposalKey": "gw:200", "acked": true }),
+        };
+        store.merge_records_batch(&[ack_a.clone()]).unwrap();
+        // Record gw has seen ack_a and devA has seen gw's writes
+        record_self_local_write(store.gc_state_mut(), "gw", &ack_a.hlc);
+        {
+            let row = store
+                .gc_state_mut()
+                .seen_matrix
+                .entry("devA".into())
+                .or_default();
+            row.insert("gw".into(), del_rec.hlc.clone());
+            row.insert("devA".into(), ack_a.hlc.clone());
+        }
+
+        // Round 1: bookmark is purged, book2 transitions to Step 1 (purged: true) & auxiliary keys drop
+        let (step1, deleted1) = store.run_compaction("gw").unwrap();
+        assert_eq!(step1.len(), 1);
+        assert!(deleted1 >= 2);
+        assert!(store.get_record(&key_bookmark("book1", "cfi1")).is_none());
+        assert!(store.get_record(&key_book_meta("book2")).is_none());
+        assert!(store.get_record(&key_book_delete("book2")).is_some());
+
+        // Anti-resurrection: re-inserting old bookmark <= compacted_floor must be ignored
+        let floor = store.compacted_floor_for("gw");
+        let stale_bm = SyncRecord {
+            key: key_bookmark("book1", "cfi1"),
+            hlc: bm_rec.hlc.clone(),
+            value: json!({ "label": "Resurrect?", "chapter": "", "fraction": 0.1, "createdAt": 100, "deleted": false }),
+        };
+        let resurrected = store
+            .merge_records_batch_guarded(&[stale_bm], Some(&floor))
+            .unwrap();
+        assert!(resurrected.is_empty());
+
+        // Round 2: devA observes step1's purged delete record -> Step 2 drops book2:delete too
+        store
+            .gc_state_mut()
+            .seen_matrix
+            .entry("devA".into())
+            .or_default()
+            .insert("gw".into(), step1[0].hlc.clone());
+        let (_step1b, deleted2) = store.run_compaction("gw").unwrap();
+        assert_eq!(deleted2, 1);
+        assert!(store.get_record(&key_book_delete("book2")).is_none());
+
+        // Orphaned blobs were GC'd while live cover remained
+        assert!(store.has_cover_on_disk("aaaa"));
+        assert!(!store.has_cover_on_disk("bbbb"));
+        assert!(!store.has_font_on_disk("cccc"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

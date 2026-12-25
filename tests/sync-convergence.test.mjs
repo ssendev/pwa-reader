@@ -7,16 +7,31 @@ import {
     cmpStr,
     canonicalJson,
     bucketForKey,
+    hlcCompare,
     hlcTick,
+    hlcTickMonotonic,
     mergeSyncRecord,
     recordCanonicalStr,
     computeSyncStateHashes,
     Keys,
     parseSyncKey,
+    deriveInitialGroupId,
+    genCompare,
+    normalizeGcState,
+    mergeGcStateSameGen,
+    recordSelfLocalWrite,
+    advanceSelfSeenFromPeer,
+    advanceGcFloor,
+    computeCompactedFloor,
+    isHlcAtOrBelowFloor,
+    isBlockedByPurgedBook,
+    bookContentHashFromKey,
+    findBooksReadyForPurgeStep1,
+    computeCompactionDeletes,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 9 and NUM_BUCKETS is 64', () => {
-    assert.equal(PROTOCOL_VERSION, 9)
+test('PROTOCOL_VERSION is 10 and NUM_BUCKETS is 64', () => {
+    assert.equal(PROTOCOL_VERSION, 10)
     assert.equal(NUM_BUCKETS, 64)
 })
 
@@ -181,7 +196,7 @@ test('64-bucket Merkle diff + chunked sync converges 4-node multi-gateway cluste
     assert.equal(await syncPair(clientB, gw2), 0)
 })
 
-test('JS and Rust compute identical v9 rootHash and bucket indices on rich fixture', async () => {
+test('JS and Rust compute identical v10 rootHash, buckets, and groupId on rich fixture', async () => {
     const records = [
         { key: Keys.devMember('devA'), hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { active: true } },
         { key: Keys.devProfile('devA'), hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { name: 'Reader A', color: '#2e7d32', isGateway: false } },
@@ -230,15 +245,239 @@ test('JS and Rust compute identical v9 rootHash and bucket indices on rich fixtu
     ]
 
     const jsHashes = await computeSyncStateHashes(records)
+    const jsDerivedGid = await deriveInitialGroupId(['devB', 'devA'])
     const out = execFileSync(
         'cargo',
         ['test', '--manifest-path', 'sync-gateway/Cargo.toml', 'rich_fixture_cross_language_parity_hash', '--', '--nocapture'],
         { encoding: 'utf8' },
     )
-    const match = out.match(/RICH_PARITY_V9 root=([0-9a-f]+) b0=([0-9a-f]*) b_cjk=(\d+) b_emoji=(\d+)/)
-    assert.ok(match, `Expected RICH_PARITY_V9 line in cargo test output, got:\n${out}`)
+    const match = out.match(/RICH_PARITY_V10 root=([0-9a-f]+) b0=([0-9a-f]*) b_cjk=(\d+) b_emoji=(\d+) gid=([0-9a-f]+)/)
+    assert.ok(match, `Expected RICH_PARITY_V10 line in cargo test output, got:\n${out}`)
     assert.equal(jsHashes.rootHash, match[1], 'rootHash mismatch between JS and Rust')
     assert.equal(jsHashes.bucketHashes[0], match[2], 'bucket 0 hash mismatch between JS and Rust')
     assert.equal(bucketForKey('bm:bookhash1:epubcfi(/6/4!/4/2[，])'), Number(match[3]), 'CJK bucket mismatch')
     assert.equal(bucketForKey('bm:bookhash1:epubcfi(/6/4!/4/2[😀])'), Number(match[4]), 'Emoji bucket mismatch')
+    assert.equal(jsDerivedGid, match[5], 'deriveInitialGroupId mismatch between JS and Rust')
+})
+
+test('hlcTickMonotonic stays strictly increasing under backward wall-clock skew', () => {
+    const h1 = hlcTickMonotonic(null, null, 'devA', 5000)
+    const h2 = hlcTickMonotonic(h1, null, 'devA', 4000)
+    const h3 = hlcTickMonotonic(h2, { wall: 4999, counter: 5, node: 'devB' }, 'devA', 3000)
+    assert.ok(hlcCompare(h2, h1) > 0)
+    assert.ok(hlcCompare(h3, h2) > 0)
+    assert.equal(h3.wall, 5000)
+    assert.equal(h3.counter, 2)
+})
+
+test('genCompare orders (gen, genId) deterministically for split-brain rollovers', () => {
+    assert.ok(genCompare({ gen: 1, genId: 'z' }, { gen: 2, genId: 'a' }) < 0)
+    assert.ok(genCompare({ gen: 2, genId: 'devA:100' }, { gen: 2, genId: 'devB:100' }) < 0)
+    assert.equal(genCompare({ gen: 2, genId: 'devA:100' }, { gen: 2, genId: 'devA:100' }), 0)
+})
+
+test('3-node cluster compacts single-key tombstones & 2-step books without resurrection', async () => {
+    const makePeer = (id, groupId) => ({
+        id,
+        records: new Map(),
+        lastLocalHlc: null,
+        gcState: normalizeGcState({ groupId, gen: 1, genId: '' }),
+    })
+
+    const writeLocal = (node, key, value, now) => {
+        const existing = node.records.get(key) || null
+        const hlc = hlcTickMonotonic(node.lastLocalHlc, existing?.hlc, node.id, now)
+        const { record, changed } = mergeSyncRecord(existing, { key, hlc, value })
+        if (changed && record) {
+            node.records.set(key, record)
+            node.lastLocalHlc = record.hlc
+            node.gcState = recordSelfLocalWrite(node.gcState, node.id, record.hlc).state
+        }
+        return record
+    }
+
+    const activeIdsOf = node => {
+        const out = []
+        for (const r of node.records.values()) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'device' && p.field === 'member' && r.value?.active) out.push(p.deviceId)
+        }
+        return out
+    }
+
+    const applyIncoming = (node, incoming) => {
+        const myFloor = computeCompactedFloor(node.gcState, node.id)
+        const purgedDeletes = new Map()
+        for (const r of node.records.values()) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
+                purgedDeletes.set(p.contentHash, r)
+            }
+        }
+        for (const rec of incoming) {
+            const p = parseSyncKey(rec.key)
+            if (p?.kind === 'book' && p.field === 'delete') {
+                const { record: winner } = mergeSyncRecord(node.records.get(rec.key) || null, rec)
+                if (winner?.value?.purged) purgedDeletes.set(p.contentHash, winner)
+                else purgedDeletes.delete(p.contentHash)
+            }
+        }
+        for (const rec of incoming) {
+            const local = node.records.get(rec.key) || null
+            if (!local && isHlcAtOrBelowFloor(rec.hlc, myFloor)) continue
+            const ch = bookContentHashFromKey(rec.key)
+            if (ch && purgedDeletes.has(ch) && isBlockedByPurgedBook(rec, purgedDeletes.get(ch))) continue
+            const { record, changed } = mergeSyncRecord(local, rec)
+            if (changed && record) node.records.set(record.key, record)
+        }
+    }
+
+    const runCompaction = (node, now) => {
+        const active = activeIdsOf(node)
+        const { state: nextGc, stable } = advanceGcFloor(node.gcState, active)
+        node.gcState = nextGc
+        for (const { contentHash, deleteRecord } of findBooksReadyForPurgeStep1([...node.records.values()], active, stable)) {
+            writeLocal(node, Keys.bookDelete(contentHash), { ...deleteRecord.value, purged: true }, now)
+        }
+        const toDel = computeCompactionDeletes([...node.records.values()], node.gcState.gcFloor)
+        for (const k of toDel) node.records.delete(k)
+        return toDel.length
+    }
+
+    const syncNodes = async (a, b, now) => {
+        // Exchange gcState (SYNC_HELLO)
+        a.gcState = mergeGcStateSameGen(a.gcState, b.gcState, a.id).state
+        b.gcState = mergeGcStateSameGen(b.gcState, a.gcState, b.id).state
+        runCompaction(a, now)
+        runCompaction(b, now)
+
+        let ha = await computeSyncStateHashes([...a.records.values()])
+        let hb = await computeSyncStateHashes([...b.records.values()])
+
+        if (ha.rootHash !== hb.rootHash) {
+            const bFloor = computeCompactedFloor(b.gcState, b.id)
+            const aFloor = computeCompactedFloor(a.gcState, a.id)
+            const pushToB = []
+            const pushToA = []
+            for (const [k, rec] of a.records.entries()) {
+                if (!b.records.has(k) && isHlcAtOrBelowFloor(rec.hlc, bFloor)) {
+                    a.records.delete(k)
+                } else {
+                    pushToB.push(rec)
+                }
+            }
+            for (const [k, rec] of b.records.entries()) {
+                if (!a.records.has(k) && isHlcAtOrBelowFloor(rec.hlc, aFloor)) {
+                    b.records.delete(k)
+                } else {
+                    pushToA.push(rec)
+                }
+            }
+            applyIncoming(b, pushToB)
+            applyIncoming(a, pushToA)
+            ha = await computeSyncStateHashes([...a.records.values()])
+            hb = await computeSyncStateHashes([...b.records.values()])
+        }
+
+        if (ha.rootHash === hb.rootHash) {
+            a.gcState = advanceSelfSeenFromPeer(a.gcState, a.id, b.id, b.gcState).state
+            b.gcState = advanceSelfSeenFromPeer(b.gcState, b.id, a.id, a.gcState).state
+            runCompaction(a, now)
+            runCompaction(b, now)
+        }
+    }
+
+    const gid = 'group-test-1'
+    const A = makePeer('devA', gid)
+    const G = makePeer('gw1', gid)
+    const B = makePeer('devB', gid)
+
+    // Pair all 3 devices
+    for (const dev of ['devA', 'gw1', 'devB']) {
+        writeLocal(A, Keys.devMember(dev), { active: true }, 1000)
+    }
+    // Live book1, book2, bookmark, theme
+    writeLocal(A, Keys.bookMeta('book1'), { title: 'Dune', author: 'FH', fileName: 'dune.epub', fileSize: 100, mimeType: '', addedAt: 1000 }, 1010)
+    writeLocal(A, Keys.bookMeta('book2'), { title: 'Foundation', author: 'IA', fileName: 'f.epub', fileSize: 100, mimeType: '', addedAt: 1011 }, 1011)
+    writeLocal(A, Keys.bookmark('book1', 'cfi1'), { label: 'L1', chapter: 'C1', fraction: 0.1, createdAt: 1012, deleted: false }, 1012)
+    writeLocal(A, Keys.theme('t1'), { name: 'Custom', deleted: false }, 1013)
+
+    // Converge initial state
+    await syncNodes(A, G, 1100)
+    await syncNodes(B, G, 1101)
+    await syncNodes(A, G, 1102)
+    await syncNodes(B, G, 1103)
+
+    // Delete bookmark, theme, and propose global delete on book2
+    writeLocal(B, Keys.bookmark('book1', 'cfi1'), { label: 'L1', chapter: 'C1', fraction: 0.1, createdAt: 1012, deleted: true }, 2000)
+    writeLocal(A, Keys.theme('t1'), { name: 'Custom', deleted: true }, 2001)
+    writeLocal(A, Keys.bookDelete('book2'), { proposedBy: 'devA', proposedAt: 2005, cancelledAt: 0 }, 2005)
+    writeLocal(A, Keys.bookDelAck('book2', 'devA'), { proposalKey: 'devA:2005', acked: true }, 2006)
+    writeLocal(G, Keys.bookDelAck('book2', 'gw1'), { proposalKey: 'devA:2005', acked: true }, 2007)
+
+    // Sync without B's ack -> single-key tombstones purge, but book2 MUST NOT purge yet!
+    for (let r = 0; r < 3; r++) {
+        await syncNodes(A, G, 2100 + r)
+        await syncNodes(B, G, 2110 + r)
+    }
+    assert.equal(A.records.has(Keys.bookmark('book1', 'cfi1')), false, 'deleted bookmark should be purged')
+    assert.equal(B.records.has(Keys.theme('t1')), false, 'deleted theme should be purged')
+    assert.equal(A.records.has(Keys.bookMeta('book2')), true, 'book2 must NOT purge before B acks')
+
+    // Now B acks book2 deletion -> 2-step purge drops all book2 keys cleanly!
+    writeLocal(B, Keys.bookDelAck('book2', 'devB'), { proposalKey: 'devA:2005', acked: true }, 3000)
+    for (let r = 0; r < 5; r++) {
+        await syncNodes(A, G, 3100 + r)
+        await syncNodes(B, G, 3110 + r)
+    }
+    for (const node of [A, G, B]) {
+        assert.equal(node.records.has(Keys.bookMeta('book2')), false, `${node.id} should purge book2 meta`)
+        assert.equal(node.records.has(Keys.bookDelete('book2')), false, `${node.id} should purge book2 delete tombstone`)
+        assert.equal(node.records.has(Keys.bookDelAck('book2', 'devA')), false, `${node.id} should purge book2 delack`)
+        assert.equal(node.records.has(Keys.bookMeta('book1')), true, `${node.id} must retain live book1`)
+    }
+    const [ha, hg, hb] = await Promise.all([
+        computeSyncStateHashes([...A.records.values()]),
+        computeSyncStateHashes([...G.records.values()]),
+        computeSyncStateHashes([...B.records.values()]),
+    ])
+    assert.equal(ha.rootHash, hg.rootHash)
+    assert.equal(hg.rootHash, hb.rootHash)
+
+    // Anti-resurrection test: remove B while offline, delete another bookmark on A,
+    // compact on {A, G}, then re-add B holding stale pre-delete bookmark + new offline bookmark
+    writeLocal(B, Keys.bookmark('book1', 'cfi_old'), { label: 'Old', chapter: 'C1', fraction: 0.2, createdAt: 4000, deleted: false }, 4000)
+    for (let r = 0; r < 3; r++) {
+        await syncNodes(B, G, 4100 + r)
+        await syncNodes(A, G, 4110 + r)
+    }
+    // Remove B while B is offline
+    writeLocal(A, Keys.devMember('devB'), { active: false }, 5000)
+    writeLocal(A, Keys.bookmark('book1', 'cfi_old'), { label: 'Old', chapter: 'C1', fraction: 0.2, createdAt: 4000, deleted: true }, 5001)
+    for (let r = 0; r < 3; r++) {
+        await syncNodes(A, G, 5100 + r)
+    }
+    assert.equal(A.records.has(Keys.bookmark('book1', 'cfi_old')), false, 'cfi_old should be compacted on {A, G}')
+
+    // While offline, B creates a genuinely new bookmark cfi_new
+    writeLocal(B, Keys.bookmark('book1', 'cfi_new'), { label: 'New', chapter: 'C2', fraction: 0.5, createdAt: 5500, deleted: false }, 5500)
+    assert.equal(B.records.has(Keys.bookmark('book1', 'cfi_old')), true, 'stale B still holds pre-delete cfi_old')
+
+    // Re-add B and sync with A
+    writeLocal(A, Keys.devMember('devB'), { active: true }, 6000)
+    await syncNodes(A, B, 6010)
+    await syncNodes(A, B, 6011)
+    assert.equal(A.records.has(Keys.bookmark('book1', 'cfi_old')), false, 'cfi_old MUST NOT resurrect on A')
+    assert.equal(B.records.has(Keys.bookmark('book1', 'cfi_old')), false, 'stale cfi_old must be dropped on B')
+    assert.equal(A.records.has(Keys.bookmark('book1', 'cfi_new')), true, 'genuine offline cfi_new must be preserved on A')
+
+    // Brand-new device E joins after compaction (seen = 0 => compactedFloor = 0):
+    // must receive live book1 authored before gcFloor without falsely dropping it!
+    const E = makePeer('devE', gid)
+    writeLocal(A, Keys.devMember('devE'), { active: true }, 7000)
+    await syncNodes(E, A, 7010)
+    await syncNodes(E, A, 7011)
+    assert.equal(E.records.has(Keys.bookMeta('book1')), true, 'brand-new device E must receive live book1')
+    assert.equal(E.records.has(Keys.bookmark('book1', 'cfi_new')), true, 'brand-new device E must receive cfi_new')
+    assert.equal(E.records.has(Keys.bookmark('book1', 'cfi_old')), false, 'brand-new device E must not have purged cfi_old')
 })

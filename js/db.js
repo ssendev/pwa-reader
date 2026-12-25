@@ -57,6 +57,11 @@ export const DEFAULT_SYNC_SETTINGS = {
     relayUrl: '',
     gatewayUrl: '',
     stunServers: '',
+    lastGroupId: '',
+    lastGroupGen: 1,
+    lastGroupGenId: '',
+    lastSyncedSeq: 0,
+    lastLocalHlc: null,
 }
 
 let dbPromise = null
@@ -537,6 +542,11 @@ export async function saveBookmark(bm) {
     return withStore('bookmarks', 'readwrite', store => store.put(rec))
 }
 
+export async function deleteBookmark(contentHash, cfi) {
+    if (!contentHash || !cfi) return
+    return withStore('bookmarks', 'readwrite', store => store.delete(`${contentHash}:${cfi}`))
+}
+
 // -----------------------------------------------------------------------------
 // Normalized Devices (Self + Peers + Gateways)
 // -----------------------------------------------------------------------------
@@ -603,6 +613,11 @@ export async function saveThemeRecord(theme) {
     return withStore('themes', 'readwrite', store => store.put(theme))
 }
 
+export async function deleteThemeRecord(id) {
+    if (!id) return
+    return withStore('themes', 'readwrite', store => store.delete(id))
+}
+
 export async function getAllFontRecords() {
     return withStore('fonts', 'readonly', store => store.getAll())
 }
@@ -619,6 +634,15 @@ export async function getFontRecord(id) {
 
 export async function saveFontRecord(font) {
     return withStore('fonts', 'readwrite', store => store.put(font))
+}
+
+export async function deleteFontRecord(id) {
+    if (!id) return
+    return withStore('fonts', 'readwrite', store => store.delete(id))
+}
+
+export async function getAllFontBlobHashes() {
+    return withStore('fontBlobs', 'readonly', store => store.getAllKeys())
 }
 
 export async function getFontBlob(blobHash) {
@@ -677,6 +701,11 @@ export async function saveDeviceSettingsRecord(rec) {
     return withStore('deviceSettings', 'readwrite', store => store.put(rec))
 }
 
+export async function deleteDeviceSettingsRecord(deviceId) {
+    if (!deviceId) return
+    return withStore('deviceSettings', 'readwrite', store => store.delete(deviceId))
+}
+
 // -----------------------------------------------------------------------------
 // Local Reader & Sync Settings
 // -----------------------------------------------------------------------------
@@ -729,6 +758,16 @@ export async function getGroupConfig() {
 export async function saveGroupConfig(groupConfig) {
     return withStore('settings', 'readwrite', store =>
         store.put({ key: 'groupConfig', value: groupConfig }))
+}
+
+export async function getGcState() {
+    const record = await withStore('settings', 'readonly', store => store.get('gcState'))
+    return record?.value || null
+}
+
+export async function saveGcState(gcState) {
+    return withStore('settings', 'readwrite', store =>
+        store.put({ key: 'gcState', value: gcState }))
 }
 
 // -----------------------------------------------------------------------------
@@ -816,8 +855,46 @@ export async function deleteSyncRecord(key) {
     return withStore('syncRecords', 'readwrite', store => store.delete(key))
 }
 
+export async function deleteSyncRecordsBatch(keys) {
+    if (!keys || keys.length === 0) return 0
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readwrite')
+        const store = tx.objectStore('syncRecords')
+        for (const k of keys) {
+            if (k) store.delete(k)
+        }
+        tx.oncomplete = () => resolve(keys.length)
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
+export async function replaceSyncRecordsBatch(records) {
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readwrite')
+        const store = tx.objectStore('syncRecords')
+        store.clear()
+        let nextSeq = 0
+        const written = []
+        for (const r of records || []) {
+            if (!r?.key) continue
+            nextSeq += 1
+            const stored = { key: r.key, hlc: r.hlc, value: r.value, seq: nextSeq }
+            store.put(stored)
+            written.push(stored)
+        }
+        tx.oncomplete = () => resolve({ seq: nextSeq, written })
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
 export async function clearSyncRecords() {
     return withStore('syncRecords', 'readwrite', store => store.clear())
+}
+
+export async function getAllCoverBlobHashes() {
+    return withStore('coverBlobs', 'readonly', store => store.getAllKeys())
 }
 
 export async function getCoverBlob(coverHash) {

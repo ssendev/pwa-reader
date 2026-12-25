@@ -802,7 +802,9 @@
                     <input type="text" id="sync-stun-servers" class="custom-name-input sync-mono" placeholder="Use shared setting — or enter URL / &quot;none&quot;">
                     <button id="sync-stun-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
+                <div id="sync-compaction-info" class="sync-hint hidden"></div>
                 <div class="sync-pair-actions">
+                    <button id="sync-compact-btn" class="btn-small btn-secondary hidden">Compact &amp; Clear History</button>
                     <button id="sync-remove-self-btn" class="btn-small btn-danger hidden">Remove this device</button>
                 </div>
             </div>
@@ -841,6 +843,25 @@
         <div class="about-actions sync-dialog-actions">
             <button id="delete-proposals-keep-btn" class="btn-small btn-secondary">Keep All</button>
             <button id="delete-proposals-apply-btn" class="btn-primary">Delete Selected</button>
+        </div>
+    </dialog>
+
+    <!-- Rejoin / New-Device Library Reconciliation Dialog -->
+    <dialog id="rejoin-reconcile-dialog" class="about-dialog sync-dialog">
+        <h2 id="rejoin-reconcile-title">Reconcile Library</h2>
+        <p id="rejoin-reconcile-summary" class="sync-hint"></p>
+        <div id="rejoin-remote-section" class="hidden">
+            <div id="rejoin-remote-heading" class="sync-field-label"></div>
+            <div id="rejoin-remote-list" class="delete-proposals-list"></div>
+        </div>
+        <div id="rejoin-local-section" class="hidden">
+            <div id="rejoin-local-heading" class="sync-field-label"></div>
+            <div id="rejoin-local-list" class="delete-proposals-list"></div>
+        </div>
+        <div class="about-actions sync-dialog-actions">
+            <button id="rejoin-remove-all-btn" class="btn-small btn-secondary">Remove All</button>
+            <button id="rejoin-keep-all-btn" class="btn-small btn-secondary">Keep All</button>
+            <button id="rejoin-apply-btn" class="btn-primary">Apply</button>
         </div>
     </dialog>
 

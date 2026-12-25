@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 pub const NUM_BUCKETS: usize = 64;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
@@ -168,6 +168,44 @@ pub fn hlc_tick(prev: Option<&Hlc>, node_id: &str, now: u64) -> Hlc {
             node: node_id.to_string(),
         }
     }
+}
+
+pub fn hlc_is_zero(h: &Hlc) -> bool {
+    h.wall == 0 && h.counter == 0 && h.node.is_empty()
+}
+
+pub fn hlc_max(a: Option<&Hlc>, b: Option<&Hlc>) -> Hlc {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if hlc_compare(Some(x), Some(y)) != Ordering::Less {
+                x.clone()
+            } else {
+                y.clone()
+            }
+        }
+        (Some(x), None) => x.clone(),
+        (None, Some(y)) => y.clone(),
+        (None, None) => Hlc::default(),
+    }
+}
+
+pub fn hlc_min(a: &Hlc, b: &Hlc) -> Hlc {
+    if hlc_compare(Some(a), Some(b)) != Ordering::Greater {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+pub fn hlc_tick_monotonic(
+    last_local: Option<&Hlc>,
+    key_hlc: Option<&Hlc>,
+    node_id: &str,
+    now: u64,
+) -> Hlc {
+    let base = hlc_max(last_local, key_hlc);
+    let base_opt = (!hlc_is_zero(&base)).then_some(&base);
+    hlc_tick(base_opt, node_id, now)
 }
 
 // -----------------------------------------------------------------------------
@@ -406,6 +444,477 @@ pub fn parse_sync_key(key: &str) -> Option<ParsedKey<'_>> {
 }
 
 // -----------------------------------------------------------------------------
+// Out-of-Band Causal Stability GC & Generation Rollover (Protocol v10)
+// -----------------------------------------------------------------------------
+
+pub type HlcMap = HashMap<String, Hlc>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GcState {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(rename = "gen", default = "default_gen")]
+    pub generation: u64,
+    #[serde(default)]
+    pub gen_id: String,
+    #[serde(default)]
+    pub seen_matrix: HashMap<String, HlcMap>,
+    #[serde(default)]
+    pub gc_floor: HlcMap,
+}
+
+fn default_gen() -> u64 {
+    1
+}
+
+impl Default for GcState {
+    fn default() -> Self {
+        Self {
+            group_id: String::new(),
+            generation: 1,
+            gen_id: String::new(),
+            seen_matrix: HashMap::new(),
+            gc_floor: HashMap::new(),
+        }
+    }
+}
+
+pub fn derive_initial_group_id(active_device_ids: &[String]) -> String {
+    let mut sorted: Vec<&str> = active_device_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    let Some(first) = sorted.first() else {
+        return String::new();
+    };
+    short_hash(&format!("group-v10:{first}"))
+}
+
+pub fn gen_compare(a_gen: u64, a_gen_id: &str, b_gen: u64, b_gen_id: &str) -> Ordering {
+    a_gen.cmp(&b_gen).then_with(|| a_gen_id.cmp(b_gen_id))
+}
+
+pub fn normalize_gc_state(raw: &GcState) -> GcState {
+    let mut seen_matrix: HashMap<String, HlcMap> = HashMap::new();
+    for (dev_id, vec) in &raw.seen_matrix {
+        if dev_id.is_empty() {
+            continue;
+        }
+        let mut clean_vec = HlcMap::new();
+        for (origin, hlc) in vec {
+            if !origin.is_empty() && !hlc_is_zero(hlc) {
+                clean_vec.insert(origin.clone(), hlc.clone());
+            }
+        }
+        if !clean_vec.is_empty() {
+            seen_matrix.insert(dev_id.clone(), clean_vec);
+        }
+    }
+    let mut gc_floor = HlcMap::new();
+    for (origin, hlc) in &raw.gc_floor {
+        if !origin.is_empty() && !hlc_is_zero(hlc) {
+            gc_floor.insert(origin.clone(), hlc.clone());
+        }
+    }
+    GcState {
+        group_id: raw.group_id.trim().to_string(),
+        generation: raw.generation.max(1),
+        gen_id: raw.gen_id.clone(),
+        seen_matrix,
+        gc_floor,
+    }
+}
+
+pub fn merge_gc_state_same_gen(
+    local: &mut GcState,
+    remote: &GcState,
+    self_device_id: &str,
+) -> bool {
+    if local.group_id.is_empty()
+        || local.group_id != remote.group_id
+        || gen_compare(local.generation, &local.gen_id, remote.generation, &remote.gen_id) != Ordering::Equal
+    {
+        return false;
+    }
+    let mut changed = false;
+    for (origin, r_hlc) in &remote.gc_floor {
+        if origin.is_empty() || hlc_is_zero(r_hlc) {
+            continue;
+        }
+        let update = match local.gc_floor.get(origin) {
+            None => true,
+            Some(prev) => hlc_compare(Some(r_hlc), Some(prev)) == Ordering::Greater,
+        };
+        if update {
+            local.gc_floor.insert(origin.clone(), r_hlc.clone());
+            changed = true;
+        }
+    }
+    for (dev_id, r_vec) in &remote.seen_matrix {
+        if dev_id.is_empty() || dev_id == self_device_id {
+            continue;
+        }
+        let row = local.seen_matrix.entry(dev_id.clone()).or_default();
+        for (origin, r_hlc) in r_vec {
+            if origin.is_empty() || hlc_is_zero(r_hlc) {
+                continue;
+            }
+            let update = match row.get(origin) {
+                None => true,
+                Some(prev) => hlc_compare(Some(r_hlc), Some(prev)) == Ordering::Greater,
+            };
+            if update {
+                row.insert(origin.clone(), r_hlc.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+pub fn record_self_local_write(state: &mut GcState, self_device_id: &str, hlc: &Hlc) -> bool {
+    if self_device_id.is_empty() || hlc.node.is_empty() || hlc_is_zero(hlc) {
+        return false;
+    }
+    let row = state
+        .seen_matrix
+        .entry(self_device_id.to_string())
+        .or_default();
+    let update = match row.get(&hlc.node) {
+        None => true,
+        Some(prev) => hlc_compare(Some(hlc), Some(prev)) == Ordering::Greater,
+    };
+    if update {
+        row.insert(hlc.node.clone(), hlc.clone());
+    }
+    update
+}
+
+pub fn advance_self_seen_from_peer(
+    state: &mut GcState,
+    self_device_id: &str,
+    peer_id: &str,
+    remote: &GcState,
+) -> bool {
+    if self_device_id.is_empty()
+        || peer_id.is_empty()
+        || state.group_id.is_empty()
+        || state.group_id != remote.group_id
+        || gen_compare(state.generation, &state.gen_id, remote.generation, &remote.gen_id) != Ordering::Equal
+    {
+        return false;
+    }
+    let Some(peer_row) = remote.seen_matrix.get(peer_id) else {
+        return false;
+    };
+    let self_row = state
+        .seen_matrix
+        .entry(self_device_id.to_string())
+        .or_default();
+    let mut changed = false;
+    for (origin, r_hlc) in peer_row {
+        if origin.is_empty() || hlc_is_zero(r_hlc) {
+            continue;
+        }
+        let update = match self_row.get(origin) {
+            None => true,
+            Some(prev) => hlc_compare(Some(r_hlc), Some(prev)) == Ordering::Greater,
+        };
+        if update {
+            self_row.insert(origin.clone(), r_hlc.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn compute_stable_vector(state: &GcState, active_device_ids: &[String]) -> HlcMap {
+    let mut active: Vec<&str> = active_device_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    active.sort();
+    active.dedup();
+    let Some(first_dev) = active.first() else {
+        return HlcMap::new();
+    };
+    let Some(first_row) = state.seen_matrix.get(*first_dev) else {
+        return HlcMap::new();
+    };
+
+    let mut stable = HlcMap::new();
+    for (origin, first_hlc) in first_row {
+        if hlc_is_zero(first_hlc) {
+            continue;
+        }
+        let mut min_hlc = first_hlc.clone();
+        let mut all_have = true;
+        for dev in &active[1..] {
+            let Some(h) = state.seen_matrix.get(*dev).and_then(|r| r.get(origin)) else {
+                all_have = false;
+                break;
+            };
+            if hlc_is_zero(h) {
+                all_have = false;
+                break;
+            }
+            if hlc_compare(Some(h), Some(&min_hlc)) == Ordering::Less {
+                min_hlc = h.clone();
+            }
+        }
+        if all_have {
+            stable.insert(origin.clone(), min_hlc);
+        }
+    }
+    stable
+}
+
+pub fn advance_gc_floor(state: &mut GcState, active_device_ids: &[String]) -> (HlcMap, bool) {
+    let stable = compute_stable_vector(state, active_device_ids);
+    let mut changed = false;
+    for (origin, s_hlc) in &stable {
+        let update = match state.gc_floor.get(origin) {
+            None => true,
+            Some(prev) => hlc_compare(Some(s_hlc), Some(prev)) == Ordering::Greater,
+        };
+        if update {
+            state.gc_floor.insert(origin.clone(), s_hlc.clone());
+            changed = true;
+        }
+    }
+    (stable, changed)
+}
+
+pub fn compute_compacted_floor(state: &GcState, device_id: &str) -> HlcMap {
+    let Some(seen_row) = state.seen_matrix.get(device_id) else {
+        return HlcMap::new();
+    };
+    let mut out = HlcMap::new();
+    for (origin, floor_hlc) in &state.gc_floor {
+        if let Some(seen_hlc) = seen_row.get(origin) {
+            if !hlc_is_zero(seen_hlc) && !hlc_is_zero(floor_hlc) {
+                out.insert(origin.clone(), hlc_min(floor_hlc, seen_hlc));
+            }
+        }
+    }
+    out
+}
+
+pub fn is_hlc_at_or_below_floor(hlc: &Hlc, floor_map: &HlcMap) -> bool {
+    if hlc.node.is_empty() {
+        return false;
+    }
+    let Some(floor) = floor_map.get(&hlc.node) else {
+        return false;
+    };
+    if hlc_is_zero(floor) {
+        return false;
+    }
+    hlc_compare(Some(hlc), Some(floor)) != Ordering::Greater
+}
+
+pub fn is_purgeable_tombstone(rec: &SyncRecord) -> bool {
+    match parse_sync_key(&rec.key) {
+        Some(ParsedKey::Bookmark { .. } | ParsedKey::Theme { .. } | ParsedKey::Font { .. }) => {
+            rec.value
+                .get("deleted")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+        }
+        Some(ParsedKey::Book {
+            field: "delete", ..
+        }) => rec
+            .value
+            .get("purged")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+pub fn book_content_hash_from_key(key: &str) -> Option<&str> {
+    match parse_sync_key(key)? {
+        ParsedKey::Book { content_hash, .. }
+        | ParsedKey::BookDelAck { content_hash, .. }
+        | ParsedKey::Position { content_hash, .. }
+        | ParsedKey::Bookmark { content_hash, .. } => Some(content_hash),
+        _ => None,
+    }
+}
+
+pub fn is_book_auxiliary_key(key: &str, content_hash: &str) -> bool {
+    match parse_sync_key(key) {
+        Some(ParsedKey::Book {
+            content_hash: ch,
+            field,
+        }) => ch == content_hash && field != "delete",
+        Some(
+            ParsedKey::BookDelAck {
+                content_hash: ch, ..
+            }
+            | ParsedKey::Position {
+                content_hash: ch, ..
+            }
+            | ParsedKey::Bookmark {
+                content_hash: ch, ..
+            },
+        ) => ch == content_hash,
+        _ => false,
+    }
+}
+
+pub fn is_blocked_by_purged_book(rec: &SyncRecord, purged_delete_rec: &SyncRecord) -> bool {
+    if !purged_delete_rec
+        .value
+        .get("purged")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(ParsedKey::Book {
+        content_hash,
+        field: "delete",
+    }) = parse_sync_key(&purged_delete_rec.key)
+    else {
+        return false;
+    };
+    if !is_book_auxiliary_key(&rec.key, content_hash) {
+        return false;
+    }
+    hlc_compare(Some(&rec.hlc), Some(&purged_delete_rec.hlc)) != Ordering::Greater
+}
+
+pub fn find_books_ready_for_purge_step1<'a>(
+    records: impl Iterator<Item = &'a SyncRecord>,
+    active_device_ids: &[String],
+    stable_vector: &HlcMap,
+) -> Vec<(String, &'a SyncRecord)> {
+    let mut active: Vec<&str> = active_device_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    active.sort();
+    active.dedup();
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    let by_key: HashMap<&str, &'a SyncRecord> =
+        records.map(|r| (r.key.as_str(), r)).collect();
+
+    let mut ready = Vec::new();
+    for rec in by_key.values() {
+        let Some(ParsedKey::Book {
+            content_hash,
+            field: "delete",
+        }) = parse_sync_key(&rec.key)
+        else {
+            continue;
+        };
+        if rec
+            .value
+            .get("purged")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let proposed_at = rec
+            .value
+            .get("proposedAt")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let cancelled_at = rec
+            .value
+            .get("cancelledAt")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        if proposed_at == 0 || proposed_at <= cancelled_at {
+            continue;
+        }
+        if !is_hlc_at_or_below_floor(&rec.hlc, stable_vector) {
+            continue;
+        }
+
+        let proposed_by = rec
+            .value
+            .get("proposedBy")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let pkey = format!("{proposed_by}:{proposed_at}");
+        let mut all_acked_stable = true;
+        for dev_id in &active {
+            let ack_key = key_book_delack(content_hash, dev_id);
+            let ack_ok = by_key.get(ack_key.as_str()).is_some_and(|ack_rec| {
+                ack_rec
+                    .value
+                    .get("acked")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
+                    && ack_rec.value.get("proposalKey").and_then(|s| s.as_str()) == Some(&pkey)
+                    && is_hlc_at_or_below_floor(&ack_rec.hlc, stable_vector)
+            });
+            if !ack_ok && *dev_id != proposed_by {
+                all_acked_stable = false;
+                break;
+            }
+        }
+        if all_acked_stable {
+            ready.push((content_hash.to_string(), *rec));
+        }
+    }
+    ready
+}
+
+pub fn compute_compaction_deletes<'a>(
+    records: impl Iterator<Item = &'a SyncRecord>,
+    gc_floor: &HlcMap,
+) -> Vec<String> {
+    let all: Vec<&'a SyncRecord> = records.collect();
+    let mut purged_books: HashMap<&str, &'a SyncRecord> = HashMap::new();
+    for r in &all {
+        if let Some(ParsedKey::Book {
+            content_hash,
+            field: "delete",
+        }) = parse_sync_key(&r.key)
+        {
+            if r.value
+                .get("purged")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                purged_books.insert(content_hash, *r);
+            }
+        }
+    }
+
+    let mut to_delete = Vec::new();
+    for r in all {
+        if let Some(ch) = book_content_hash_from_key(&r.key) {
+            if let Some(del_rec) = purged_books.get(ch) {
+                if is_book_auxiliary_key(&r.key, ch)
+                    && hlc_compare(Some(&r.hlc), Some(&del_rec.hlc)) != Ordering::Greater
+                {
+                    to_delete.push(r.key.clone());
+                    continue;
+                }
+            }
+        }
+        if is_purgeable_tombstone(r) && is_hlc_at_or_below_floor(&r.hlc, gc_floor) {
+            to_delete.push(r.key.clone());
+        }
+    }
+    to_delete
+}
+
+// -----------------------------------------------------------------------------
 // Pairing Wire Device & Pairing Code v2 (Protocol v9)
 // -----------------------------------------------------------------------------
 
@@ -595,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_code_v9_roundtrip() {
+    fn pairing_code_v10_roundtrip() {
         let code = encode_pairing_code(
             "abc",
             "https://relay.example",
@@ -703,12 +1212,14 @@ mod tests {
         ];
 
         let h = compute_sync_state_hashes(records.iter());
+        let gid = derive_initial_group_id(&["devB".to_string(), "devA".to_string()]);
         println!(
-            "RICH_PARITY_V9 root={} b0={} b_cjk={} b_emoji={}",
+            "RICH_PARITY_V10 root={} b0={} b_cjk={} b_emoji={} gid={}",
             h.root_hash,
             h.bucket_hashes[0],
             bucket_for_key("bm:bookhash1:epubcfi(/6/4!/4/2[，])"),
-            bucket_for_key("bm:bookhash1:epubcfi(/6/4!/4/2[😀])")
+            bucket_for_key("bm:bookhash1:epubcfi(/6/4!/4/2[😀])"),
+            gid
         );
     }
 }

@@ -622,6 +622,7 @@ class FoliatePWA {
             onThemesOrFontsChanged: () => this.onSyncThemesOrFontsChanged(),
             onBookPositionSynced: info => this.onBookPositionSynced(info),
             onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
+            onRejoinReconcile: info => this.openRejoinReconcileDialog(info),
             onPeerPaired: peer => this.onPeerPaired(peer),
             getMaxPositionHistory: () => this.settings?.maxPositionHistory,
         })
@@ -4012,6 +4013,19 @@ class FoliatePWA {
             }
         })
 
+        $('#sync-compact-btn').addEventListener('click', async () => {
+            const msg = 'Compact sync history and advance the sync generation? This permanently purges all tombstones, deleted-book history, and retired devices. Online devices and gateways will update automatically; offline devices will be prompted on rejoin if they have removed books.'
+            if (!await this.showConfirm(msg, { okLabel: 'Compact Now' })) return
+            try {
+                const res = await this.sync.rollGeneration()
+                await this.renderSyncDialog()
+                this.showToast(`Compacted ${res.purgedCount} record(s) (gen ${res.gen})`)
+            } catch (err) {
+                console.error('Compaction failed:', err)
+                this.showToast(`Compaction failed: ${err?.message || err}`)
+            }
+        })
+
         $('#sync-remove-self-btn').addEventListener('click', async () => {
             if (!await this.showConfirm('Delete this device\'s sync identity? It will unpair from all other devices, remove its Endpoint ID, and turn sync off.', { danger: true, okLabel: 'Delete Identity' })) return
             await this.sync.removeSelf()
@@ -4050,6 +4064,37 @@ class FoliatePWA {
                 }
             }
             this.showToast(checked.length ? `Deleted ${checked.length} book(s)` : 'Kept all books')
+        })
+
+        // Rejoin / New-Device library reconciliation dialog
+        const rejoinDialog = $('#rejoin-reconcile-dialog')
+        rejoinDialog.addEventListener('cancel', e => {
+            e.preventDefault()
+        })
+        const finishRejoin = async keepHashes => {
+            const currentBook = this.currentBookId ? await getBook(this.currentBookId) : null
+            await this.sync.resolveRejoinReconciliation(keepHashes)
+            rejoinDialog.close()
+            if (currentBook) {
+                const refreshed = await getBook(currentBook.id)
+                if (!refreshed || refreshed.hiddenLocally) {
+                    await this.closeReader()
+                }
+            }
+            this.showToast(keepHashes.length ? `Synced library (kept ${keepHashes.length} local book(s))` : 'Synced library from group')
+        }
+        $('#rejoin-remove-all-btn').addEventListener('click', () => finishRejoin([]))
+        $('#rejoin-keep-all-btn').addEventListener('click', () => {
+            const allHashes = Array.from(
+                document.querySelectorAll('#rejoin-local-list input[type="checkbox"]')
+            ).map(el => el.value)
+            finishRejoin(allHashes)
+        })
+        $('#rejoin-apply-btn').addEventListener('click', () => {
+            const checked = Array.from(
+                document.querySelectorAll('#rejoin-local-list input[type="checkbox"]:checked')
+            ).map(el => el.value)
+            finishRejoin(checked)
         })
     }
 
@@ -4186,6 +4231,21 @@ class FoliatePWA {
 
         this.renderSyncTransfers()
         await this.renderSyncPeers()
+
+        const compInfo = $('#sync-compaction-info')
+        const compBtn = $('#sync-compact-btn')
+        if (compInfo && compBtn) {
+            const comp = await this.sync.getCompactionStatus().catch(() => null)
+            const showCompact = Boolean(comp?.groupId)
+            compInfo.classList.toggle('hidden', !showCompact)
+            compBtn.classList.toggle('hidden', !showCompact)
+            if (showCompact) {
+                const blockerText = comp.blockingPeers.length
+                    ? ` · Waiting on: ${comp.blockingPeers.map(p => p.name).join(', ')}`
+                    : ''
+                compInfo.textContent = `Generation ${comp.gen} · Tombstones: ${comp.tombstoneCount}${blockerText}`
+            }
+        }
     }
 
     renderSyncTransfers() {
@@ -5090,6 +5150,84 @@ class FoliatePWA {
             label.append(cb, text)
             list.append(label)
         }
+        if (!dialog.open) dialog.showModal()
+    }
+
+    openRejoinReconcileDialog({ isStaleRejoin, fromGen, toGen, remoteOnlyBooks = [], localOnlyBooks = [] }) {
+        const dialog = $('#rejoin-reconcile-dialog')
+        const title = $('#rejoin-reconcile-title')
+        const summary = $('#rejoin-reconcile-summary')
+        const remoteSection = $('#rejoin-remote-section')
+        const remoteHeading = $('#rejoin-remote-heading')
+        const remoteList = $('#rejoin-remote-list')
+        const localSection = $('#rejoin-local-section')
+        const localHeading = $('#rejoin-local-heading')
+        const localList = $('#rejoin-local-list')
+
+        title.textContent = isStaleRejoin ? 'Sync History Compacted' : 'Reconcile Library'
+        const parts = []
+        if (remoteOnlyBooks.length) {
+            parts.push(`${remoteOnlyBooks.length} book${remoteOnlyBooks.length === 1 ? '' : 's'} in the sync group not on this device`)
+        }
+        if (localOnlyBooks.length) {
+            parts.push(`${localOnlyBooks.length} book${localOnlyBooks.length === 1 ? '' : 's'} on this device not in the sync group`)
+        }
+        summary.textContent = isStaleRejoin
+            ? `This device is on generation ${fromGen || 1}, while the sync group is on generation ${toGen}. Found ${parts.join(' and ')}.`
+            : `Joining an existing sync group. Found ${parts.join(' and ')}.`
+
+        remoteList.innerHTML = ''
+        remoteSection.classList.toggle('hidden', remoteOnlyBooks.length === 0)
+        if (remoteOnlyBooks.length > 0) {
+            remoteHeading.textContent = `From sync group — will be added here (${remoteOnlyBooks.length})`
+            for (const b of remoteOnlyBooks) {
+                const row = document.createElement('div')
+                row.className = 'delete-proposal-item'
+                const text = document.createElement('div')
+                text.className = 'delete-proposal-text'
+                const titleEl = document.createElement('div')
+                titleEl.className = 'delete-proposal-title'
+                titleEl.textContent = b.title || 'Untitled'
+                text.append(titleEl)
+                if (b.author) {
+                    const subEl = document.createElement('div')
+                    subEl.className = 'sync-hint'
+                    subEl.textContent = b.author
+                    text.append(subEl)
+                }
+                row.append(text)
+                remoteList.append(row)
+            }
+        }
+
+        localList.innerHTML = ''
+        localSection.classList.toggle('hidden', localOnlyBooks.length === 0)
+        if (localOnlyBooks.length > 0) {
+            localHeading.textContent = `Only on this device — check to keep & sync, uncheck to remove (${localOnlyBooks.length})`
+            for (const b of localOnlyBooks) {
+                const label = document.createElement('label')
+                label.className = 'delete-proposal-item'
+                const cb = document.createElement('input')
+                cb.type = 'checkbox'
+                cb.value = b.contentHash
+                cb.checked = Boolean(b.defaultKeep)
+                const text = document.createElement('div')
+                text.className = 'delete-proposal-text'
+                const titleEl = document.createElement('div')
+                titleEl.className = 'delete-proposal-title'
+                titleEl.textContent = b.title || 'Untitled'
+                const subEl = document.createElement('div')
+                subEl.className = 'sync-hint'
+                const statusNote = b.previouslySynced
+                    ? 'Previously synced — likely deleted while offline'
+                    : 'Added on this device'
+                subEl.textContent = `${b.author ? `${b.author} · ` : ''}${statusNote}`
+                text.append(titleEl, subEl)
+                label.append(cb, text)
+                localList.append(label)
+            }
+        }
+
         if (!dialog.open) dialog.showModal()
     }
 }

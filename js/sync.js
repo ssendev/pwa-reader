@@ -18,6 +18,7 @@ import {
     getAllBookmarks,
     getBookmark,
     saveBookmark,
+    deleteBookmark,
     getAllDeviceRecords,
     getAllPeers,
     getDeviceRecord,
@@ -27,21 +28,28 @@ import {
     getAllThemeRecords,
     getThemeRecord,
     saveThemeRecord,
+    deleteThemeRecord,
     getAllFontRecords,
     getFontRecord,
     saveFontRecord,
+    deleteFontRecord,
     getFontBlob,
     hasFontBlob,
     saveFontBlob,
+    deleteFontBlob,
+    getAllFontBlobHashes,
     getAllDeviceSettings,
     getDeviceSettingsRecord,
     saveDeviceSettingsRecord,
+    deleteDeviceSettingsRecord,
     getRawReaderSettings,
     saveSettings,
     getSyncSettings,
     saveSyncSettings,
     getGroupConfig,
     saveGroupConfig,
+    getGcState,
+    saveGcState,
     getSyncRecord,
     getAllSyncRecords,
     getSyncRecordsByPrefix,
@@ -49,16 +57,23 @@ import {
     getLatestSyncSeq,
     putSyncRecordsBatch,
     deleteSyncRecord,
+    deleteSyncRecordsBatch,
+    replaceSyncRecordsBatch,
     clearSyncRecords,
     getCoverBlob,
     hasCoverBlob,
     saveCoverBlob,
+    deleteCoverBlob,
+    getAllCoverBlobHashes,
 } from './db.js'
 import {
     PROTOCOL_VERSION,
     sha256Hex,
     hlcCompare,
     hlcTick,
+    hlcMax,
+    hlcIsZero,
+    hlcTickMonotonic,
     mergeSyncRecord,
     computeLocalFilesHash,
     computeSyncStateHashes,
@@ -68,6 +83,21 @@ import {
     normalizeDeleteState,
     isBookGloballyDeleted,
     deleteProposalKey,
+    deriveInitialGroupId,
+    genCompare,
+    normalizeGcState,
+    mergeGcStateSameGen,
+    recordSelfLocalWrite,
+    advanceSelfSeenFromPeer,
+    advanceGcFloor,
+    computeCompactedFloor,
+    isHlcAtOrBelowFloor,
+    isPurgeableTombstone,
+    bookContentHashFromKey,
+    isBookAuxiliaryKey,
+    isBlockedByPurgedBook,
+    findBooksReadyForPurgeStep1,
+    computeCompactionDeletes,
     normalizeThemeValue,
     normalizeFontValue,
     normalizeBookMetaValue,
@@ -309,6 +339,9 @@ export class SyncManager {
     reconnectTimer = null
     callbacks = {}
     _pendingProposals = new Map() // key -> proposal
+    _pendingRejoin = null // { peerId, remoteGc, remoteRecords, remoteOnlyBooks, localOnlyBooks, isStaleRejoin }
+    _justJoinedGroup = false
+    gcState = normalizeGcState(null)
     _localChangeSeq = 0
     _unsyncedSeq = new Map() // entityKey -> latest local change seq
     _peerAckedSeq = new Map() // peerId -> Map<entityKey, seq>
@@ -330,6 +363,7 @@ export class SyncManager {
 
     async init() {
         this.settings = await getSyncSettings()
+        this.gcState = normalizeGcState(await getGcState().catch(() => null))
         const sharedCfg = await getGroupConfig().catch(() => null)
         this.sharedStunServers = typeof sharedCfg?.stunServers === 'string'
             ? sharedCfg.stunServers.trim()
@@ -620,11 +654,14 @@ export class SyncManager {
         const { written } = await this._withSyncLock(async () => {
             const now = Date.now()
             const nodeId = this.endpointId || 'local'
+            let lastLocal = this.settings?.lastLocalHlc || null
+            let lastLocalChanged = false
+            let gcChanged = false
             const toWrite = []
             for (const item of entries) {
                 if (!item?.key) continue
                 const existing = await getSyncRecord(item.key)
-                const hlc = item.hlc || hlcTick(existing?.hlc, nodeId, now)
+                const hlc = item.hlc || hlcTickMonotonic(lastLocal, existing?.hlc, nodeId, now)
                 const { record, changed } = mergeSyncRecord(existing, {
                     key: item.key,
                     hlc,
@@ -632,10 +669,31 @@ export class SyncManager {
                 })
                 if (changed && record) {
                     toWrite.push(record)
+                    if (record.hlc?.node === nodeId) {
+                        const nextLast = hlcMax(lastLocal, record.hlc)
+                        if (!lastLocal || hlcCompare(nextLast, lastLocal) > 0) {
+                            lastLocal = nextLast
+                            lastLocalChanged = true
+                        }
+                    }
+                    if (this.endpointId) {
+                        const res = recordSelfLocalWrite(this.gcState, this.endpointId, record.hlc)
+                        if (res.changed) {
+                            this.gcState = res.state
+                            gcChanged = true
+                        }
+                    }
                 }
             }
             if (!toWrite.length) return { written: [] }
             const { written } = await putSyncRecordsBatch(toWrite)
+            if (lastLocalChanged && this.settings) {
+                this.settings = { ...this.settings, lastLocalHlc: lastLocal }
+                await saveSyncSettings(this.settings)
+            }
+            if (gcChanged) {
+                await saveGcState(this.gcState)
+            }
             await this._projectRecordsLocked(written, { sourcePeerId: null })
             return { written }
         })
@@ -673,8 +731,39 @@ export class SyncManager {
                 }
             }
 
+            const myFloor = computeCompactedFloor(this.gcState, this.endpointId)
+
+            // Collect purged book deletes across existing store + incoming batch
+            const purgedDeletes = new Map()
+            const existingAll = await getAllSyncRecords()
+            const existingMap = new Map(existingAll.map(r => [r.key, r]))
+            for (const r of existingAll) {
+                const p = parseSyncKey(r.key)
+                if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
+                    purgedDeletes.set(p.contentHash, r)
+                }
+            }
+            for (const rec of batchMap.values()) {
+                const p = parseSyncKey(rec.key)
+                if (p?.kind === 'book' && p.field === 'delete') {
+                    const local = existingMap.get(rec.key) || null
+                    const { record: winner } = mergeSyncRecord(local, rec)
+                    if (winner?.value?.purged) purgedDeletes.set(p.contentHash, winner)
+                    else purgedDeletes.delete(p.contentHash)
+                }
+            }
+
             for (const [key, remoteRec] of batchMap.entries()) {
-                const localRec = await getSyncRecord(key)
+                const localRec = existingMap.get(key) || null
+                // Anti-resurrection guard: ignore absent keys at or below compactedFloor
+                if (!localRec && isHlcAtOrBelowFloor(remoteRec.hlc, myFloor)) {
+                    continue
+                }
+                // Purged-book auxiliary guard
+                const ch = bookContentHashFromKey(key)
+                if (ch && purgedDeletes.has(ch) && isBlockedByPurgedBook(remoteRec, purgedDeletes.get(ch))) {
+                    continue
+                }
                 const { record, changed } = mergeSyncRecord(localRec, remoteRec)
                 if (changed && record) {
                     toWrite.push(record)
@@ -892,6 +981,22 @@ export class SyncManager {
                 getSyncRecord(Keys.bookDelete(contentHash)),
                 getSyncRecordsByPrefix(`book:${contentHash}:delack:`),
             ])
+
+            // Step-1 purged book tombstone: drop all auxiliary keys (<= delRec.hlc) & local book row
+            if (delRec?.value?.purged) {
+                const allRecs = await getAllSyncRecords()
+                const auxKeys = allRecs
+                    .filter(r => isBookAuxiliaryKey(r.key, contentHash) && hlcCompare(r.hlc, delRec.hlc) <= 0)
+                    .map(r => r.key)
+                if (auxKeys.length > 0) {
+                    await deleteSyncRecordsBatch(auxKeys)
+                }
+                if (existing) {
+                    await deleteBook(existing.id)
+                    effects.libraryChanged = true
+                }
+                continue
+            }
 
             const isNew = !existing
             const now = Date.now()
@@ -1315,7 +1420,402 @@ export class SyncManager {
             if (toInsert.length > 0) {
                 await putSyncRecordsBatch(toInsert)
             }
+
+            await this._ensureGcStateInitializedLocked()
         })
+    }
+
+    async _ensureGcStateInitializedLocked() {
+        const allRecords = await getAllSyncRecords()
+        const activeIds = []
+        for (const r of allRecords) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'device' && p.field === 'member' && r.value?.active) {
+                activeIds.push(p.deviceId)
+            }
+        }
+
+        let gcChanged = false
+        if (!this.gcState.groupId && activeIds.length > 1) {
+            const derived = await deriveInitialGroupId(activeIds)
+            if (derived) {
+                this.gcState = normalizeGcState({
+                    ...this.gcState,
+                    groupId: derived,
+                    gen: 1,
+                    genId: '',
+                })
+                gcChanged = true
+            }
+        }
+
+        let lastLocal = this.settings?.lastLocalHlc || null
+        let lastLocalChanged = false
+        for (const r of allRecords) {
+            if (!r?.hlc?.node || hlcIsZero(r.hlc)) continue
+            if (r.hlc.node === this.endpointId) {
+                const nextLast = hlcMax(lastLocal, r.hlc)
+                if (!lastLocal || hlcCompare(nextLast, lastLocal) > 0) {
+                    lastLocal = nextLast
+                    lastLocalChanged = true
+                }
+            }
+            if (this.endpointId) {
+                const res = recordSelfLocalWrite(this.gcState, this.endpointId, r.hlc)
+                if (res.changed) {
+                    this.gcState = res.state
+                    gcChanged = true
+                }
+            }
+        }
+
+        if (gcChanged) {
+            await saveGcState(this.gcState)
+        }
+        let settingsDirty = lastLocalChanged
+        const nextSettings = { ...(this.settings || {}) }
+        if (lastLocalChanged) nextSettings.lastLocalHlc = lastLocal
+        if (this.gcState.groupId) {
+            if (nextSettings.lastGroupId !== this.gcState.groupId
+                || nextSettings.lastGroupGen !== this.gcState.gen
+                || nextSettings.lastGroupGenId !== this.gcState.genId) {
+                nextSettings.lastGroupId = this.gcState.groupId
+                nextSettings.lastGroupGen = this.gcState.gen
+                nextSettings.lastGroupGenId = this.gcState.genId
+                settingsDirty = true
+            }
+        }
+        if (settingsDirty && this.settings) {
+            this.settings = nextSettings
+            await saveSyncSettings(this.settings)
+        }
+    }
+
+    async _ensureGroupIdForPairingLocked() {
+        if (!this.gcState.groupId) {
+            const bytes = new Uint8Array(16)
+            crypto.getRandomValues(bytes)
+            const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+            this.gcState = normalizeGcState({
+                ...this.gcState,
+                groupId: hex,
+                gen: 1,
+                genId: '',
+            })
+            await saveGcState(this.gcState)
+            this.settings = {
+                ...this.settings,
+                lastGroupId: hex,
+                lastGroupGen: 1,
+                lastGroupGenId: '',
+            }
+            await saveSyncSettings(this.settings)
+        }
+        return this.gcState.groupId
+    }
+
+    _gcHeaderSummary() {
+        return {
+            groupId: this.gcState.groupId || '',
+            gen: this.gcState.gen || 1,
+            genId: this.gcState.genId || '',
+        }
+    }
+
+    /**
+     * Run causal-stability compaction inside `_withSyncLock`:
+     * - Advances `gcFloor` from `seenMatrix` across all active devices.
+     * - Step 1: marks fully-acked stable deleted books as `{ purged: true }`.
+     * - Step 2: deletes purged books' auxiliary keys & all stable single-key tombstones.
+     */
+    async _runCompactionLocked() {
+        if (!this.endpointId || !this.gcState.groupId) return { step1Written: [], deletedCount: 0 }
+        let allRecords = await getAllSyncRecords()
+        const activeIds = []
+        for (const r of allRecords) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'device' && p.field === 'member' && r.value?.active) {
+                activeIds.push(p.deviceId)
+            }
+        }
+        if (!activeIds.length) return { step1Written: [], deletedCount: 0 }
+
+        const { state: nextGc, stable, changed: floorChanged } = advanceGcFloor(this.gcState, activeIds)
+        this.gcState = nextGc
+
+        // Step 1: mark eligible deleted books as `{ purged: true }`
+        const readyBooks = findBooksReadyForPurgeStep1(allRecords, activeIds, stable)
+        const step1ToWrite = []
+        let lastLocal = this.settings?.lastLocalHlc || null
+        let lastLocalChanged = false
+        const now = Date.now()
+        for (const { contentHash, deleteRecord } of readyBooks) {
+            const hlc = hlcTickMonotonic(lastLocal, deleteRecord.hlc, this.endpointId, now)
+            const rec = {
+                key: Keys.bookDelete(contentHash),
+                hlc,
+                value: { ...(deleteRecord.value || {}), purged: true },
+            }
+            step1ToWrite.push(rec)
+            lastLocal = hlcMax(lastLocal, hlc)
+            lastLocalChanged = true
+            this.gcState = recordSelfLocalWrite(this.gcState, this.endpointId, hlc).state
+        }
+
+        let step1Written = []
+        if (step1ToWrite.length > 0) {
+            const res = await putSyncRecordsBatch(step1ToWrite)
+            step1Written = res.written
+            if (lastLocalChanged && this.settings) {
+                this.settings = { ...this.settings, lastLocalHlc: lastLocal }
+                await saveSyncSettings(this.settings)
+            }
+            allRecords = await getAllSyncRecords()
+        }
+
+        // Step 2: delete purged auxiliary keys & stable single-key tombstones
+        const toDelete = computeCompactionDeletes(allRecords, this.gcState.gcFloor)
+        let deletedCount = 0
+        if (toDelete.length > 0) {
+            deletedCount = await deleteSyncRecordsBatch(toDelete)
+            await this._cleanupMaterializedDeletedKeysLocked(toDelete)
+        }
+
+        if (floorChanged || step1Written.length > 0 || deletedCount > 0) {
+            await saveGcState(this.gcState)
+        }
+
+        return { step1Written: step1Written.map(stripSeq), deletedCount }
+    }
+
+    async _cleanupMaterializedDeletedKeysLocked(deletedKeys) {
+        const purgedBooks = new Set()
+        for (const key of deletedKeys) {
+            const p = parseSyncKey(key)
+            if (!p) continue
+            if (p.kind === 'bookmark') {
+                await deleteBookmark(p.contentHash, p.cfi)
+            } else if (p.kind === 'theme') {
+                await deleteThemeRecord(p.id)
+            } else if (p.kind === 'font') {
+                await deleteFontRecord(p.id)
+            } else if (p.kind === 'position') {
+                await deletePosition(p.contentHash, p.deviceId)
+            } else if (p.kind === 'book' && (p.field === 'delete' || p.field === 'meta')) {
+                purgedBooks.add(p.contentHash)
+            } else if (p.kind === 'device' && p.field === 'member') {
+                await deleteDevice(p.deviceId)
+            } else if (p.kind === 'settings') {
+                await deleteDeviceSettingsRecord(p.deviceId)
+            }
+        }
+        for (const ch of purgedBooks) {
+            const metaRec = await getSyncRecord(Keys.bookMeta(ch))
+            if (!metaRec) {
+                const book = await getBookByContentHash(ch)
+                if (book) await deleteBook(book.id)
+            }
+        }
+    }
+
+    async _gcLocalBlobs() {
+        try {
+            const [books, fonts, coverHashes, fontHashes] = await Promise.all([
+                getAllBookRecords(),
+                getAllFontRecords(),
+                getAllCoverBlobHashes(),
+                getAllFontBlobHashes(),
+            ])
+            const liveCovers = new Set()
+            for (const b of books) {
+                if (b?.coverHash) liveCovers.add(b.coverHash)
+                if (b?.coverDataHash) liveCovers.add(b.coverDataHash)
+            }
+            for (const ch of coverHashes) {
+                if (!liveCovers.has(ch)) await deleteCoverBlob(ch)
+            }
+            const liveFonts = new Set()
+            for (const f of fonts) {
+                if (f && !f.deleted && f.blobHash) liveFonts.add(f.blobHash)
+            }
+            for (const fh of fontHashes) {
+                if (!liveFonts.has(fh)) await deleteFontBlob(fh)
+            }
+        } catch (err) {
+            console.debug('Local blob GC skipped:', err)
+        }
+    }
+
+    async getCompactionStatus() {
+        const [allRecords, allDevices] = await Promise.all([
+            getAllSyncRecords(),
+            getAllDeviceRecords(),
+        ])
+        const activeDevices = []
+        let tombstoneCount = 0
+        let retiredDeviceCount = 0
+        for (const r of allRecords) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'device' && p.field === 'member') {
+                if (r.value?.active) activeDevices.push(p.deviceId)
+                else {
+                    retiredDeviceCount += 1
+                    tombstoneCount += 1
+                }
+            } else if (isPurgeableTombstone(r)) {
+                tombstoneCount += 1
+            } else if (p?.kind === 'book' && p.field === 'delete') {
+                const prop = Number(r.value?.proposedAt) || 0
+                const canc = Number(r.value?.cancelledAt) || 0
+                if (prop > 0 && prop > canc) tombstoneCount += 1
+            }
+        }
+
+        // Identify active peers that are behind our seen vector (blocking automatic compaction)
+        const devMap = new Map(allDevices.map(d => [d.deviceId, d]))
+        const selfSeen = this.gcState.seenMatrix[this.endpointId] || {}
+        const blockingPeers = []
+        if (tombstoneCount > retiredDeviceCount) {
+            for (const devId of activeDevices) {
+                if (devId === this.endpointId) continue
+                const peerRow = this.gcState.seenMatrix[devId] || {}
+                let behind = false
+                for (const [origin, sHlc] of Object.entries(selfSeen)) {
+                    const pHlc = peerRow[origin]
+                    if (!pHlc || hlcCompare(pHlc, sHlc) < 0) {
+                        behind = true
+                        break
+                    }
+                }
+                if (behind) {
+                    const dev = devMap.get(devId)
+                    blockingPeers.push({
+                        deviceId: devId,
+                        name: dev?.name || 'Paired Device',
+                        lastSeenAt: dev?.lastSeenAt || 0,
+                    })
+                }
+            }
+        }
+
+        return {
+            groupId: this.gcState.groupId || '',
+            gen: this.gcState.gen || 1,
+            tombstoneCount,
+            retiredDeviceCount,
+            blockingPeers,
+        }
+    }
+
+    /**
+     * Explicit Generation Rollover (triggered from Sync Settings "Compact & Clear History").
+     * Purges all tombstones, hidden globally-deleted books, retired devices, and old gcFloor,
+     * bumping `(gen, genId)` so online peers and gateways roll over cleanly.
+     */
+    async rollGeneration() {
+        const result = await this._withSyncLock(async () => {
+            await this._ensureGroupIdForPairingLocked()
+            const groupId = this.gcState.groupId
+            const newGen = (this.gcState.gen || 1) + 1
+            const newGenId = `${this.endpointId || 'local'}:${Date.now()}`
+
+            const [allRecords, allBooks] = await Promise.all([
+                getAllSyncRecords(),
+                getAllBookRecords(),
+            ])
+            const bookByHash = new Map(allBooks.map(b => [b.contentHash, b]))
+
+            const retiredDevices = new Set()
+            const purgeBooks = new Set()
+            for (const r of allRecords) {
+                const p = parseSyncKey(r.key)
+                if (!p) continue
+                if (p.kind === 'device' && p.field === 'member' && !r.value?.active) {
+                    retiredDevices.add(p.deviceId)
+                } else if (p.kind === 'book' && p.field === 'delete') {
+                    const prop = Number(r.value?.proposedAt) || 0
+                    const canc = Number(r.value?.cancelledAt) || 0
+                    const localBook = bookByHash.get(p.contentHash)
+                    if (r.value?.purged || (prop > 0 && prop > canc && (!localBook || localBook.hiddenLocally))) {
+                        purgeBooks.add(p.contentHash)
+                    }
+                }
+            }
+
+            const toDelete = []
+            for (const r of allRecords) {
+                const p = parseSyncKey(r.key)
+                if (!p) continue
+                if (isPurgeableTombstone(r)) {
+                    toDelete.push(r.key)
+                    continue
+                }
+                const ch = bookContentHashFromKey(r.key)
+                if (ch && purgeBooks.has(ch)) {
+                    toDelete.push(r.key)
+                    continue
+                }
+                if ((p.kind === 'device' || p.kind === 'settings') && retiredDevices.has(p.deviceId)) {
+                    toDelete.push(r.key)
+                    continue
+                }
+            }
+
+            if (toDelete.length > 0) {
+                await deleteSyncRecordsBatch(toDelete)
+                await this._cleanupMaterializedDeletedKeysLocked(toDelete)
+            }
+
+            // Reset gcState for the new generation
+            const selfRow = {}
+            const lastLocal = this.settings?.lastLocalHlc
+            if (lastLocal && !hlcIsZero(lastLocal) && lastLocal.node) {
+                selfRow[lastLocal.node] = lastLocal
+            }
+            this.gcState = normalizeGcState({
+                groupId,
+                gen: newGen,
+                genId: newGenId,
+                seenMatrix: this.endpointId && Object.keys(selfRow).length ? { [this.endpointId]: selfRow } : {},
+                gcFloor: {},
+            })
+            await saveGcState(this.gcState)
+
+            const latestSeq = await getLatestSyncSeq()
+            this.settings = {
+                ...this.settings,
+                lastGroupId: groupId,
+                lastGroupGen: newGen,
+                lastGroupGenId: newGenId,
+                lastSyncedSeq: latestSeq,
+            }
+            await saveSyncSettings(this.settings)
+
+            // Stamp surviving books with the new generation
+            const remainingBooks = await getAllBookRecords()
+            for (const b of remainingBooks) {
+                if (b?.contentHash && !b.hiddenLocally) {
+                    if (b.syncedGroupId !== groupId || b.syncedGen !== newGen) {
+                        await updateBookProgress(b.id, { syncedGroupId: groupId, syncedGen: newGen })
+                    }
+                }
+            }
+
+            // Clear per-peer delta seq cache since records were purged
+            this.peerLastRemoteSeq.clear()
+            this._savePeerCaches()
+
+            return { gen: newGen, purgedCount: toDelete.length }
+        })
+
+        await this._gcLocalBlobs()
+        this.callbacks.onLibraryChanged?.()
+        this.callbacks.onThemesOrFontsChanged?.()
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        if (this.node) {
+            this.syncAllPeers().catch(() => {})
+        }
+        return result
     }
 
     async _ensureSelfDeviceRecord({ reactivate = false } = {}) {
@@ -1976,6 +2476,7 @@ export class SyncManager {
             }
         }
         await this._ensureSelfDeviceRecord({ reactivate: true })
+        await this._withSyncLock(() => this._ensureGroupIdForPairingLocked())
 
         const secret = randomSecretBase64Url(16)
         const expiresAt = Date.now() + PAIRING_TTL_MS
@@ -2101,6 +2602,7 @@ export class SyncManager {
             if (this.relayUrl) this._setStatus('online')
         }
         const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
+        const hadNoGroup = !this.gcState.groupId
 
         if (this._activeTransport === 'gateway') {
             const gwId = this.node.gateway_endpoint_id?.() || ''
@@ -2129,6 +2631,7 @@ export class SyncManager {
                             targetId: ticket.endpointId,
                             secret: ticket.secret,
                             device: this._serializeDeviceWire(selfDev),
+                            ...this._gcHeaderSummary(),
                         }),
                         null,
                     )
@@ -2137,6 +2640,7 @@ export class SyncManager {
                 if (!gwHeader.ok) {
                     throw new Error(gwHeader.error || 'Gateway pairing failed')
                 }
+                if (hadNoGroup) this._justJoinedGroup = true
                 if (gwHeader.gateway?.deviceId) {
                     await this._recordPairedDevice(gwHeader.gateway.deviceId, {
                         ...gwHeader.gateway,
@@ -2165,6 +2669,7 @@ export class SyncManager {
                 v: PROTOCOL_VERSION,
                 secret: ticket.secret,
                 device: this._serializeDeviceWire(selfDev),
+                ...this._gcHeaderSummary(),
             }),
             null,
         )
@@ -2173,13 +2678,14 @@ export class SyncManager {
             throw new Error(header.error || 'Pairing rejected')
         }
 
+        if (hadNoGroup) this._justJoinedGroup = true
         const remoteDev = header.device || {}
         const peer = await this._recordPairedDevice(ticket.endpointId, {
             name: remoteDev.name || ticket.deviceName || 'Paired Device',
             color: remoteDev.color || ticket.deviceColor || '',
             relayUrl: remoteDev.relayUrl || ticket.relayUrl || '',
             isGateway: Boolean(remoteDev.isGateway || ticket.isGateway),
-        }, { push: true })
+        }, { push: !hadNoGroup })
 
         this.onlinePeers.add(peer.deviceId)
         this.callbacks.onPeerPaired?.(peer)
@@ -2208,12 +2714,13 @@ export class SyncManager {
             const existing = await getSyncRecord(Keys.devMember(this.endpointId))
             const tombstone = {
                 key: Keys.devMember(this.endpointId),
-                hlc: hlcTick(existing?.hlc, this.endpointId, Date.now()),
+                hlc: hlcTickMonotonic(this.settings?.lastLocalHlc, existing?.hlc, this.endpointId, Date.now()),
                 value: { active: false },
             }
             const payload = JSON.stringify({
                 type: 'SYNC_PATCH',
                 v: PROTOCOL_VERSION,
+                ...this._gcHeaderSummary(),
                 records: [tombstone],
             })
             await Promise.allSettled(
@@ -2226,7 +2733,32 @@ export class SyncManager {
             )
         }
 
+        const prevGroupId = this.gcState.groupId || this.settings?.lastGroupId || ''
+        const prevGroupGen = this.gcState.groupId ? (this.gcState.gen || 1) : (this.settings?.lastGroupGen || 1)
+        const prevGroupGenId = this.gcState.groupId ? (this.gcState.genId || '') : (this.settings?.lastGroupGenId || '')
+
         await this._withSyncLock(async () => {
+            // Preserve best-effort provenance on synced books so later rejoin can classify them
+            if (prevGroupId) {
+                const [books, syncRecs] = await Promise.all([
+                    getAllBookRecords(),
+                    getAllSyncRecords(),
+                ])
+                const syncedHashes = new Set()
+                for (const r of syncRecs) {
+                    const p = parseSyncKey(r.key)
+                    if (p?.kind === 'book' && p.field === 'meta') syncedHashes.add(p.contentHash)
+                }
+                for (const b of books) {
+                    if (b?.contentHash && syncedHashes.has(b.contentHash)) {
+                        await updateBookProgress(b.id, {
+                            syncedGroupId: prevGroupId,
+                            syncedGen: prevGroupGen,
+                        })
+                    }
+                }
+            }
+
             for (const peer of peers) {
                 await deleteDevice(peer.deviceId)
                 this.onlinePeers.delete(peer.deviceId)
@@ -2239,8 +2771,12 @@ export class SyncManager {
             const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
             if (oldEndpointId) await deleteDevice(oldEndpointId)
             await clearSyncRecords()
+            this.gcState = normalizeGcState(null)
+            await saveGcState(this.gcState)
         })
         this._savePeerCaches()
+        this._pendingRejoin = null
+        this._justJoinedGroup = false
 
         if (this.node) await this.stop()
         this.settings = {
@@ -2250,6 +2786,11 @@ export class SyncManager {
             gwSyncMode: 'off',
             secretKey: null,
             endpointId: '',
+            lastGroupId: prevGroupId,
+            lastGroupGen: prevGroupGen,
+            lastGroupGenId: prevGroupGenId,
+            lastSyncedSeq: 0,
+            lastLocalHlc: null,
         }
         await saveSyncSettings(this.settings)
         this._selfDevice = null
@@ -2374,11 +2915,13 @@ export class SyncManager {
         this.onlinePeers.add(actualPeerId)
 
         const selfDev = await this._ensureSelfDeviceRecord({ reactivate: true })
+        await this._withSyncLock(() => this._ensureGroupIdForPairingLocked())
         await responder.reply(JSON.stringify({
             type: 'PAIR_ACCEPT',
             v: PROTOCOL_VERSION,
             ok: true,
             device: this._serializeDeviceWire(selfDev),
+            ...this._gcHeaderSummary(),
         }), null)
 
         this.callbacks.onPeerPaired?.(peer)
@@ -2492,14 +3035,49 @@ export class SyncManager {
                 this._syncPeerLocalFiles(peerId, relayHint, remoteHash).catch(() => {})
             }
         }
+
+        const remoteGc = msg.gcState ? normalizeGcState(msg.gcState) : null
+        let triggerCatchUp = false
+        let step1Push = []
+        let compactedAny = false
+
+        await this._withSyncLock(async () => {
+            if (remoteGc && remoteGc.groupId) {
+                if (this.gcState.groupId && this.gcState.groupId === remoteGc.groupId) {
+                    const gcmp = genCompare(this.gcState, remoteGc)
+                    if (gcmp === 0) {
+                        const merged = mergeGcStateSameGen(this.gcState, remoteGc, this.endpointId)
+                        if (merged.changed) {
+                            this.gcState = merged.state
+                            await saveGcState(this.gcState)
+                        }
+                        const comp = await this._runCompactionLocked()
+                        step1Push = comp.step1Written
+                        compactedAny = comp.deletedCount > 0
+                    } else if (gcmp < 0) {
+                        triggerCatchUp = true
+                    }
+                } else if (!this.gcState.groupId) {
+                    triggerCatchUp = true
+                }
+            }
+        })
+
         const [localFileHashes, snap] = await Promise.all([
             this._localFileHashes(),
             this._loadSyncSnapshot(),
         ])
         const localFilesHash = await computeLocalFilesHash(localFileHashes)
 
+        const sameGen = Boolean(
+            remoteGc
+            && this.gcState.groupId
+            && remoteGc.groupId === this.gcState.groupId
+            && genCompare(this.gcState, remoteGc) === 0,
+        )
+
         let deltaRecords = null
-        if (typeof msg.sinceSeq === 'number' && Number.isFinite(msg.sinceSeq) && msg.sinceSeq >= 0 && msg.sinceSeq < snap.seq) {
+        if (sameGen && typeof msg.sinceSeq === 'number' && Number.isFinite(msg.sinceSeq) && msg.sinceSeq >= 0 && msg.sinceSeq < snap.seq) {
             const { records, overflow } = await getSyncRecordsSinceSeq(msg.sinceSeq, RECORD_BATCH_SIZE)
             if (!overflow && records.length > 0) {
                 deltaRecords = records.map(stripSeq)
@@ -2515,8 +3093,23 @@ export class SyncManager {
             rootHash: snap.rootHash,
             localFilesHash,
             seq: snap.seq,
+            gcState: this.gcState,
             ...(deltaRecords ? { deltaRecords } : {}),
         }), null)
+
+        if (compactedAny) {
+            this._gcLocalBlobs().catch(() => {})
+            this.callbacks.onLibraryChanged?.()
+            this.callbacks.onThemesOrFontsChanged?.()
+        }
+        if (step1Push.length > 0) {
+            this._pushRecordsToOnlinePeers(step1Push).catch(() => {})
+        }
+        if (triggerCatchUp && !this._pendingRejoin) {
+            setTimeout(() => {
+                this.syncWithPeer(peerId).catch(() => {})
+            }, 100)
+        }
     }
 
     async _handleSyncBuckets(msg, responder) {
@@ -2554,6 +3147,33 @@ export class SyncManager {
     }
 
     async _handleSyncPatch(peerId, msg, responder) {
+        if (this._pendingRejoin) {
+            await responder.reply(JSON.stringify({
+                ok: false,
+                v: PROTOCOL_VERSION,
+                genMismatch: true,
+                ...this._gcHeaderSummary(),
+                error: 'Peer is awaiting reconciliation',
+            }), null)
+            return
+        }
+        const remoteGroupId = typeof msg.groupId === 'string' ? msg.groupId.trim() : ''
+        const remoteGen = { gen: Number(msg.gen) || 1, genId: typeof msg.genId === 'string' ? msg.genId : '' }
+        if (this.gcState.groupId && remoteGroupId) {
+            if (remoteGroupId !== this.gcState.groupId || genCompare(this.gcState, remoteGen) !== 0) {
+                await responder.reply(JSON.stringify({
+                    ok: false,
+                    v: PROTOCOL_VERSION,
+                    genMismatch: true,
+                    ...this._gcHeaderSummary(),
+                    error: 'Sync generation mismatch',
+                }), null)
+                if (remoteGroupId === this.gcState.groupId && genCompare(this.gcState, remoteGen) < 0) {
+                    setTimeout(() => { this.syncWithPeer(peerId).catch(() => {}) }, 100)
+                }
+                return
+            }
+        }
         const records = Array.isArray(msg.records) ? msg.records : []
         await this._applyIncomingRecords(peerId, records, {
             onPersisted: () => responder.reply(JSON.stringify({ ok: true, v: PROTOCOL_VERSION }), null),
@@ -3004,14 +3624,16 @@ export class SyncManager {
         }
     }
 
-    async syncWithPeer(peerId) {
-        if (!this.node || this.syncingPeers.has(peerId)) return false
+    async syncWithPeer(peerId, { _isFollowUp = false } = {}) {
+        if (!this.node || this.syncingPeers.has(peerId) || this._pendingRejoin) return false
         const peer = await getPeer(peerId)
         if (!peer) return false
 
         const seqAtStart = this._localChangeSeq
         this.syncingPeers.add(peerId)
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        let triggerFollowUp = false
 
         try {
             this.peerErrors.delete(peerId)
@@ -3026,7 +3648,7 @@ export class SyncManager {
                 ? this.peerLastRemoteSeq.get(peerId)
                 : null
 
-            // 1. 1-RTT SYNC_HELLO
+            // 1. 1-RTT SYNC_HELLO (carries out-of-band gcState)
             const helloResp = await this.node.send_rpc(
                 peerId,
                 relayHint,
@@ -3037,6 +3659,7 @@ export class SyncManager {
                     isGateway: false,
                     rootHash: snap.rootHash,
                     localFilesHash,
+                    gcState: this.gcState,
                     ...(sinceSeq !== null ? { sinceSeq } : {}),
                 }),
                 null,
@@ -3058,6 +3681,58 @@ export class SyncManager {
                 if (freshPeer) await saveDevice({ ...freshPeer, lastSeenAt: Date.now() })
             })
 
+            const remoteGc = helloAck.gcState ? normalizeGcState(helloAck.gcState) : null
+
+            // Check generation / group alignment BEFORE exchanging or merging any records
+            if (remoteGc && remoteGc.groupId) {
+                if (!this.gcState.groupId) {
+                    const prevGid = this.settings?.lastGroupId || ''
+                    const prevGen = {
+                        gen: this.settings?.lastGroupGen || 1,
+                        genId: this.settings?.lastGroupGenId || '',
+                    }
+                    const isStaleRejoin = Boolean(
+                        prevGid && prevGid === remoteGc.groupId && genCompare(prevGen, remoteGc) < 0,
+                    )
+                    this._justJoinedGroup = false
+                    await this._catchUpOrReconcileFromPeer(peerId, relayHint, remoteGc, { isStaleRejoin })
+                    return true
+                }
+                if (this.gcState.groupId === remoteGc.groupId) {
+                    const gcmp = genCompare(this.gcState, remoteGc)
+                    if (gcmp < 0) {
+                        await this._catchUpOrReconcileFromPeer(peerId, relayHint, remoteGc, { isStaleRejoin: true })
+                        return true
+                    }
+                    if (gcmp > 0) {
+                        // Peer is behind our generation; wait for it to catch up from us
+                        return true
+                    }
+                }
+            } else if (this.gcState.groupId && (!remoteGc || !remoteGc.groupId)) {
+                // Brand-new peer has not adopted our groupId yet; let it run reconciliation first
+                return true
+            }
+
+            // Same generation: merge remote gcState & run local compaction
+            let step1Push = []
+            let compactedAny = false
+            if (remoteGc && remoteGc.groupId && this.gcState.groupId === remoteGc.groupId) {
+                await this._withSyncLock(async () => {
+                    const merged = mergeGcStateSameGen(this.gcState, remoteGc, this.endpointId)
+                    if (merged.changed) {
+                        this.gcState = merged.state
+                        await saveGcState(this.gcState)
+                    }
+                    const comp = await this._runCompactionLocked()
+                    step1Push = comp.step1Written
+                    compactedAny = comp.deletedCount > 0
+                })
+                if (compactedAny || step1Push.length > 0) {
+                    snap = await this._loadSyncSnapshot()
+                }
+            }
+
             if (typeof helloAck.seq === 'number') {
                 this.peerLastRemoteSeq.set(peerId, helloAck.seq)
                 this._savePeerCaches()
@@ -3070,8 +3745,32 @@ export class SyncManager {
                 await this._syncPeerLocalFiles(peerId, relayHint, helloAck.localFilesHash)
             }
 
-            // Fast path: identical rootHash -> DONE in 1 RTT!
+            // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
             if (helloAck.rootHash && helloAck.rootHash === snap.rootHash) {
+                if (remoteGc && remoteGc.groupId && this.gcState.groupId === remoteGc.groupId) {
+                    await this._withSyncLock(async () => {
+                        const adv = advanceSelfSeenFromPeer(this.gcState, this.endpointId, peerId, remoteGc)
+                        if (adv.changed) {
+                            this.gcState = adv.state
+                            await saveGcState(this.gcState)
+                        }
+                        if (this.settings && snap.seq > (this.settings.lastSyncedSeq || 0)) {
+                            this.settings = { ...this.settings, lastSyncedSeq: snap.seq }
+                            await saveSyncSettings(this.settings)
+                        }
+                        const comp = await this._runCompactionLocked()
+                        if (comp.step1Written.length > 0) step1Push.push(...comp.step1Written)
+                        if (comp.deletedCount > 0) compactedAny = true
+                    })
+                }
+                if (compactedAny) {
+                    this._gcLocalBlobs().catch(() => {})
+                    this.callbacks.onLibraryChanged?.()
+                    this.callbacks.onThemesOrFontsChanged?.()
+                }
+                if (step1Push.length > 0) {
+                    this._pushRecordsToOnlinePeers(step1Push).catch(() => {})
+                }
                 this._markPeerAckedUpTo(peerId, seqAtStart)
                 this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
                 return true
@@ -3091,9 +3790,11 @@ export class SyncManager {
             const bucketsAck = JSON.parse(bucketsResp.headerJson)
             if (!bucketsAck.ok) throw new Error(bucketsAck.error || 'SYNC_BUCKETS failed')
 
+            const peerCompactedFloor = remoteGc ? computeCompactedFloor(remoteGc, peerId) : {}
             const diffBuckets = bucketsAck.diffBuckets || {}
             const wantKeys = []
             const pushRecords = []
+            const localCompactedDeletes = []
 
             for (const [idxStr, peerKeyMap] of Object.entries(diffBuckets)) {
                 const idx = Number(idxStr)
@@ -3108,9 +3809,23 @@ export class SyncManager {
                     if (peerH) wantKeys.push(k)
                     if (ourH) {
                         const rec = snap.byKey.get(k)
-                        if (rec) pushRecords.push(stripSeq(rec))
+                        if (rec) {
+                            if (!peerH && isHlcAtOrBelowFloor(rec.hlc, peerCompactedFloor)) {
+                                localCompactedDeletes.push(k)
+                            } else {
+                                pushRecords.push(stripSeq(rec))
+                            }
+                        }
                     }
                 }
+            }
+
+            if (localCompactedDeletes.length > 0) {
+                await this._withSyncLock(async () => {
+                    await deleteSyncRecordsBatch(localCompactedDeletes)
+                    await this._cleanupMaterializedDeletedKeysLocked(localCompactedDeletes)
+                })
+                compactedAny = true
             }
 
             // 3. Pull missing/differing records from peer in bounded chunks, then apply atomically
@@ -3146,12 +3861,30 @@ export class SyncManager {
                     JSON.stringify({
                         type: 'SYNC_PATCH',
                         v: PROTOCOL_VERSION,
+                        ...this._gcHeaderSummary(),
                         records: chunk,
                     }),
                     null,
                 )
                 const patchAck = JSON.parse(patchResp.headerJson)
-                if (!patchAck.ok) throw new Error(patchAck.error || 'SYNC_PATCH failed')
+                if (!patchAck.ok) {
+                    if (patchAck.genMismatch) break
+                    throw new Error(patchAck.error || 'SYNC_PATCH failed')
+                }
+            }
+
+            if (compactedAny) {
+                this._gcLocalBlobs().catch(() => {})
+                this.callbacks.onLibraryChanged?.()
+                this.callbacks.onThemesOrFontsChanged?.()
+            }
+            if (step1Push.length > 0) {
+                this._pushRecordsToOnlinePeers(step1Push).catch(() => {})
+            }
+
+            // Follow-up 1-RTT SYNC_HELLO to confirm rootHash match and advance seenMatrix
+            if (!_isFollowUp && (pulledRecords.length > 0 || pushRecords.length > 0 || localCompactedDeletes.length > 0)) {
+                triggerFollowUp = true
             }
 
             this._markPeerAckedUpTo(peerId, seqAtStart)
@@ -3167,7 +3900,408 @@ export class SyncManager {
         } finally {
             this.syncingPeers.delete(peerId)
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            if (triggerFollowUp && !this._pendingRejoin) {
+                this.syncWithPeer(peerId, { _isFollowUp: true }).catch(() => {})
+            }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Generation Snapshot Catch-Up & Interactive Rejoin Reconciliation
+    // -------------------------------------------------------------------------
+
+    async _fetchFullSnapshotFromPeer(peerId, relayHint) {
+        const bucketsResp = await this.node.send_rpc(
+            peerId,
+            relayHint,
+            JSON.stringify({
+                type: 'SYNC_BUCKETS',
+                v: PROTOCOL_VERSION,
+                bucketHashes: new Array(64).fill(''),
+            }),
+            null,
+        )
+        const bucketsAck = JSON.parse(bucketsResp.headerJson)
+        if (!bucketsAck.ok) throw new Error(bucketsAck.error || 'Snapshot SYNC_BUCKETS failed')
+
+        const allKeys = []
+        for (const keyMap of Object.values(bucketsAck.diffBuckets || {})) {
+            if (keyMap && typeof keyMap === 'object') {
+                allKeys.push(...Object.keys(keyMap))
+            }
+        }
+        const records = []
+        for (let i = 0; i < allKeys.length; i += RECORD_BATCH_SIZE) {
+            const chunk = allKeys.slice(i, i + RECORD_BATCH_SIZE)
+            const getResp = await this.node.send_rpc(
+                peerId,
+                relayHint,
+                JSON.stringify({
+                    type: 'GET_RECORDS',
+                    v: PROTOCOL_VERSION,
+                    keys: chunk,
+                }),
+                null,
+            )
+            const getAck = JSON.parse(getResp.headerJson)
+            if (!getAck.ok) throw new Error(getAck.error || 'Snapshot GET_RECORDS failed')
+            if (Array.isArray(getAck.records)) {
+                records.push(...getAck.records)
+            }
+        }
+        return records
+    }
+
+    async _catchUpOrReconcileFromPeer(peerId, relayHint, remoteGc, { isStaleRejoin = false } = {}) {
+        const remoteRecords = await this._fetchFullSnapshotFromPeer(peerId, relayHint)
+
+        // Extract live (non-deleted) books from remote snapshot
+        const remoteDeleted = new Set()
+        const remoteMeta = new Map()
+        for (const r of remoteRecords) {
+            const p = parseSyncKey(r.key)
+            if (!p || p.kind !== 'book') continue
+            if (p.field === 'delete') {
+                const prop = Number(r.value?.proposedAt) || 0
+                const canc = Number(r.value?.cancelledAt) || 0
+                if (r.value?.purged || (prop > 0 && prop > canc)) {
+                    remoteDeleted.add(p.contentHash)
+                }
+            } else if (p.field === 'meta') {
+                remoteMeta.set(p.contentHash, normalizeBookMetaValue(r.value))
+            }
+        }
+        const remoteBooks = new Map()
+        for (const [ch, meta] of remoteMeta.entries()) {
+            if (!remoteDeleted.has(ch)) remoteBooks.set(ch, meta)
+        }
+
+        const [localBooksAll, localSyncRecords] = await Promise.all([
+            getAllBookRecords(),
+            getAllSyncRecords(),
+        ])
+        const localSyncMap = new Map(localSyncRecords.map(r => [r.key, r]))
+        const localLiveBooks = localBooksAll.filter(b => b?.contentHash && !b.hiddenLocally && !isBookGloballyDeleted(b))
+        const localHashSet = new Set(localLiveBooks.map(b => b.contentHash))
+
+        const remoteOnlyBooks = []
+        for (const [ch, meta] of remoteBooks.entries()) {
+            if (!localHashSet.has(ch)) {
+                remoteOnlyBooks.push({
+                    contentHash: ch,
+                    title: meta.title || 'Untitled',
+                    author: meta.author || '',
+                })
+            }
+        }
+
+        const lastSyncedSeq = this.settings?.lastSyncedSeq || 0
+        const localOnlyBooks = []
+        for (const b of localLiveBooks) {
+            if (remoteBooks.has(b.contentHash)) continue
+            const metaRec = localSyncMap.get(Keys.bookMeta(b.contentHash))
+            const wasPreviouslySynced = Boolean(
+                isStaleRejoin && (
+                    (b.syncedGroupId === remoteGc.groupId && (b.syncedGen || 0) < remoteGc.gen)
+                    || (metaRec && (metaRec.seq || 0) <= lastSyncedSeq)
+                ),
+            )
+            localOnlyBooks.push({
+                contentHash: b.contentHash,
+                bookId: b.id,
+                title: b.title || 'Untitled',
+                author: b.author || '',
+                hasFile: Boolean(b.hasFile),
+                previouslySynced: wasPreviouslySynced,
+                defaultKeep: !wasPreviouslySynced,
+            })
+        }
+
+        const session = {
+            peerId,
+            remoteGc,
+            remoteRecords,
+            remoteBooks,
+            remoteOnlyBooks,
+            localOnlyBooks,
+            isStaleRejoin,
+            fromGen: this.gcState.groupId ? (this.gcState.gen || 1) : (this.settings?.lastGroupGen || 0),
+        }
+
+        // Silent fast path: no local-only books to decide on, or brand-new device pairing into an empty group
+        if (localOnlyBooks.length === 0) {
+            await this._commitReconciliation(session, [])
+            return
+        }
+        if (!isStaleRejoin && remoteBooks.size === 0) {
+            await this._commitReconciliation(session, localOnlyBooks.map(b => b.contentHash))
+            return
+        }
+
+        this._pendingRejoin = session
+        if (this.callbacks.onRejoinReconcile) {
+            this.callbacks.onRejoinReconcile({
+                isStaleRejoin,
+                fromGen: session.fromGen,
+                toGen: remoteGc.gen,
+                remoteOnlyBooks,
+                localOnlyBooks,
+            })
+        } else {
+            // Fallback if no UI handler is attached: apply default selections
+            const defaults = localOnlyBooks.filter(b => b.defaultKeep).map(b => b.contentHash)
+            await this.resolveRejoinReconciliation(defaults)
+        }
+    }
+
+    async resolveRejoinReconciliation(keepContentHashes = []) {
+        const session = this._pendingRejoin
+        this._pendingRejoin = null
+        if (!session) return
+        await this._commitReconciliation(session, keepContentHashes)
+    }
+
+    async _commitReconciliation(session, keepContentHashes = []) {
+        const { peerId, remoteGc, remoteRecords, remoteBooks, localOnlyBooks, isStaleRejoin } = session
+        const keepSet = new Set(keepContentHashes || [])
+        const survivingBookHashes = new Set([...remoteBooks.keys(), ...keepSet])
+
+        await this._withSyncLock(async () => {
+            const now = Date.now()
+            const myId = this.endpointId || 'local'
+            const lastSyncedSeq = this.settings?.lastSyncedSeq || 0
+            let lastLocal = this.settings?.lastLocalHlc || null
+
+            const tickLocal = keyHlc => {
+                const h = hlcTickMonotonic(lastLocal, keyHlc, myId, now)
+                lastLocal = hlcMax(lastLocal, h)
+                return h
+            }
+
+            // 1. Capture genuine offline edits before replacing syncRecords
+            const prevSyncRecords = await getAllSyncRecords()
+            const stashedRecords = []
+            for (const r of prevSyncRecords) {
+                const isOfflineEdit = isStaleRejoin
+                    ? (r.seq || 0) > lastSyncedSeq
+                    : true
+                if (!isOfflineEdit) continue
+                const p = parseSyncKey(r.key)
+                if (!p) continue
+                if (p.kind === 'position' || p.kind === 'bookmark') {
+                    if (survivingBookHashes.has(p.contentHash)) stashedRecords.push(r)
+                } else if (p.kind === 'book' && p.field === 'completed') {
+                    if (survivingBookHashes.has(p.contentHash)) stashedRecords.push(r)
+                } else if (p.kind === 'theme' || p.kind === 'font') {
+                    if (!r.value?.deleted) stashedRecords.push(r)
+                } else if (p.kind === 'settings' && p.deviceId === myId) {
+                    stashedRecords.push(r)
+                }
+            }
+
+            // 2. Delete unchecked local-only books locally (never pushed -> zero resurrection)
+            for (const item of localOnlyBooks) {
+                if (!keepSet.has(item.contentHash)) {
+                    await deleteBook(item.bookId)
+                }
+            }
+
+            // 3. Build authoritative record map starting from remote snapshot
+            const finalMap = new Map()
+            for (const r of remoteRecords) {
+                if (r?.key && r?.hlc) finalMap.set(r.key, stripSeq(r))
+            }
+
+            // Ensure our own device records exist in the new generation
+            const selfMemberKey = Keys.devMember(myId)
+            if (!finalMap.has(selfMemberKey) || !finalMap.get(selfMemberKey).value?.active) {
+                finalMap.set(selfMemberKey, {
+                    key: selfMemberKey,
+                    hlc: tickLocal(finalMap.get(selfMemberKey)?.hlc),
+                    value: { active: true },
+                })
+            }
+            const selfProfileKey = Keys.devProfile(myId)
+            if (!finalMap.has(selfProfileKey)) {
+                finalMap.set(selfProfileKey, {
+                    key: selfProfileKey,
+                    hlc: tickLocal(null),
+                    value: {
+                        name: this.settings?.deviceName || guessDefaultDeviceName(),
+                        color: this.settings?.deviceColor || '',
+                        isGateway: false,
+                    },
+                })
+            }
+            const selfRelayKey = Keys.devRelay(myId)
+            const effectiveRelay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
+            if (!finalMap.has(selfRelayKey)) {
+                finalMap.set(selfRelayKey, {
+                    key: selfRelayKey,
+                    hlc: tickLocal(null),
+                    value: { relayUrl: effectiveRelay },
+                })
+            }
+
+            // 4. Add checked local-only books with fresh monotonic HLCs in the new generation
+            for (const item of localOnlyBooks) {
+                if (!keepSet.has(item.contentHash)) continue
+                const book = await getBookByContentHash(item.contentHash)
+                if (!book) continue
+                const ch = book.contentHash
+                finalMap.set(Keys.bookMeta(ch), {
+                    key: Keys.bookMeta(ch),
+                    hlc: tickLocal(book.metaHlc),
+                    value: normalizeBookMetaValue(book),
+                })
+                if (book.completed) {
+                    finalMap.set(Keys.bookCompleted(ch), {
+                        key: Keys.bookCompleted(ch),
+                        hlc: tickLocal(book.completedHlc),
+                        value: { completed: true },
+                    })
+                }
+                let coverHash = book.coverHash || null
+                if (book.coverDataUrl && (!coverHash || !(await hasCoverBlob(coverHash)))) {
+                    const compressed = await compressCoverForSync(book.coverDataUrl)
+                    if (compressed) {
+                        coverHash = compressed.hash
+                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                    }
+                }
+                if (coverHash) {
+                    finalMap.set(Keys.bookCover(ch), {
+                        key: Keys.bookCover(ch),
+                        hlc: tickLocal(book.coverHlc),
+                        value: { coverHash },
+                    })
+                }
+                const positions = await getPositionsForBook(ch)
+                for (const pos of positions) {
+                    if (!pos?.cfi || !pos?.deviceId) continue
+                    const pk = Keys.position(ch, pos.deviceId)
+                    finalMap.set(pk, {
+                        key: pk,
+                        hlc: tickLocal(pos.hlc),
+                        value: normalizePositionValue(pos),
+                    })
+                }
+                const allBms = await getAllBookmarks()
+                for (const bm of allBms) {
+                    if (bm?.contentHash === ch && bm.cfi && !bm.deleted) {
+                        const bk = Keys.bookmark(ch, bm.cfi)
+                        finalMap.set(bk, {
+                            key: bk,
+                            hlc: tickLocal(bm.hlc),
+                            value: normalizeBookmarkValue(bm),
+                        })
+                    }
+                }
+            }
+
+            // 5. Re-merge stashed offline edits (re-stamped with monotonic HLC if needed)
+            for (const st of stashedRecords) {
+                const existing = finalMap.get(st.key) || null
+                const candidate = {
+                    key: st.key,
+                    hlc: isStaleRejoin ? tickLocal(existing?.hlc || st.hlc) : (existing ? st.hlc : tickLocal(st.hlc)),
+                    value: st.value,
+                }
+                const { record, changed } = mergeSyncRecord(existing, candidate)
+                if (changed && record) {
+                    finalMap.set(record.key, record)
+                }
+            }
+
+            // 6. Atomically replace syncRecords
+            const finalList = Array.from(finalMap.values())
+            const { seq: newSeq, written } = await replaceSyncRecordsBatch(finalList)
+
+            // 7. Clean up materialized IndexedDB items dropped by the snapshot
+            const allBooksNow = await getAllBookRecords()
+            for (const b of allBooksNow) {
+                if (b?.contentHash && !finalMap.has(Keys.bookMeta(b.contentHash))) {
+                    await deleteBook(b.id)
+                }
+            }
+            const allBmsNow = await getAllBookmarks()
+            for (const bm of allBmsNow) {
+                if (bm?.contentHash && bm.cfi && !finalMap.has(Keys.bookmark(bm.contentHash, bm.cfi))) {
+                    await deleteBookmark(bm.contentHash, bm.cfi)
+                }
+            }
+            const allThemesNow = await getAllThemeRecords()
+            for (const t of allThemesNow) {
+                if (t?.id && !finalMap.has(Keys.theme(t.id))) {
+                    await deleteThemeRecord(t.id)
+                }
+            }
+            const allFontsNow = await getAllFontRecords()
+            for (const f of allFontsNow) {
+                if (f?.id && !finalMap.has(Keys.font(f.id))) {
+                    await deleteFontRecord(f.id)
+                }
+            }
+            const allDevsNow = await getAllDeviceRecords()
+            for (const d of allDevsNow) {
+                if (d?.deviceId && d.deviceId !== myId && !finalMap.has(Keys.devMember(d.deviceId))) {
+                    await deleteDevice(d.deviceId)
+                }
+            }
+
+            // 8. Project all snapshot records onto materialized IndexedDB stores
+            await this._projectRecordsLocked(written, { sourcePeerId: peerId })
+
+            // Stamp surviving books with the new group/gen provenance
+            const postBooks = await getAllBookRecords()
+            for (const b of postBooks) {
+                if (b?.contentHash && !b.hiddenLocally) {
+                    if (b.syncedGroupId !== remoteGc.groupId || b.syncedGen !== remoteGc.gen) {
+                        await updateBookProgress(b.id, {
+                            syncedGroupId: remoteGc.groupId,
+                            syncedGen: remoteGc.gen,
+                        })
+                    }
+                }
+            }
+
+            // 9. Adopt remote generation & gcState
+            let nextGc = normalizeGcState({
+                groupId: remoteGc.groupId,
+                gen: remoteGc.gen,
+                genId: remoteGc.genId,
+                seenMatrix: remoteGc.seenMatrix,
+                gcFloor: remoteGc.gcFloor,
+            })
+            nextGc = advanceSelfSeenFromPeer(nextGc, myId, peerId, remoteGc).state
+            for (const rec of finalList) {
+                if (rec.hlc?.node === myId) {
+                    nextGc = recordSelfLocalWrite(nextGc, myId, rec.hlc).state
+                }
+            }
+            this.gcState = nextGc
+            await saveGcState(this.gcState)
+
+            this.settings = {
+                ...this.settings,
+                lastLocalHlc: lastLocal,
+                lastGroupId: remoteGc.groupId,
+                lastGroupGen: remoteGc.gen,
+                lastGroupGenId: remoteGc.genId,
+                lastSyncedSeq: newSeq,
+            }
+            await saveSyncSettings(this.settings)
+            this.peerLastRemoteSeq.delete(peerId)
+            this._savePeerCaches()
+        })
+
+        await this._gcLocalBlobs()
+        this.callbacks.onLibraryChanged?.()
+        this.callbacks.onThemesOrFontsChanged?.()
+        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+
+        // Follow up with a normal sync to push kept local books & fetch missing covers/fonts
+        this.syncWithPeer(peerId).catch(() => {})
     }
 
     // -------------------------------------------------------------------------
@@ -3328,6 +4462,7 @@ export class SyncManager {
             const payload = JSON.stringify({
                 type: 'SYNC_PATCH',
                 v: PROTOCOL_VERSION,
+                ...this._gcHeaderSummary(),
                 records: chunk,
             })
             const results = await Promise.allSettled(targets.map(peer =>

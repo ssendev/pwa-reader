@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -16,9 +17,11 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::model::{
-    Hlc, PROTOCOL_VERSION, ParsedKey, SyncRecord, WirePairDevice, compute_local_files_hash,
-    constant_time_eq, encode_pairing_code, key_book_delack, key_dev_member, key_dev_profile,
-    key_dev_relay, now_ms, parse_pairing_code, parse_sync_key, sha256_hex,
+    GcState, Hlc, NUM_BUCKETS, PROTOCOL_VERSION, ParsedKey, SyncRecord, WirePairDevice,
+    advance_self_seen_from_peer, compute_compacted_floor, compute_local_files_hash,
+    constant_time_eq, encode_pairing_code, gen_compare, is_hlc_at_or_below_floor, key_book_delack,
+    key_dev_member, key_dev_profile, key_dev_relay, merge_gc_state_same_gen, normalize_gc_state,
+    now_ms, parse_pairing_code, parse_sync_key, record_self_local_write, sha256_hex,
 };
 use crate::storage::Store;
 use crate::wire::{
@@ -120,6 +123,10 @@ impl Gateway {
 
         let _ = tokio::time::timeout(Duration::from_secs(10), gw.endpoint.online()).await;
         gw.ensure_self_device_records(false).await;
+        {
+            let mut store = gw.store.lock().await;
+            let _ = store.ensure_gc_state_initialized(&gw.endpoint_id);
+        }
 
         // Accept incoming Iroh connections
         let gw_accept = Arc::clone(&gw);
@@ -365,6 +372,10 @@ impl Gateway {
         let expires_at = now_ms() + PAIRING_TTL_MS;
 
         let self_dev = self.ensure_self_device_records(true).await;
+        {
+            let mut store = self.store.lock().await;
+            let _ = store.ensure_group_id_for_pairing();
+        }
         let relay = self.relay_url();
         let (gw_url, gw_shared) = if let Some(ref local_gw) = self.local_gateway_url {
             (local_gw.clone(), false)
@@ -398,6 +409,11 @@ impl Gateway {
         }
 
         let self_dev = self.ensure_self_device_records(true).await;
+        let gc_hdr = {
+            let store = self.store.lock().await;
+            let gc = store.gc_state();
+            (gc.group_id.clone(), gc.generation, gc.gen_id.clone())
+        };
         let (resp_header, _) = self
             .send_rpc(
                 &ticket.endpoint_id,
@@ -411,6 +427,9 @@ impl Gateway {
                     "v": PROTOCOL_VERSION,
                     "secret": ticket.secret,
                     "device": self_dev,
+                    "groupId": gc_hdr.0,
+                    "gen": gc_hdr.1,
+                    "genId": gc_hdr.2,
                 })
                 .to_string(),
                 &[],
@@ -927,6 +946,13 @@ impl Gateway {
             )
             .await;
 
+        let gc_hdr = {
+            let mut store = self.store.lock().await;
+            let _ = store.ensure_group_id_for_pairing();
+            let gc = store.gc_state();
+            (gc.group_id.clone(), gc.generation, gc.gen_id.clone())
+        };
+
         Self::reply(
             send,
             &json!({
@@ -934,6 +960,9 @@ impl Gateway {
                 "v": PROTOCOL_VERSION,
                 "ok": true,
                 "device": self_dev,
+                "groupId": gc_hdr.0,
+                "gen": gc_hdr.1,
+                "genId": gc_hdr.2,
             }),
             &[],
         )
@@ -1070,25 +1099,70 @@ impl Gateway {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let since_seq = msg.get("sinceSeq").and_then(|v| v.as_u64());
+        let remote_gc: Option<GcState> = msg
+            .get("gcState")
+            .and_then(|v| serde_json::from_value::<GcState>(v.clone()).ok())
+            .map(|g| normalize_gc_state(&g));
 
-        let (local_files_hash, root_hash, seq, delta_records) = {
-            let store = self.store.lock().await;
+        let mut trigger_catch_up = false;
+        let mut step1_forward: Vec<SyncRecord> = Vec::new();
+
+        let (local_files_hash, root_hash, seq, gc_state_out, delta_records) = {
+            let mut store = self.store.lock().await;
+            let mut same_gen = false;
+
+            if let Some(ref rgc) = remote_gc {
+                if !rgc.group_id.is_empty() {
+                    let local_gid = store.gc_state().group_id.clone();
+                    if local_gid.is_empty() {
+                        trigger_catch_up = true;
+                    } else if local_gid == rgc.group_id {
+                        let lg = store.gc_state().generation;
+                        let lgid = store.gc_state().gen_id.clone();
+                        match gen_compare(lg, &lgid, rgc.generation, &rgc.gen_id) {
+                            Ordering::Equal => {
+                                same_gen = true;
+                                if merge_gc_state_same_gen(
+                                    store.gc_state_mut(),
+                                    rgc,
+                                    &self.endpoint_id,
+                                ) {
+                                    let _ = store.persist_gc_state();
+                                }
+                                if let Ok((step1, _)) = store.run_compaction(&self.endpoint_id) {
+                                    step1_forward = step1;
+                                }
+                            }
+                            Ordering::Less => {
+                                trigger_catch_up = true;
+                            }
+                            Ordering::Greater => {}
+                        }
+                    }
+                }
+            }
+
             let fh = compute_local_files_hash(&store.local_file_hashes());
             let sh = store.compute_hashes();
             let cur_seq = store.current_seq();
-            let delta = since_seq.and_then(|s| {
-                if s < cur_seq {
-                    let (recs, overflow) = store.records_since_seq(s, RECORD_BATCH_SIZE);
-                    if !overflow && !recs.is_empty() {
-                        Some(recs)
+            let gc_snap = store.gc_state().clone();
+            let delta = if same_gen {
+                since_seq.and_then(|s| {
+                    if s < cur_seq {
+                        let (recs, overflow) = store.records_since_seq(s, RECORD_BATCH_SIZE);
+                        if !overflow && !recs.is_empty() {
+                            Some(recs)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
-                }
-            });
-            (fh, sh.root_hash, cur_seq, delta)
+                })
+            } else {
+                None
+            };
+            (fh, sh.root_hash, cur_seq, gc_snap, delta)
         };
 
         let mut reply_obj = json!({
@@ -1100,6 +1174,7 @@ impl Gateway {
             "rootHash": root_hash,
             "localFilesHash": local_files_hash,
             "seq": seq,
+            "gcState": gc_state_out,
         });
         if let Some(dr) = delta_records {
             if let Some(map) = reply_obj.as_object_mut() {
@@ -1107,6 +1182,18 @@ impl Gateway {
             }
         }
         Self::reply(send, &reply_obj, &[]).await;
+
+        if !step1_forward.is_empty() {
+            self.forward_records_to_other_peers("", &step1_forward).await;
+        }
+        if trigger_catch_up {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                gw.sync_with_peer(&pid).await;
+            });
+        }
 
         if let Some(rfh) = remote_files_hash {
             let gw = Arc::clone(self);
@@ -1178,6 +1265,59 @@ impl Gateway {
     }
 
     async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
+        let remote_gid = msg
+            .get("groupId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let remote_gen = msg.get("gen").and_then(|v| v.as_u64()).unwrap_or(1);
+        let remote_gen_id = msg.get("genId").and_then(|v| v.as_str()).unwrap_or("");
+
+        let mismatch_info = {
+            let store = self.store.lock().await;
+            let gc = store.gc_state();
+            if !gc.group_id.is_empty() && !remote_gid.is_empty() {
+                if gc.group_id != remote_gid
+                    || gen_compare(gc.generation, &gc.gen_id, remote_gen, remote_gen_id) != Ordering::Equal
+                {
+                    let peer_ahead = gc.group_id == remote_gid
+                        && gen_compare(gc.generation, &gc.gen_id, remote_gen, remote_gen_id)
+                            == Ordering::Less;
+                    Some((gc.group_id.clone(), gc.generation, gc.gen_id.clone(), peer_ahead))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((gid, generation, gen_id, peer_ahead)) = mismatch_info {
+            Self::reply(
+                send,
+                &json!({
+                    "ok": false,
+                    "v": PROTOCOL_VERSION,
+                    "genMismatch": true,
+                    "groupId": gid,
+                    "gen": generation,
+                    "genId": gen_id,
+                    "error": "Sync generation mismatch",
+                }),
+                &[],
+            )
+            .await;
+            if peer_ahead {
+                let gw = Arc::clone(self);
+                let pid = peer_id.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    gw.sync_with_peer(&pid).await;
+                });
+            }
+            return;
+        }
+
         let records: Vec<SyncRecord> = msg
             .get("records")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1419,7 +1559,16 @@ impl Gateway {
     }
 
     async fn sync_with_peer_inner(self: &Arc<Self>, peer_id: &str) -> Result<()> {
-        let (relay_url, local_files_hash, mut state_hashes, since_seq) = {
+        self.sync_with_peer_round(peer_id, false).await
+    }
+
+    fn sync_with_peer_round<'a>(
+        self: &'a Arc<Self>,
+        peer_id: &'a str,
+        is_follow_up: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+        let (relay_url, local_files_hash, mut state_hashes, since_seq, local_gc) = {
             let store = self.store.lock().await;
             if !store.is_device_active(peer_id) {
                 bail!("Peer is not active");
@@ -1428,7 +1577,8 @@ impl Gateway {
             let fh = compute_local_files_hash(&store.local_file_hashes());
             let sh = store.compute_hashes();
             let seq = store.peer_meta(peer_id).last_remote_seq;
-            (relay, fh, sh, seq)
+            let gc = store.gc_state().clone();
+            (relay, fh, sh, seq, gc)
         };
 
         let relay_hint = if relay_url.is_empty() {
@@ -1444,6 +1594,7 @@ impl Gateway {
             "isGateway": true,
             "rootHash": state_hashes.root_hash,
             "localFilesHash": local_files_hash,
+            "gcState": local_gc,
         });
         if let Some(s) = since_seq {
             if let Some(map) = hello_req.as_object_mut() {
@@ -1489,6 +1640,54 @@ impl Gateway {
             let _ = store.persist_peer_meta(peer_id);
         }
 
+        let remote_gc: Option<GcState> = hello_ack
+            .get("gcState")
+            .and_then(|v| serde_json::from_value::<GcState>(v.clone()).ok())
+            .map(|g| normalize_gc_state(&g));
+
+        // Check generation alignment before exchanging/merging records
+        if let Some(ref rgc) = remote_gc {
+            if !rgc.group_id.is_empty() {
+                if local_gc.group_id.is_empty() {
+                    self.catch_up_generation_from_peer(peer_id, relay_hint, rgc.clone())
+                        .await?;
+                    return Ok(());
+                }
+                if local_gc.group_id == rgc.group_id {
+                    match gen_compare(local_gc.generation, &local_gc.gen_id, rgc.generation, &rgc.gen_id) {
+                        Ordering::Less => {
+                            self.catch_up_generation_from_peer(peer_id, relay_hint, rgc.clone())
+                                .await?;
+                            return Ok(());
+                        }
+                        Ordering::Greater => {
+                            // Peer is behind our generation; let it catch up from us
+                            return Ok(());
+                        }
+                        Ordering::Equal => {}
+                    }
+                }
+            }
+        } else if !local_gc.group_id.is_empty() {
+            return Ok(());
+        }
+
+        let mut step1_forward: Vec<SyncRecord> = Vec::new();
+        if let Some(ref rgc) = remote_gc {
+            if !rgc.group_id.is_empty() && local_gc.group_id == rgc.group_id {
+                let mut store = self.store.lock().await;
+                if merge_gc_state_same_gen(store.gc_state_mut(), rgc, &self.endpoint_id) {
+                    let _ = store.persist_gc_state();
+                }
+                if let Ok((step1, deleted)) = store.run_compaction(&self.endpoint_id) {
+                    step1_forward.extend(step1);
+                    if deleted > 0 || !step1_forward.is_empty() {
+                        state_hashes = store.compute_hashes();
+                    }
+                }
+            }
+        }
+
         if let Some(delta_val) = hello_ack.get("deltaRecords") {
             if let Ok(delta_recs) = serde_json::from_value::<Vec<SyncRecord>>(delta_val.clone()) {
                 if !delta_recs.is_empty() {
@@ -1503,12 +1702,31 @@ impl Gateway {
             self.sync_peer_local_files(peer_id, relay_hint, rfh).await;
         }
 
-        // Fast path: identical rootHash -> DONE in 1 RTT!
+        // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
         if hello_ack
             .get("rootHash")
             .and_then(|v| v.as_str())
             .is_some_and(|h| h == state_hashes.root_hash)
         {
+            if let Some(ref rgc) = remote_gc {
+                if !rgc.group_id.is_empty() && local_gc.group_id == rgc.group_id {
+                    let mut store = self.store.lock().await;
+                    if advance_self_seen_from_peer(
+                        store.gc_state_mut(),
+                        &self.endpoint_id,
+                        peer_id,
+                        rgc,
+                    ) {
+                        let _ = store.persist_gc_state();
+                    }
+                    if let Ok((step1, _)) = store.run_compaction(&self.endpoint_id) {
+                        step1_forward.extend(step1);
+                    }
+                }
+            }
+            if !step1_forward.is_empty() {
+                self.forward_records_to_other_peers("", &step1_forward).await;
+            }
             self.spawn_missing_assets_from_peer(peer_id).await;
             return Ok(());
         }
@@ -1538,10 +1756,16 @@ impl Gateway {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        let (want_keys, push_records) = {
+        let peer_compacted_floor = remote_gc
+            .as_ref()
+            .map(|rgc| compute_compacted_floor(rgc, peer_id))
+            .unwrap_or_default();
+
+        let (want_keys, push_records, local_compacted_deletes) = {
             let store = self.store.lock().await;
             let mut want = Vec::new();
             let mut push = Vec::new();
+            let mut del_local = Vec::new();
             for (idx_str, peer_map) in &diff_buckets {
                 let Ok(idx) = idx_str.parse::<usize>() else {
                     continue;
@@ -1563,13 +1787,25 @@ impl Gateway {
                     }
                     if our_h.is_some() {
                         if let Some(rec) = store.get_record(k) {
-                            push.push(rec.clone());
+                            if peer_h.is_none()
+                                && is_hlc_at_or_below_floor(&rec.hlc, &peer_compacted_floor)
+                            {
+                                del_local.push(k.clone());
+                            } else {
+                                push.push(rec.clone());
+                            }
                         }
                     }
                 }
             }
-            (want, push)
+            (want, push, del_local)
         };
+
+        if !local_compacted_deletes.is_empty() {
+            let mut store = self.store.lock().await;
+            let _ = store.delete_records_batch(&local_compacted_deletes);
+            let _ = store.gc_unreferenced_blobs();
+        }
 
         // 3. Pull missing/differing records in bounded chunks, then apply atomically
         let mut pulled_records = Vec::new();
@@ -1604,6 +1840,11 @@ impl Gateway {
         }
 
         // 4. Push our differing records in bounded chunks
+        let gc_hdr = {
+            let store = self.store.lock().await;
+            let gc = store.gc_state();
+            (gc.group_id.clone(), gc.generation, gc.gen_id.clone())
+        };
         for chunk in push_records.chunks(RECORD_BATCH_SIZE) {
             let (patch_resp, _) = self
                 .send_rpc(
@@ -1612,6 +1853,9 @@ impl Gateway {
                     &json!({
                         "type": "SYNC_PATCH",
                         "v": PROTOCOL_VERSION,
+                        "groupId": gc_hdr.0,
+                        "gen": gc_hdr.1,
+                        "genId": gc_hdr.2,
                         "records": chunk,
                     })
                     .to_string(),
@@ -1621,11 +1865,142 @@ impl Gateway {
                 .await?;
             let patch_ack: Value = serde_json::from_str(&patch_resp)?;
             if !patch_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if patch_ack
+                    .get("genMismatch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
                 bail!("SYNC_PATCH failed");
             }
         }
 
+        if !step1_forward.is_empty() {
+            self.forward_records_to_other_peers("", &step1_forward).await;
+        }
+
+        if !is_follow_up
+            && (!pulled_records.is_empty()
+                || !push_records.is_empty()
+                || !local_compacted_deletes.is_empty())
+        {
+            let _ = self.sync_with_peer_round(peer_id, true).await;
+            return Ok(());
+        }
+
         self.spawn_missing_assets_from_peer(peer_id).await;
+        Ok(())
+        })
+    }
+
+    /// Headless automatic snapshot catch-up when the gateway is behind a peer's
+    /// `(groupId, gen, genId)` (e.g. after a user-initiated generation rollover).
+    async fn catch_up_generation_from_peer(
+        self: &Arc<Self>,
+        peer_id: &str,
+        relay_hint: Option<&str>,
+        remote_gc: GcState,
+    ) -> Result<()> {
+        info!(
+            "Catching up to sync group {} gen {} from peer {peer_id}",
+            remote_gc.group_id, remote_gc.generation
+        );
+        let empty_buckets = vec![String::new(); NUM_BUCKETS];
+        let (buckets_resp, _) = self
+            .send_rpc(
+                peer_id,
+                relay_hint,
+                &json!({
+                    "type": "SYNC_BUCKETS",
+                    "v": PROTOCOL_VERSION,
+                    "bucketHashes": empty_buckets,
+                })
+                .to_string(),
+                &[],
+                MAX_RPC_BODY_BYTES,
+            )
+            .await?;
+        let buckets_ack: Value = serde_json::from_str(&buckets_resp)?;
+        if !buckets_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            bail!("Snapshot SYNC_BUCKETS failed");
+        }
+        let diff_buckets: HashMap<String, HashMap<String, String>> = buckets_ack
+            .get("diffBuckets")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let mut all_keys: Vec<String> = Vec::new();
+        for key_map in diff_buckets.values() {
+            all_keys.extend(key_map.keys().cloned());
+        }
+
+        let mut remote_records: Vec<SyncRecord> = Vec::new();
+        for chunk in all_keys.chunks(RECORD_BATCH_SIZE) {
+            let (get_resp, _) = self
+                .send_rpc(
+                    peer_id,
+                    relay_hint,
+                    &json!({
+                        "type": "GET_RECORDS",
+                        "v": PROTOCOL_VERSION,
+                        "keys": chunk,
+                    })
+                    .to_string(),
+                    &[],
+                    MAX_RPC_BODY_BYTES,
+                )
+                .await?;
+            let get_ack: Value = serde_json::from_str(&get_resp)?;
+            if !get_ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                bail!("Snapshot GET_RECORDS failed");
+            }
+            if let Ok(recs) = serde_json::from_value::<Vec<SyncRecord>>(
+                get_ack.get("records").cloned().unwrap_or(Value::Null),
+            ) {
+                remote_records.extend(recs);
+            }
+        }
+
+        let stale_books = {
+            let mut store = self.store.lock().await;
+            let mut next_gc = normalize_gc_state(&remote_gc);
+            advance_self_seen_from_peer(&mut next_gc, &self.endpoint_id, peer_id, &remote_gc);
+            for rec in &remote_records {
+                if rec.hlc.node == self.endpoint_id {
+                    record_self_local_write(&mut next_gc, &self.endpoint_id, &rec.hlc);
+                }
+            }
+            let stale = store.replace_all_records(&remote_records, next_gc)?;
+            store.peer_meta_mut(peer_id).last_remote_seq = None;
+            let _ = store.persist_peer_meta(peer_id);
+            stale
+        };
+
+        // Re-ensure our own gateway device records exist in the new generation
+        self.ensure_self_device_records(false).await;
+        if !stale_books.is_empty() {
+            self.broadcast_available_files().await;
+        }
+        self.spawn_missing_assets_from_peer(peer_id).await;
+
+        // Propagate the new generation to any other connected peers
+        let other_peers = {
+            let store = self.store.lock().await;
+            store
+                .active_peer_ids(&self.endpoint_id)
+                .into_iter()
+                .filter(|id| id != peer_id)
+                .collect::<Vec<_>>()
+        };
+        for other in other_peers {
+            if self.is_peer_connected(&other).await {
+                let gw = Arc::clone(self);
+                tokio::spawn(async move {
+                    gw.sync_with_peer(&other).await;
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1673,7 +2048,9 @@ impl Gateway {
                 }
             }
 
-            let changed = match store.merge_records_batch(incoming) {
+            let compacted_floor = store.compacted_floor_for(&self.endpoint_id);
+            let changed = match store.merge_records_batch_guarded(incoming, Some(&compacted_floor))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("Failed to persist incoming sync records: {e}");
@@ -1740,9 +2117,24 @@ impl Gateway {
                 }
             }
 
-            // Reconcile local book state (delete honoring, undelete, cover & book fetches)
+            // Reconcile local book state (purged cleanup, delete honoring, undelete, cover & book fetches)
             let my_id = self.endpoint_id.clone();
+            let mut saw_purged = false;
             for ch in touched_books {
+                let is_purged = store
+                    .get_record(&crate::model::key_book_delete(&ch))
+                    .and_then(|r| r.value.get("purged"))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                if is_purged {
+                    saw_purged = true;
+                    let lb = store.local_book(&ch);
+                    if lb.has_file {
+                        let _ = store.delete_book_file(&ch);
+                        deleted_any_file = true;
+                    }
+                    continue;
+                }
                 if store.book_is_globally_deleted(&ch) {
                     if let Some((proposed_by, proposed_at, _)) = store.book_delete_info(&ch) {
                         let pkey = format!("{proposed_by}:{proposed_at}");
@@ -1796,6 +2188,9 @@ impl Gateway {
                         }
                     }
                 }
+            }
+            if saw_purged {
+                let _ = store.run_compaction(&self.endpoint_id);
             }
         }
 
@@ -1906,12 +2301,16 @@ impl Gateway {
         if !self.is_peer_connected(peer_id).await {
             return;
         }
-        let relay = {
+        let (relay, gc_hdr) = {
             let store = self.store.lock().await;
             if !store.is_device_active(peer_id) {
                 return;
             }
-            store.device_relay_url(peer_id)
+            let gc = store.gc_state();
+            (
+                store.device_relay_url(peer_id),
+                (gc.group_id.clone(), gc.generation, gc.gen_id.clone()),
+            )
         };
         let relay_opt = if relay.is_empty() {
             None
@@ -1922,6 +2321,9 @@ impl Gateway {
             let payload = json!({
                 "type": "SYNC_PATCH",
                 "v": PROTOCOL_VERSION,
+                "groupId": gc_hdr.0,
+                "gen": gc_hdr.1,
+                "genId": gc_hdr.2,
                 "records": chunk,
             })
             .to_string();
@@ -1939,9 +2341,9 @@ impl Gateway {
         if records.is_empty() {
             return;
         }
-        let peers: Vec<(String, String)> = {
+        let (peers, gc_hdr): (Vec<(String, String)>, (String, u64, String)) = {
             let store = self.store.lock().await;
-            store
+            let list = store
                 .active_peer_ids(&self.endpoint_id)
                 .into_iter()
                 .filter(|id| id != exclude_peer_id)
@@ -1949,7 +2351,9 @@ impl Gateway {
                     let r = store.device_relay_url(&id);
                     (id, r)
                 })
-                .collect()
+                .collect();
+            let gc = store.gc_state();
+            (list, (gc.group_id.clone(), gc.generation, gc.gen_id.clone()))
         };
 
         let payloads: Vec<String> = records
@@ -1958,6 +2362,9 @@ impl Gateway {
                 json!({
                     "type": "SYNC_PATCH",
                     "v": PROTOCOL_VERSION,
+                    "groupId": gc_hdr.0,
+                    "gen": gc_hdr.1,
+                    "genId": gc_hdr.2,
                     "records": chunk,
                 })
                 .to_string()
