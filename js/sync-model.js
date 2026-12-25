@@ -4,7 +4,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 4
+export const PROTOCOL_VERSION = 5
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()
@@ -794,6 +794,12 @@ export function groupConfigCanonicalStr(gc) {
 // -----------------------------------------------------------------------------
 // Deterministic Collection & Root Hashes (Identical in JS and Rust)
 // -----------------------------------------------------------------------------
+
+export async function computeLocalFilesHash(hashes = []) {
+    if (!hashes || hashes.length === 0) return ''
+    const unique = [...new Set(hashes)].sort(cmpStr)
+    return shortHash(unique.join('\n'))
+}
 
 export async function computeStateHashes({
     devices = [],

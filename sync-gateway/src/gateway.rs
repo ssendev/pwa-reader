@@ -20,7 +20,8 @@ use crate::ws_server::{WsPeerConn, write_ws_reply};
 
 use crate::model::{
     CollectionHashes, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes, SyncPatch,
-    ThemeRecord, WireBookMeta, WireDevice, can_purge_deleted_book, compute_state_hashes,
+    ThemeRecord, WireBookMeta, WireDevice, can_purge_deleted_book, compute_local_files_hash,
+    compute_state_hashes,
     constant_time_eq, encode_pairing_code, hlc_compare, merge_bookmark_record,
     merge_device_record, merge_device_settings_record, merge_font_record, merge_group_config,
     merge_position_record,
@@ -65,6 +66,7 @@ pub struct Gateway {
     connections: Mutex<HashMap<EndpointId, Connection>>,
     ws_peers: Mutex<HashMap<String, Arc<WsPeerConn>>>,
     peer_available_files: Mutex<HashMap<String, HashSet<String>>>,
+    peer_local_files_hash: Mutex<HashMap<String, String>>,
     syncing_peers: Mutex<HashSet<String>>,
     downloading_books: Mutex<HashSet<String>>,
     active_pairing: Mutex<Option<PairingSession>>,
@@ -108,6 +110,7 @@ impl Gateway {
             connections: Mutex::new(HashMap::new()),
             ws_peers: Mutex::new(HashMap::new()),
             peer_available_files: Mutex::new(HashMap::new()),
+            peer_local_files_hash: Mutex::new(HashMap::new()),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
             active_pairing: Mutex::new(None),
@@ -641,6 +644,7 @@ impl Gateway {
             "SYNC_HELLO" => self.handle_sync_hello(peer_id, &msg, send).await,
             "SYNC_RECONCILE" => self.handle_sync_reconcile(peer_id, &msg, send).await,
             "SYNC_PATCH" => self.handle_sync_patch(peer_id, &msg, send).await,
+            "GET_LOCAL_FILES" => self.handle_get_local_files(send).await,
             "GET_COVER" => self.handle_get_cover(&msg, send).await,
             "GET_FONT" => self.handle_get_font(&msg, send).await,
             "GET_BOOK" => self.handle_get_book(&msg, send).await,
@@ -798,24 +802,88 @@ impl Gateway {
         });
     }
 
-    async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
-        let mut peer_hashes = HashSet::new();
-        if let Some(arr) = msg.get("localFileHashes").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(h) = item.as_str() {
-                    peer_hashes.insert(h.to_string());
-                }
-            }
+    async fn handle_get_local_files(&self, send: ReplySink) {
+        let local_file_hashes = self.store.lock().await.local_file_hashes();
+        let local_files_hash = compute_local_files_hash(&local_file_hashes);
+        Self::reply(
+            send,
+            &json!({
+                "ok": true,
+                "v": PROTOCOL_VERSION,
+                "localFilesHash": local_files_hash,
+                "localFileHashes": local_file_hashes,
+            }),
+            &[],
+        )
+        .await;
+    }
+
+    async fn sync_peer_local_files(
+        self: &Arc<Self>,
+        peer_id: &str,
+        relay_hint: Option<&str>,
+        remote_hash: &str,
+    ) {
+        if remote_hash.is_empty() {
             self.peer_available_files
                 .lock()
                 .await
-                .insert(peer_id.to_string(), peer_hashes.clone());
+                .insert(peer_id.to_string(), HashSet::new());
+            self.peer_local_files_hash
+                .lock()
+                .await
+                .insert(peer_id.to_string(), String::new());
+            return;
         }
+        {
+            let cached = self.peer_local_files_hash.lock().await;
+            if cached.get(peer_id).is_some_and(|h| h == remote_hash) {
+                return;
+            }
+        }
+        let Ok((resp_str, _)) = self
+            .send_rpc(
+                peer_id,
+                relay_hint,
+                &json!({ "type": "GET_LOCAL_FILES", "v": PROTOCOL_VERSION }).to_string(),
+                &[],
+                MAX_RPC_BODY_BYTES,
+            )
+            .await
+        else {
+            return;
+        };
+        let Ok(resp) = serde_json::from_str::<Value>(&resp_str) else {
+            return;
+        };
+        if !resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return;
+        }
+        let Some(arr) = resp.get("localFileHashes").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let mut peer_hashes = HashSet::new();
+        for item in arr {
+            if let Some(h) = item.as_str() {
+                peer_hashes.insert(h.to_string());
+            }
+        }
+        let final_hash = resp
+            .get("localFilesHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or(remote_hash)
+            .to_string();
+        self.peer_available_files
+            .lock()
+            .await
+            .insert(peer_id.to_string(), peer_hashes.clone());
+        self.peer_local_files_hash
+            .lock()
+            .await
+            .insert(peer_id.to_string(), final_hash);
 
-        let (local_file_hashes, state_hashes, missing_known, has_unknown) = {
+        let (missing_known, has_unknown) = {
             let store = self.store.lock().await;
-            let hashes = store.local_file_hashes();
-            let sh = Self::compute_hashes_locked(&store);
             let missing: Vec<String> = peer_hashes
                 .iter()
                 .filter(|h| {
@@ -830,7 +898,41 @@ impl Gateway {
             let unknown = peer_hashes
                 .iter()
                 .any(|h| !store.state().books.contains_key(h));
-            (hashes, sh, missing, unknown)
+            (missing, unknown)
+        };
+        for hash in missing_known {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.download_book_if_needed(Some(&pid), &hash).await;
+            });
+        }
+        if has_unknown {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.sync_with_peer(&pid).await;
+            });
+        }
+    }
+
+    async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
+        let remote_files_hash = msg
+            .get("localFilesHash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let relay_hint = msg
+            .get("relayUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let (local_files_hash, state_hashes) = {
+            let store = self.store.lock().await;
+            let hashes = store.local_file_hashes();
+            let fh = compute_local_files_hash(&hashes);
+            let sh = Self::compute_hashes_locked(&store);
+            (fh, sh)
         };
 
         Self::reply(
@@ -843,25 +945,18 @@ impl Gateway {
                 "isGateway": true,
                 "rootHash": state_hashes.root_hash,
                 "hashes": state_hashes.hashes,
-                "localFileHashes": local_file_hashes,
+                "localFilesHash": local_files_hash,
             }),
             &[],
         )
         .await;
 
-        for hash in missing_known {
+        if let Some(rfh) = remote_files_hash {
             let gw = Arc::clone(self);
             let pid = peer_id.to_string();
             tokio::spawn(async move {
-                gw.download_book_if_needed(Some(&pid), &hash).await;
-            });
-        }
-
-        if has_unknown {
-            let gw = Arc::clone(self);
-            let pid = peer_id.to_string();
-            tokio::spawn(async move {
-                gw.sync_with_peer(&pid).await;
+                gw.sync_peer_local_files(&pid, relay_hint.as_deref(), &rfh)
+                    .await;
             });
         }
     }
@@ -1219,7 +1314,7 @@ impl Gateway {
     }
 
     async fn sync_with_peer_inner(self: &Arc<Self>, peer_id: &str) -> Result<()> {
-        let (peer, local_file_hashes, state_hashes) = {
+        let (peer, local_files_hash, state_hashes) = {
             let store = self.store.lock().await;
             let Some(peer) = store.state().devices.get(peer_id).cloned() else {
                 bail!("Unknown peer");
@@ -1228,8 +1323,9 @@ impl Gateway {
                 bail!("Peer is removed");
             }
             let hashes = store.local_file_hashes();
+            let fh = compute_local_files_hash(&hashes);
             let sh = Self::compute_hashes_locked(&store);
-            (peer, hashes, sh)
+            (peer, fh, sh)
         };
 
         let relay_hint = if peer.relay_url.is_empty() {
@@ -1250,7 +1346,7 @@ impl Gateway {
                     "isGateway": true,
                     "rootHash": state_hashes.root_hash,
                     "hashes": state_hashes.hashes,
-                    "localFileHashes": local_file_hashes,
+                    "localFilesHash": local_files_hash,
                 })
                 .to_string(),
                 &[],
@@ -1269,15 +1365,8 @@ impl Gateway {
             );
         }
 
-        if let Some(arr) = hello_ack.get("localFileHashes").and_then(|v| v.as_array()) {
-            let set: HashSet<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-            self.peer_available_files
-                .lock()
-                .await
-                .insert(peer_id.to_string(), set);
+        if let Some(rfh) = hello_ack.get("localFilesHash").and_then(|v| v.as_str()) {
+            self.sync_peer_local_files(peer_id, relay_hint, rfh).await;
         }
         {
             let mut store = self.store.lock().await;

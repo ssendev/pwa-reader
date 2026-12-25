@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {
@@ -997,6 +997,16 @@ pub struct StateHashes {
     pub root_hash: String,
     pub hashes: CollectionHashes,
     pub per_book_hashes: HashMap<String, String>,
+}
+
+pub fn compute_local_files_hash(hashes: &[String]) -> String {
+    if hashes.is_empty() {
+        return String::new();
+    }
+    let mut unique: Vec<&str> = hashes.iter().map(|s| s.as_str()).collect();
+    unique.sort();
+    unique.dedup();
+    short_hash(&unique.join("\n"))
 }
 
 pub fn compute_state_hashes(

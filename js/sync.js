@@ -71,6 +71,7 @@ import {
     serializeDeviceSettingsForSync,
     mergeGroupConfig,
     serializeGroupConfigForSync,
+    computeLocalFilesHash,
     computeStateHashes,
 } from './sync-model.js'
 import { GatewayNode, importEd25519Key } from './gw-transport.js'
@@ -279,6 +280,7 @@ export class SyncManager {
     onlinePeers = new Set()
     peerErrors = new Map() // deviceId -> protocol/auth error string
     peerAvailableFiles = new Map() // deviceId -> Set<contentHash>
+    peerLocalFilesHash = new Map() // deviceId -> localFilesHash string
     activePairing = null // { secret, expiresAt, code }
     syncingPeers = new Set()
     activeDownloads = 0
@@ -986,6 +988,7 @@ export class SyncManager {
         this.onlinePeers.clear()
         this.peerErrors.clear()
         this.peerAvailableFiles.clear()
+        this.peerLocalFilesHash.clear()
         this.syncingPeers.clear()
 
         if (this.node) {
@@ -1433,6 +1436,9 @@ export class SyncManager {
             case 'SYNC_PATCH':
                 await this._handleSyncPatch(peerId, msg, responder)
                 break
+            case 'GET_LOCAL_FILES':
+                await this._handleGetLocalFiles(responder)
+                break
             case 'GET_COVER':
                 await this._handleGetCover(msg, responder)
                 break
@@ -1530,14 +1536,58 @@ export class SyncManager {
         return { devices, books, positions, bookmarks, themes, fonts, deviceSettings, groupConfig, ...hashes }
     }
 
+    async _handleGetLocalFiles(responder) {
+        const localFileHashes = await this._localFileHashes()
+        const localFilesHash = await computeLocalFilesHash(localFileHashes)
+        await responder.reply(JSON.stringify({
+            ok: true,
+            v: PROTOCOL_VERSION,
+            localFilesHash,
+            localFileHashes,
+        }), null)
+    }
+
+    async _syncPeerLocalFiles(peerId, relayHint, remoteHash) {
+        const h = typeof remoteHash === 'string' ? remoteHash : ''
+        if (!h) {
+            this.peerAvailableFiles.set(peerId, new Set())
+            this.peerLocalFilesHash.set(peerId, '')
+            return
+        }
+        if (this.peerLocalFilesHash.get(peerId) === h && this.peerAvailableFiles.has(peerId)) {
+            return
+        }
+        if (!this.node) return
+        try {
+            const resp = await this.node.send_rpc(
+                peerId,
+                relayHint || null,
+                JSON.stringify({ type: 'GET_LOCAL_FILES', v: PROTOCOL_VERSION }),
+                null,
+            )
+            const hdr = JSON.parse(resp.headerJson)
+            if (hdr.ok && Array.isArray(hdr.localFileHashes)) {
+                this.peerAvailableFiles.set(peerId, new Set(hdr.localFileHashes))
+                this.peerLocalFilesHash.set(peerId, typeof hdr.localFilesHash === 'string' ? hdr.localFilesHash : h)
+            }
+        } catch (err) {
+            console.warn(`Failed to fetch local file list from ${peerId}:`, err?.message || err)
+        }
+    }
+
     async _handleSyncHello(peerId, msg, responder) {
-        if (Array.isArray(msg.localFileHashes)) {
-            this.peerAvailableFiles.set(peerId, new Set(msg.localFileHashes))
+        if (typeof msg.localFilesHash === 'string') {
+            const remoteHash = msg.localFilesHash
+            if (remoteHash !== this.peerLocalFilesHash.get(peerId)) {
+                const relayHint = msg.relayUrl || null
+                this._syncPeerLocalFiles(peerId, relayHint, remoteHash).catch(() => {})
+            }
         }
         const [localFileHashes, snap] = await Promise.all([
             this._localFileHashes(),
             this._loadFullSyncSnapshot(),
         ])
+        const localFilesHash = await computeLocalFilesHash(localFileHashes)
         await responder.reply(JSON.stringify({
             type: 'SYNC_HELLO_ACK',
             v: PROTOCOL_VERSION,
@@ -1546,7 +1596,7 @@ export class SyncManager {
             isGateway: false,
             rootHash: snap.rootHash,
             hashes: snap.hashes,
-            localFileHashes,
+            localFilesHash,
         }), null)
     }
 
@@ -2141,6 +2191,7 @@ export class SyncManager {
                 this._localFileHashes(),
                 this._loadFullSyncSnapshot(),
             ])
+            const localFilesHash = await computeLocalFilesHash(localFileHashes)
 
             // 1. 1-RTT SYNC_HELLO
             const helloResp = await this.node.send_rpc(
@@ -2153,7 +2204,7 @@ export class SyncManager {
                     isGateway: false,
                     rootHash: snap.rootHash,
                     hashes: snap.hashes,
-                    localFileHashes,
+                    localFilesHash,
                 }),
                 null,
             )
@@ -2168,8 +2219,8 @@ export class SyncManager {
             }
             this.peerErrors.delete(peerId)
 
-            if (Array.isArray(helloAck.localFileHashes)) {
-                this.peerAvailableFiles.set(peerId, new Set(helloAck.localFileHashes))
+            if (typeof helloAck.localFilesHash === 'string') {
+                await this._syncPeerLocalFiles(peerId, relayHint, helloAck.localFilesHash)
             }
             const now = Date.now()
             const freshPeer = await getDeviceRecord(peerId) || peer
