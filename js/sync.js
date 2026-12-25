@@ -343,6 +343,9 @@ export class SyncManager {
         }
         if (dirty) await saveSyncSettings(this.settings)
 
+        // Restore cached peer local-file lists & seq cursors so reloads skip GET_LOCAL_FILES / full reconcile
+        this._loadPeerCaches()
+
         // Migrate any legacy inline customFonts into `fonts` + `fontBlobs` stores
         await this.migrateLegacyFontsIfNeeded()
 
@@ -1654,11 +1657,50 @@ export class SyncManager {
         }), null)
     }
 
+    _loadPeerCaches() {
+        try {
+            const raw = localStorage.getItem('foliate-sync-peer-cache')
+            if (!raw) return
+            const parsed = JSON.parse(raw)
+            if (parsed?.files && typeof parsed.files === 'object') {
+                for (const [pid, entry] of Object.entries(parsed.files)) {
+                    if (entry && typeof entry.hash === 'string' && Array.isArray(entry.list)) {
+                        this.peerLocalFilesHash.set(pid, entry.hash)
+                        this.peerAvailableFiles.set(pid, new Set(entry.list))
+                    }
+                }
+            }
+            if (parsed?.seqs && typeof parsed.seqs === 'object') {
+                for (const [pid, seq] of Object.entries(parsed.seqs)) {
+                    if (typeof seq === 'number' && Number.isFinite(seq)) {
+                        this.peerLastRemoteSeq.set(pid, seq)
+                    }
+                }
+            }
+        } catch { /* ignore */ }
+    }
+
+    _savePeerCaches() {
+        try {
+            const files = {}
+            for (const [pid, hash] of this.peerLocalFilesHash.entries()) {
+                const set = this.peerAvailableFiles.get(pid)
+                files[pid] = { hash, list: set ? Array.from(set) : [] }
+            }
+            const seqs = {}
+            for (const [pid, seq] of this.peerLastRemoteSeq.entries()) {
+                seqs[pid] = seq
+            }
+            localStorage.setItem('foliate-sync-peer-cache', JSON.stringify({ files, seqs }))
+        } catch { /* ignore */ }
+    }
+
     async _syncPeerLocalFiles(peerId, relayHint, remoteHash) {
         const h = typeof remoteHash === 'string' ? remoteHash : ''
         if (!h) {
             this.peerAvailableFiles.set(peerId, new Set())
             this.peerLocalFilesHash.set(peerId, '')
+            this._savePeerCaches()
             return
         }
         if (this.peerLocalFilesHash.get(peerId) === h && this.peerAvailableFiles.has(peerId)) {
@@ -1676,6 +1718,7 @@ export class SyncManager {
             if (hdr.ok && Array.isArray(hdr.localFileHashes)) {
                 this.peerAvailableFiles.set(peerId, new Set(hdr.localFileHashes))
                 this.peerLocalFilesHash.set(peerId, typeof hdr.localFilesHash === 'string' ? hdr.localFilesHash : h)
+                this._savePeerCaches()
             }
         } catch (err) {
             console.warn(`Failed to fetch local file list from ${peerId}:`, err?.message || err)
@@ -2415,6 +2458,7 @@ export class SyncManager {
 
             if (typeof helloAck.seq === 'number') {
                 this.peerLastRemoteSeq.set(peerId, helloAck.seq)
+                this._savePeerCaches()
             }
             if (helloAck.deltaPatch && typeof helloAck.deltaPatch === 'object') {
                 await this._applyIncomingPatch(peerId, helloAck.deltaPatch)
