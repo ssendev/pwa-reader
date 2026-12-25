@@ -587,6 +587,31 @@ export class SyncManager {
         return Boolean(peerId && this.onlinePeers.has(peerId) && !this.peerErrors.has(peerId))
     }
 
+    /**
+     * Return the latest HLC wall timestamp observed/authored by `peer` in `gcState.seenMatrix`.
+     */
+    getPeerMatrixLastChangeAt(peer) {
+        const devId = typeof peer === 'string' ? peer : peer?.deviceId
+        const row = devId ? this.gcState?.seenMatrix?.[devId] : null
+        let matrixMax = 0
+        if (row && typeof row === 'object') {
+            for (const hlc of Object.values(row)) {
+                const w = Number(hlc?.wall) || 0
+                if (w > matrixMax) matrixMax = w
+            }
+        }
+        return matrixMax
+    }
+
+    /**
+     * Return the newer of a peer's direct local `lastSeenAt` and the latest HLC
+     * wall timestamp recorded for that peer in `gcState.seenMatrix`.
+     */
+    getPeerLastSeenAt(peer) {
+        const direct = Number(peer?.lastSeenAt) || 0
+        return Math.max(direct, this.getPeerMatrixLastChangeAt(peer))
+    }
+
     getStatusSnapshot() {
         let onlineCount = 0
         for (const pid of this.onlinePeers) {
@@ -1609,8 +1634,40 @@ export class SyncManager {
         if (pruned.changed || floorChanged || step1Written.length > 0 || deletedCount > 0) {
             await saveGcState(encodeGcState(this.gcState))
         }
+        await this._pruneStalePeerStateLocked(activeIds)
 
         return { step1Written: step1Written.map(stripSeq), deletedCount }
+    }
+
+    /**
+     * Clear cached `lastSeenAt` and local peer caches for peers that are no longer
+     * active and no longer present in `gcState.seenMatrix`.
+     */
+    async _pruneStalePeerStateLocked(activeIds = []) {
+        const keep = new Set(activeIds)
+        if (this.endpointId) keep.add(this.endpointId)
+        for (const devId of Object.keys(this.gcState?.seenMatrix || {})) {
+            keep.add(devId)
+        }
+
+        const allDevs = await getAllDeviceRecords()
+        for (const d of allDevs) {
+            if (!d?.deviceId || keep.has(d.deviceId)) continue
+            if (d.lastSeenAt) {
+                await saveDevice({ ...d, lastSeenAt: 0 })
+            }
+        }
+
+        let cacheDirty = false
+        for (const map of [this.peerLocalFilesHash, this.peerAvailableFiles, this.peerLastRemoteSeq, this.peerRelayHints]) {
+            for (const pid of [...map.keys()]) {
+                if (!keep.has(pid)) {
+                    map.delete(pid)
+                    cacheDirty = true
+                }
+            }
+        }
+        if (cacheDirty) this._savePeerCaches()
     }
 
     async _cleanupMaterializedDeletedKeysLocked(deletedKeys) {
@@ -1717,7 +1774,7 @@ export class SyncManager {
                     blockingPeers.push({
                         deviceId: devId,
                         name: dev?.name || 'Paired Device',
-                        lastSeenAt: dev?.lastSeenAt || 0,
+                        lastSeenAt: this.getPeerLastSeenAt(dev || { deviceId: devId }),
                     })
                 }
             }
@@ -1826,8 +1883,12 @@ export class SyncManager {
                 }
             }
 
-            // Clear per-peer delta seq cache since records were purged
+            // Clear per-peer delta seq cache & stale caches for retired devices
             this.peerLastRemoteSeq.clear()
+            const activeAfterRoll = (await getAllDeviceRecords())
+                .filter(d => d?.deviceId && isDeviceActive(d))
+                .map(d => d.deviceId)
+            await this._pruneStalePeerStateLocked(activeAfterRoll)
             this._savePeerCaches()
 
             return { gen: newGen, purgedCount: toDelete.length }

@@ -3900,17 +3900,6 @@ class FoliatePWA {
             this.renderSyncDialog()
         })
 
-        $('#sync-name-save-btn').addEventListener('click', async () => {
-            const name = $('#sync-device-name').value.trim()
-            const color = $('#sync-device-color')?.value || ''
-            await this.sync.updateConfig({ deviceName: name, deviceColor: color })
-            this.showToast('Device profile saved')
-        })
-        $('#sync-device-color')?.addEventListener('change', async e => {
-            await this.sync.updateConfig({ deviceColor: e.target.value })
-            this.showToast('Device color saved')
-        })
-
         $('#sync-relay-save-btn').addEventListener('click', async () => {
             const relayUrl = $('#sync-relay-url').value.trim()
             await this.sync.updateConfig({ relayUrl })
@@ -4195,14 +4184,6 @@ class FoliatePWA {
         else if (st.status === 'error') { badge.textContent = 'Error'; badge.classList.add('error') }
         else badge.textContent = 'Offline'
 
-        const nameInput = $('#sync-device-name')
-        if (document.activeElement !== nameInput) {
-            nameInput.value = this.sync.settings?.deviceName || ''
-        }
-        const colorInput = $('#sync-device-color')
-        if (colorInput && document.activeElement !== colorInput) {
-            colorInput.value = st.deviceColor || defaultColorForDevice(this.sync?.deviceId || 'local')
-        }
         const relayInput = $('#sync-relay-url')
         if (document.activeElement !== relayInput) {
             relayInput.value = this.sync.settings?.relayUrl || ''
@@ -4300,15 +4281,109 @@ class FoliatePWA {
 
     async renderSyncPeers() {
         const list = $('#sync-peers-list')
+        const st = this.sync.getStatusSnapshot()
         const peers = await getAllPeers(this.sync?.deviceId)
         $('#sync-now-all-btn').classList.toggle('hidden', peers.length === 0 || !this.sync.isEnabled)
         $('#sync-remove-self-btn').classList.toggle('hidden', peers.length === 0 && !this.sync?.endpointId)
         list.innerHTML = ''
+
+        // Render this device first in the Paired Devices list
+        {
+            const selfRow = document.createElement('div')
+            selfRow.className = 'sync-peer-row'
+
+            const selfOnline = st.status === 'online' || st.syncing
+            const selfError = st.status === 'error' || st.status === 'offline'
+            const selfDot = document.createElement('span')
+            selfDot.className = `sync-peer-dot${selfOnline ? ' online' : (selfError ? '' : ' idle')}`
+            selfDot.title = selfOnline ? 'Online' : (selfError ? 'Offline' : 'Idle')
+
+            const selfDisplayName = st.deviceName || 'This device'
+            const selfColorInput = document.createElement('input')
+            selfColorInput.type = 'color'
+            selfColorInput.className = 'sync-color-input sync-peer-color'
+            selfColorInput.title = 'This device highlight color'
+            selfColorInput.setAttribute('aria-label', 'This device highlight color')
+            selfColorInput.value = st.deviceColor || defaultColorForDevice(this.sync?.deviceId || 'local')
+            selfColorInput.addEventListener('change', async () => {
+                await this.sync.updateConfig({ deviceColor: selfColorInput.value })
+                if (this.currentBookId) {
+                    const curBook = await getBook(this.currentBookId)
+                    if (curBook) {
+                        this.renderPositions(curBook)
+                        this.refreshDevicePositionHighlights(curBook)
+                    }
+                }
+                this.showToast('Device color saved')
+            })
+
+            const selfInfo = document.createElement('div')
+            selfInfo.className = 'sync-peer-info'
+            const selfNameEl = document.createElement('div')
+            selfNameEl.className = 'sync-peer-name'
+            const selfNameText = document.createElement('span')
+            selfNameText.className = 'sync-peer-name-text'
+            selfNameText.textContent = selfDisplayName
+            selfNameEl.append(selfNameText)
+
+            const selfEditBtn = document.createElement('button')
+            selfEditBtn.className = 'icon-btn sync-peer-edit-btn'
+            selfEditBtn.title = 'Rename this device'
+            selfEditBtn.setAttribute('aria-label', 'Rename this device')
+            selfEditBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>'
+            selfEditBtn.addEventListener('click', async () => {
+                const next = await this.showPrompt('Device name:', selfDisplayName, { title: 'Rename Device' })
+                if (next === null) return
+                const trimmed = next.trim()
+                if (!trimmed || trimmed === selfDisplayName) return
+                await this.sync.updateConfig({ deviceName: trimmed })
+                this.renderSyncPeers()
+                if (this.currentBookId) {
+                    const curBook = await getBook(this.currentBookId)
+                    if (curBook) {
+                        this.renderPositions(curBook)
+                        this.refreshDevicePositionHighlights(curBook)
+                    }
+                }
+                this.showToast('Device name saved')
+            })
+            selfNameEl.append(selfEditBtn)
+
+            const selfBadge = document.createElement('span')
+            selfBadge.className = 'sync-peer-badge'
+            selfBadge.textContent = 'This device'
+            selfNameEl.append(selfBadge)
+
+            const selfMeta = document.createElement('div')
+            selfMeta.className = 'sync-peer-meta'
+            if (!st.enabled) selfMeta.textContent = 'Sync off'
+            else if (st.status === 'manual') selfMeta.textContent = 'Manual sync'
+            else if (st.status === 'paused-mobile') selfMeta.textContent = 'Paused on mobile data'
+            else if (st.syncing) selfMeta.textContent = 'Syncing…'
+            else if (st.status === 'online') {
+                const modeLabel = st.transport === 'gateway' ? 'GW Sync' : 'P2P Sync'
+                selfMeta.textContent = `Online · ${modeLabel}`
+            } else if (st.status === 'starting') selfMeta.textContent = 'Starting…'
+            else if (st.status === 'error') selfMeta.textContent = `Error · ${st.error || 'failed'}`
+            else selfMeta.textContent = 'Offline'
+
+            selfInfo.append(selfNameEl, selfMeta)
+            selfRow.append(selfDot, selfColorInput, selfInfo)
+            list.append(selfRow)
+        }
+
         if (!peers.length) {
-            list.innerHTML = '<div class="sync-empty">No devices paired yet.</div>'
+            const empty = document.createElement('div')
+            empty.className = 'sync-empty'
+            empty.textContent = 'No other devices paired yet.'
+            list.append(empty)
             return
         }
-        const sortedPeers = [...peers].sort((a, b) => Number(Boolean(b.isGateway)) - Number(Boolean(a.isGateway)))
+        const sortedPeers = [...peers].sort((a, b) => {
+            const gwDiff = Number(Boolean(b.isGateway)) - Number(Boolean(a.isGateway))
+            if (gwDiff !== 0) return gwDiff
+            return this.sync.getPeerLastSeenAt(b) - this.sync.getPeerLastSeenAt(a)
+        })
         for (const peer of sortedPeers) {
             const peerErr = this.sync.peerErrors?.get(peer.deviceId)
             const connected = this.sync.isPeerConnected(peer.deviceId)
@@ -4360,9 +4435,21 @@ class FoliatePWA {
             }
             const metaEl = document.createElement('div')
             metaEl.className = 'sync-peer-meta'
-            metaEl.textContent = peerErr
-                ? `Error · ${peerErr}`
-                : `${connected ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
+            if (peerErr) {
+                metaEl.textContent = `Error · ${peerErr}`
+                metaEl.title = peerErr
+            } else {
+                const directSeen = Number(peer?.lastSeenAt) || 0
+                const lastChange = this.sync.getPeerMatrixLastChangeAt(peer)
+                const prefix = connected ? 'Connected' : 'Offline'
+                if (lastChange > directSeen) {
+                    metaEl.textContent = `${prefix} · Last change ${formatRelativeTime(lastChange)}`
+                    metaEl.title = `Last seen ${formatRelativeTime(directSeen)}`
+                } else {
+                    metaEl.textContent = `${prefix} · Last seen ${formatRelativeTime(directSeen)}`
+                    metaEl.title = `Last change ${formatRelativeTime(lastChange)}`
+                }
+            }
             info.append(nameEl, metaEl)
 
             let colorInput = null

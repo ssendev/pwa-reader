@@ -1041,8 +1041,35 @@ impl Store {
                 .conn
                 .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
         }
+        let _ = self.prune_stale_peer_meta();
         let _ = self.gc_unreferenced_blobs();
         Ok(stale_books)
+    }
+
+    /// Delete `peer_meta` rows (including `last_seen_at`) for peers that are no longer
+    /// active and no longer present in `gc_state.seen_matrix`.
+    pub fn prune_stale_peer_meta(&mut self) -> Result<usize> {
+        let stale: Vec<String> = self
+            .peer_meta
+            .keys()
+            .filter(|pid| {
+                !self.is_device_active(pid) && !self.gc_state.seen_matrix.contains_key(*pid)
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM peer_meta WHERE peer_id = ?1")?;
+            for pid in &stale {
+                self.peer_meta.remove(pid);
+                stmt.execute(params![pid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(stale.len())
     }
 
     /// Tick a local key's monotonic HLC and write it transactionally.
@@ -1146,6 +1173,7 @@ impl Store {
             self.persist_gc_state()?;
             let _ = self.gc_unreferenced_blobs();
         }
+        let _ = self.prune_stale_peer_meta();
 
         Ok((step1_written, deleted_count))
     }
@@ -1868,13 +1896,21 @@ mod tests {
         let mut reopened = Store::open(dir.clone(), Some("GW".into())).unwrap();
         assert_eq!(reopened.gc_state(), &expected_gc);
 
-        // Retiring devA prunes devA's seen_matrix row during compaction while keeping gc_floor
+        // Retiring devA prunes devA's seen_matrix row and stale peer_meta (last_seen_at) while keeping gc_floor
+        reopened.peer_meta_mut("devA").last_seen_at = 12345;
+        reopened.persist_peer_meta("devA").unwrap();
         reopened
             .put_local_record(key_dev_member("devA"), "gw", json!({ "active": false }))
             .unwrap();
         reopened.run_compaction("gw").unwrap();
         assert!(!reopened.gc_state().seen_matrix.contains_key("devA"));
         assert!(reopened.gc_state().gc_floor.contains_key("devA"));
+        assert!(!reopened.peer_meta.contains_key("devA"));
+        let pm_count: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM peer_meta WHERE peer_id = 'devA'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pm_count, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

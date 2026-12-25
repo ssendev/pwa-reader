@@ -1798,7 +1798,6 @@ foliate-view {
     border-top: 1px solid var(--border);
 }
 
-.sync-name-row,
 .sync-code-row,
 .sync-pair-actions,
 .sync-join-camera-row {
@@ -1925,6 +1924,11 @@ foliate-view {
 
 .sync-peer-dot.online {
     background: var(--sync-connected);
+    opacity: 1;
+}
+
+.sync-peer-dot.idle {
+    background: var(--sync-online);
     opacity: 1;
 }
 
