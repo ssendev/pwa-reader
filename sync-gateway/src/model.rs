@@ -1103,7 +1103,6 @@ pub struct PairingTicket {
     pub device_name: String,
     pub device_color: String,
     pub is_gateway: bool,
-    pub custom_relay: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1150,7 +1149,6 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
         },
         device_color: payload.c,
         is_gateway: payload.g,
-        custom_relay: payload.cr,
     })
 }
 
@@ -1253,6 +1251,5 @@ mod tests {
         let parsed = parse_pairing_code(&code).unwrap();
         assert_eq!(parsed.endpoint_id, "abc");
         assert!(parsed.is_gateway);
-        assert!(parsed.custom_relay);
     }
 }
