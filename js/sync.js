@@ -976,8 +976,9 @@ export class SyncManager {
 
     async startPairingSession() {
         if (!this.settings.enabled) {
-            await this.setEnabled(true)
-        } else if (!this.node) {
+            throw new Error('Enable P2P sync first to show a pairing code')
+        }
+        if (!this.node) {
             await this.start()
         }
         if (!this.node) throw new Error(this.lastError || 'Sync node could not start')
@@ -1042,8 +1043,9 @@ export class SyncManager {
         }
 
         if (!this.settings.enabled) {
-            await this.setEnabled(true)
-        } else if (!this.node) {
+            throw new Error('Enable P2P sync first to pair with another device')
+        }
+        if (!this.node) {
             await this.start()
         }
         if (!this.node) throw new Error(this.lastError || 'Sync node could not start')

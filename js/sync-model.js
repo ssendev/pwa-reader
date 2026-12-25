@@ -4,7 +4,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()

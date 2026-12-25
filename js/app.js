@@ -3680,6 +3680,11 @@ class FoliatePWA {
             const btn = e.target.closest('[data-sync-mode]')
             if (!btn) return
             await this.sync.setSyncMode(btn.dataset.syncMode)
+            if (btn.dataset.syncMode === 'off') {
+                this.stopHostPairingUI()
+                this.stopScannerUI()
+                $('#sync-join-panel').classList.add('hidden')
+            }
             this.renderSyncDialog()
         })
 
@@ -3754,7 +3759,17 @@ class FoliatePWA {
             }
         })
 
-        $('#sync-join-btn').addEventListener('click', () => {
+        $('#sync-join-btn').addEventListener('click', async () => {
+            if (!this.sync.isEnabled) {
+                const ok = await this.showConfirm('P2P sync is currently off. Enable P2P sync to pair with another device?', {
+                    title: 'P2P Sync Disabled',
+                    okLabel: 'Enable',
+                    cancelLabel: 'Cancel',
+                })
+                if (!ok) return
+                await this.sync.setSyncMode('on')
+                this.renderSyncDialog()
+            }
             this.stopHostPairingUI()
             $('#sync-join-panel').classList.toggle('hidden')
             $('#sync-join-status').textContent = ''
@@ -4113,6 +4128,16 @@ class FoliatePWA {
     }
 
     async startHostPairingUI() {
+        if (!this.sync.isEnabled) {
+            const ok = await this.showConfirm('P2P sync is currently off. Enable P2P sync to show a pairing QR code?', {
+                title: 'P2P Sync Disabled',
+                okLabel: 'Enable',
+                cancelLabel: 'Cancel',
+            })
+            if (!ok) return
+            await this.sync.setSyncMode('on')
+            this.renderSyncDialog()
+        }
         this.stopScannerUI()
         $('#sync-join-panel').classList.add('hidden')
         const hostPanel = $('#sync-host-panel')

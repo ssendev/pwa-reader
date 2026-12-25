@@ -27,7 +27,7 @@ export function renderQrSvg(text, errorCorrection = 'M') {
             }
         }
     }
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges" role="img" aria-label="Sync QR code"><rect width="${size}" height="${size}" fill="var(--menu-bg)"/><path d="${paths.join('')}" fill="var(--menu-text)"/></svg>`
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges" role="img" aria-label="Sync QR code"><rect width="${size}" height="${size}" fill="var(--bg)"/><path d="${paths.join('')}" fill="var(--text)"/></svg>`
 }
 
 /**

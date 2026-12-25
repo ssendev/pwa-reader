@@ -1807,6 +1807,12 @@ foliate-view {
     flex: 1;
 }
 
+.sync-host-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
 .sync-subpanel {
     display: flex;
     flex-direction: column;
@@ -1840,7 +1846,8 @@ foliate-view {
     margin: 0 auto;
     border-radius: 10px;
     overflow: hidden;
-    background: var(--menu-bg);
+    background: var(--bg);
+    color: var(--text);
     border: 1px solid var(--border);
     display: flex;
     align-items: center;
