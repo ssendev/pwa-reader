@@ -31,6 +31,7 @@ import {
 } from './sync-model.js'
 import {
     SyncManager,
+    compressCoverForSync,
     parsePairingCode,
     formatBytes,
     formatRelativeTime,
@@ -3041,10 +3042,23 @@ class FoliatePWA {
         if (!coverSrc && (record.importVersion || 0) < IMPORT_VERSION) {
             extractCoverBlob(book).then(async blob => {
                 const dataUrl = blob ? await blobToDataURL(blob) : null
+                if (!dataUrl) {
+                    await updateBookProgress(id, { importVersion: IMPORT_VERSION })
+                    return
+                }
+                const compressed = await compressCoverForSync(dataUrl)
+                const coverHash = compressed?.hash || null
                 const coverHlc = hlcTick(record.coverHlc, this.sync?.deviceId || 'local', Date.now())
-                const updated = await updateBookProgress(id, { coverDataUrl: dataUrl, coverHlc, importVersion: IMPORT_VERSION })
-                if (dataUrl && this.currentBookId === id) {
-                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverHlc })
+                const updated = await updateBookProgress(id, {
+                    coverDataUrl: dataUrl,
+                    coverHash,
+                    coverDataHash: coverHash,
+                    coverHlc,
+                    importVersion: IMPORT_VERSION,
+                })
+                if (coverHash) this.sync?.notifyBookMetaChanged(id)
+                if (this.currentBookId === id) {
+                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: dataUrl, coverHash, coverHlc })
                 }
             }).catch(() => {})
         }

@@ -136,7 +136,7 @@ impl Gateway {
 
         // Wait up to 10s for relay connection
         let _ = tokio::time::timeout(Duration::from_secs(10), gw.endpoint.online()).await;
-        gw.ensure_self_device_record().await;
+        gw.ensure_self_device_record(false).await;
 
         // Spawn accept loop
         let gw_accept = Arc::clone(&gw);
@@ -209,7 +209,7 @@ impl Gateway {
             .unwrap_or_default()
     }
 
-    async fn ensure_self_device_record(&self) -> DeviceRecord {
+    async fn ensure_self_device_record(&self, reactivate: bool) -> DeviceRecord {
         let relay = self.relay_url();
         let now = now_ms();
         let mut store = self.store.lock().await;
@@ -234,13 +234,13 @@ impl Gateway {
                 is_gateway: true,
                 last_seen_at: now,
             });
-        if !entry.is_active() {
+        if reactivate && !entry.is_active() {
             entry.added_at = now.max(entry.removed_at + 1);
         }
         entry.is_gateway = true;
         if !relay.is_empty() && entry.relay_url != relay {
             entry.relay_url = relay;
-            entry.relay_updated_at = now;
+            entry.relay_updated_at = now.max(entry.relay_updated_at + 1);
         }
         let cloned = entry.clone();
         store.state_mut().device_name = cloned.name.clone();
@@ -264,7 +264,7 @@ impl Gateway {
         let secret = URL_SAFE_NO_PAD.encode(buf);
         let expires_at = now_ms() + PAIRING_TTL_MS;
 
-        let self_dev = self.ensure_self_device_record().await;
+        let self_dev = self.ensure_self_device_record(true).await;
         let relay = self.relay_url();
         let (gw_url, gw_shared) = if let Some(ref local_gw) = self.local_gateway_url {
             (local_gw.clone(), false)
@@ -305,7 +305,7 @@ impl Gateway {
             bail!("Cannot pair gateway with itself");
         }
 
-        let self_dev = self.ensure_self_device_record().await;
+        let self_dev = self.ensure_self_device_record(true).await;
         let (resp_header, _) = self
             .send_rpc(
                 &ticket.endpoint_id,
@@ -339,54 +339,66 @@ impl Gateway {
         let remote_dev = header
             .get("device")
             .and_then(|v| serde_json::from_value::<WireDevice>(v.clone()).ok());
-        let peer = DeviceRecord {
-            device_id: ticket.endpoint_id.clone(),
-            added_at: now.max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0)),
-            removed_at: 0,
-            name: remote_dev
-                .as_ref()
-                .map(|d| d.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ticket.device_name.clone()),
-            color: remote_dev
-                .as_ref()
-                .map(|d| d.color.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ticket.device_color.clone()),
-            profile_hlc: remote_dev
-                .as_ref()
-                .map(|d| d.profile_hlc.clone())
-                .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
-                .unwrap_or(Hlc {
-                    wall: now,
-                    counter: 0,
-                    node: ticket.endpoint_id.clone(),
-                }),
-            relay_url: remote_dev
+        let (peer, devices_to_broadcast): (DeviceRecord, Vec<WireDevice>) = {
+            let mut store = self.store.lock().await;
+            let existing = store.state().devices.get(&ticket.endpoint_id).cloned();
+            let removed_at = existing.as_ref().map(|d| d.removed_at).unwrap_or(0);
+            let relay_url = remote_dev
                 .as_ref()
                 .map(|d| d.relay_url.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ticket.relay_url.clone()),
-            relay_updated_at: remote_dev
-                .as_ref()
-                .map(|d| d.relay_updated_at)
-                .filter(|&t| t > 0)
-                .unwrap_or(now),
-            is_gateway: remote_dev
-                .as_ref()
-                .map(|d| d.is_gateway)
-                .unwrap_or(ticket.is_gateway),
-            last_seen_at: now,
-        };
-
-        let devices_to_broadcast: Vec<WireDevice> = {
-            let mut store = self.store.lock().await;
+                .unwrap_or_else(|| ticket.relay_url.clone());
+            let relay_updated_at = if relay_url.is_empty() {
+                0
+            } else {
+                remote_dev
+                    .as_ref()
+                    .map(|d| d.relay_updated_at)
+                    .unwrap_or(0)
+                    .max(existing.as_ref().map(|d| d.relay_updated_at).unwrap_or(0))
+                    .max(now)
+            };
+            let peer = DeviceRecord {
+                device_id: ticket.endpoint_id.clone(),
+                added_at: now
+                    .max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0))
+                    .max(existing.as_ref().map(|d| d.added_at).unwrap_or(0))
+                    .max(removed_at + 1),
+                removed_at,
+                name: remote_dev
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ticket.device_name.clone()),
+                color: remote_dev
+                    .as_ref()
+                    .map(|d| d.color.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ticket.device_color.clone()),
+                profile_hlc: remote_dev
+                    .as_ref()
+                    .map(|d| d.profile_hlc.clone())
+                    .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
+                    .unwrap_or(Hlc {
+                        wall: now,
+                        counter: 0,
+                        node: ticket.endpoint_id.clone(),
+                    }),
+                relay_url,
+                relay_updated_at,
+                is_gateway: remote_dev
+                    .as_ref()
+                    .map(|d| d.is_gateway)
+                    .unwrap_or(ticket.is_gateway),
+                last_seen_at: now,
+            };
             store
                 .state_mut()
                 .devices
                 .insert(peer.device_id.clone(), peer.clone());
             store.save_state()?;
-            store.state().devices.values().map(WireDevice::from).collect()
+            let devs = store.state().devices.values().map(WireDevice::from).collect();
+            (peer, devs)
         };
 
         info!("Paired with {} ({})", peer.name, peer.device_id);
@@ -672,7 +684,7 @@ impl Gateway {
             if let Some(relay) = msg.get("relayUrl").and_then(|v| v.as_str()) {
                 if !relay.is_empty() && relay != peer.relay_url {
                     peer.relay_url = relay.to_string();
-                    peer.relay_updated_at = now;
+                    peer.relay_updated_at = now.max(peer.relay_updated_at + 1);
                 }
             }
             if msg
@@ -812,7 +824,7 @@ impl Gateway {
                                     let _ = store.save_state();
                                 }
                             }
-                            let self_dev = self.ensure_self_device_record().await;
+                            let self_dev = self.ensure_self_device_record(false).await;
                             if let Some(map) = resp_val.as_object_mut() {
                                 map.insert("gateway".to_string(), json!(WireDevice::from(&self_dev)));
                             }
@@ -906,40 +918,51 @@ impl Gateway {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Paired Device".to_string());
 
-        let peer = DeviceRecord {
-            device_id: peer_id.to_string(),
-            added_at: now.max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0)),
-            removed_at: 0,
-            name: peer_name.clone(),
-            color: remote_dev
-                .as_ref()
-                .map(|d| d.color.clone())
-                .unwrap_or_default(),
-            profile_hlc: remote_dev
-                .as_ref()
-                .map(|d| d.profile_hlc.clone())
-                .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
-                .unwrap_or(Hlc {
-                    wall: now,
-                    counter: 0,
-                    node: peer_id.to_string(),
-                }),
-            relay_url: remote_dev
-                .as_ref()
-                .map(|d| d.relay_url.clone())
-                .unwrap_or_default(),
-            relay_updated_at: remote_dev
-                .as_ref()
-                .map(|d| d.relay_updated_at)
-                .filter(|&t| t > 0)
-                .unwrap_or(now),
-            is_gateway: remote_dev.as_ref().map(|d| d.is_gateway).unwrap_or(false),
-            last_seen_at: now,
-        };
-
-        let self_dev = self.ensure_self_device_record().await;
+        let self_dev = self.ensure_self_device_record(true).await;
         let devices_to_broadcast: Vec<WireDevice> = {
             let mut store = self.store.lock().await;
+            let existing = store.state().devices.get(peer_id).cloned();
+            let removed_at = existing.as_ref().map(|d| d.removed_at).unwrap_or(0);
+            let relay_url = remote_dev
+                .as_ref()
+                .map(|d| d.relay_url.clone())
+                .unwrap_or_default();
+            let relay_updated_at = if relay_url.is_empty() {
+                0
+            } else {
+                remote_dev
+                    .as_ref()
+                    .map(|d| d.relay_updated_at)
+                    .unwrap_or(0)
+                    .max(existing.as_ref().map(|d| d.relay_updated_at).unwrap_or(0))
+                    .max(now)
+            };
+            let peer = DeviceRecord {
+                device_id: peer_id.to_string(),
+                added_at: now
+                    .max(remote_dev.as_ref().map(|d| d.added_at).unwrap_or(0))
+                    .max(existing.as_ref().map(|d| d.added_at).unwrap_or(0))
+                    .max(removed_at + 1),
+                removed_at,
+                name: peer_name.clone(),
+                color: remote_dev
+                    .as_ref()
+                    .map(|d| d.color.clone())
+                    .unwrap_or_default(),
+                profile_hlc: remote_dev
+                    .as_ref()
+                    .map(|d| d.profile_hlc.clone())
+                    .filter(|h| h.wall > 0 || h.counter > 0 || !h.node.is_empty())
+                    .unwrap_or(Hlc {
+                        wall: now,
+                        counter: 0,
+                        node: peer_id.to_string(),
+                    }),
+                relay_url,
+                relay_updated_at,
+                is_gateway: remote_dev.as_ref().map(|d| d.is_gateway).unwrap_or(false),
+                last_seen_at: now,
+            };
             store
                 .state_mut()
                 .devices
@@ -1725,7 +1748,7 @@ impl Gateway {
                 if let Some(r) = hello_ack.get("relayUrl").and_then(|v| v.as_str()) {
                     if !r.is_empty() && r != p.relay_url {
                         p.relay_url = r.to_string();
-                        p.relay_updated_at = now;
+                        p.relay_updated_at = now.max(p.relay_updated_at + 1);
                     }
                 }
                 p.last_seen_at = now;
@@ -1911,6 +1934,7 @@ impl Gateway {
         let mut files_to_fetch = Vec::new();
         let mut fonts_to_fetch = Vec::new();
         let mut deleted_any = false;
+        let mut self_was_removed = false;
         let mut newly_added_peers = Vec::new();
         let mut newly_removed_peers = Vec::new();
 
@@ -1931,6 +1955,9 @@ impl Gateway {
                     let is_active = merged.is_active();
                     if merged.device_id == self.endpoint_id {
                         store.state_mut().device_name = merged.name.clone();
+                        if was_active && !is_active {
+                            self_was_removed = true;
+                        }
                     } else if !was_active && is_active {
                         newly_added_peers.push(merged.device_id.clone());
                     } else if was_active && !is_active {
@@ -2150,6 +2177,24 @@ impl Gateway {
                     warn!("Failed to save gateway state: {e}");
                 }
             }
+        }
+
+        if self_was_removed {
+            warn!("Gateway was removed from the sync group by another peer; disconnecting peers");
+            let all_peer_ids: Vec<String> = {
+                let store = self.store.lock().await;
+                store
+                    .state()
+                    .devices
+                    .keys()
+                    .filter(|id| id.as_str() != self.endpoint_id)
+                    .cloned()
+                    .collect()
+            };
+            for pid in all_peer_ids {
+                self.disconnect_peer(&pid).await;
+            }
+            return;
         }
 
         for peer_id in newly_removed_peers {

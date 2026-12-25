@@ -225,11 +225,11 @@ function openDB() {
                     }
                     if (!b.completedHlc) {
                         const ts = b.completedUpdatedAt || (b.completed ? (b.lastOpenedAt || now) : 0)
-                        b.completedHlc = { wall: ts, counter: 0, node: 'local' }
+                        b.completedHlc = { wall: ts, counter: 0, node: ts > 0 ? 'local' : '' }
                     }
                     if (!b.coverHlc) {
                         const ts = b.coverUpdatedAt || 0
-                        b.coverHlc = { wall: ts, counter: 0, node: 'local' }
+                        b.coverHlc = { wall: ts, counter: 0, node: ts > 0 ? 'local' : '' }
                     }
                     if (!b.deleteState && (b.deleteProposal || b.deleteCancelledAt)) {
                         const proposedAt = b.deleteProposal?.proposedAt || 0
