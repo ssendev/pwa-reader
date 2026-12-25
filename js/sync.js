@@ -739,6 +739,15 @@ export class SyncManager {
 
     async start() {
         if (this.node) return
+        if (this._startPromise) return this._startPromise
+        this._startPromise = this._startImpl().finally(() => {
+            this._startPromise = null
+        })
+        return this._startPromise
+    }
+
+    async _startImpl() {
+        if (this.node) return
         this._setStatus('starting')
         try {
             const mod = await loadWasmModule()
