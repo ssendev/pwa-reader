@@ -524,6 +524,7 @@ export class View extends HTMLElement {
     }
     async * #searchSection(matcher, query, index) {
         const doc = await this.book.sections[index].createDocument()
+        if (!doc) return
         for (const { range, excerpt } of matcher(doc, query))
             yield { cfi: this.getCFI(index, range), excerpt }
     }
@@ -532,8 +533,10 @@ export class View extends HTMLElement {
         for (const [index, { createDocument }] of sections.entries()) {
             if (!createDocument) continue
             const doc = await createDocument()
-            const subitems = Array.from(matcher(doc, query), ({ range, excerpt }) =>
-                ({ cfi: this.getCFI(index, range), excerpt }))
+            const subitems = doc
+                ? Array.from(matcher(doc, query), ({ range, excerpt }) =>
+                    ({ cfi: this.getCFI(index, range), excerpt }))
+                : []
             const progress = (index + 1) / sections.length
             yield { progress }
             if (subitems.length) yield { index, subitems }
@@ -546,7 +549,7 @@ export class View extends HTMLElement {
         const { searchMatcher } = await import('./search.js')
         const { query, index } = opts
         const matcher = searchMatcher(textWalker,
-            { defaultLocale: this.language, ...opts })
+            { defaultLocale: this.language?.canonical, ...opts })
         const iter = index != null
             ? this.#searchSection(matcher, query, index)
             : this.#searchBook(matcher, query)

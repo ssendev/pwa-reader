@@ -1037,7 +1037,17 @@ ${doc.querySelector('parsererror').innerText}`)
     }
     async loadDocument(item) {
         const str = await this.loadText(item.href)
-        return this.parser.parseFromString(str, item.mediaType)
+        if (!str) return null
+        if (![MIME.XHTML, MIME.HTML, MIME.SVG, MIME.XML, 'text/xml'].includes(item.mediaType))
+            return null
+        let doc = this.parser.parseFromString(str, item.mediaType)
+        if (item.mediaType === MIME.XHTML && (doc.querySelector('parsererror')
+        || !doc.documentElement?.namespaceURI)) {
+            console.warn(doc.querySelector('parsererror')?.innerText ?? 'Invalid XHTML')
+            item.mediaType = MIME.HTML
+            doc = this.parser.parseFromString(str, item.mediaType)
+        }
+        return doc
     }
     getMediaOverlay() {
         return new MediaOverlay(this, this.#loadXML.bind(this))

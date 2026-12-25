@@ -21,6 +21,7 @@ const makeExcerpt = (strs, { startIndex, startOffset, endIndex, endOffset }) => 
 }
 
 const simpleSearch = function* (strs, query, options = {}) {
+    if (!strs.length || !query) return
     const { locales = 'en', sensitivity } = options
     const matchCase = sensitivity === 'variant'
     const haystack = strs.join('')
@@ -47,6 +48,7 @@ const simpleSearch = function* (strs, query, options = {}) {
 }
 
 const segmenterSearch = function* (strs, query, options = {}) {
+    if (!strs.length || !query) return
     const { locales = 'en', granularity = 'word', sensitivity = 'base' } = options
     let segmenter, collator
     try {
@@ -113,7 +115,7 @@ export const searchMatcher = (textWalker, opts) => {
     return function* (doc, query) {
         const iter = textWalker(doc, function* (strs, makeRange) {
             for (const result of search(strs, query, {
-                locales: doc.body.lang || doc.documentElement.lang || defaultLocale || 'en',
+                locales: doc.body?.lang || doc.documentElement?.lang || defaultLocale || 'en',
                 granularity: matchWholeWords ? 'word' : 'grapheme',
                 sensitivity: matchDiacritics && matchCase ? 'variant'
                 : matchDiacritics && !matchCase ? 'accent'

@@ -844,7 +844,13 @@ class MOBI6 {
     }
     async createDocument(section) {
         const str = await this.loadText(section)
-        return this.parser.parseFromString(str, this.#type)
+        let doc = this.parser.parseFromString(str, this.#type)
+        if (this.#type === MIME.XHTML && (doc.querySelector('parsererror')
+        || !doc.documentElement?.namespaceURI)) {
+            this.#type = MIME.HTML
+            doc = this.parser.parseFromString(str, this.#type)
+        }
+        return doc
     }
     async loadSection(section) {
         if (this.#cache.has(section)) return this.#cache.get(section)
@@ -1167,7 +1173,13 @@ class KF8 {
     }
     async createDocument(section) {
         const str = await this.loadText(section)
-        return this.parser.parseFromString(str, this.#type)
+        let doc = this.parser.parseFromString(str, this.#type)
+        if (this.#type === MIME.XHTML && (doc.querySelector('parsererror')
+        || !doc.documentElement?.namespaceURI)) {
+            this.#type = MIME.HTML
+            doc = this.parser.parseFromString(str, this.#type)
+        }
+        return doc
     }
     async loadSection(section) {
         if (this.#cache.has(section)) return this.#cache.get(section)
