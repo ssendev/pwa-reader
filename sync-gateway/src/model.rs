@@ -1396,4 +1396,381 @@ mod tests {
         assert_eq!(parsed.gateway_url, "wss://gw.example/ws");
         assert!(parsed.gateway_shared);
     }
+
+    #[test]
+    fn gw_only_empty_relay_converges_identically() {
+        let local = DeviceRecord {
+            device_id: "gwClient".into(),
+            added_at: 1000,
+            removed_at: 0,
+            name: "Phone".into(),
+            color: String::new(),
+            profile_hlc: Hlc {
+                wall: 1000,
+                counter: 0,
+                node: "gwClient".into(),
+            },
+            relay_url: String::new(),
+            relay_updated_at: 0,
+            is_gateway: false,
+            last_seen_at: 0,
+        };
+        let remote = WireDevice {
+            device_id: "gwClient".into(),
+            added_at: 1000,
+            removed_at: 0,
+            name: "Phone".into(),
+            color: String::new(),
+            profile_hlc: Hlc {
+                wall: 1000,
+                counter: 0,
+                node: "gwClient".into(),
+            },
+            relay_url: String::new(),
+            relay_updated_at: 99999,
+            is_gateway: false,
+        };
+        let (ab, _) = merge_device_record(Some(&local), &remote);
+        let remote_as_local = DeviceRecord {
+            device_id: remote.device_id.clone(),
+            added_at: remote.added_at,
+            removed_at: remote.removed_at,
+            name: remote.name.clone(),
+            color: remote.color.clone(),
+            profile_hlc: remote.profile_hlc.clone(),
+            relay_url: remote.relay_url.clone(),
+            relay_updated_at: remote.relay_updated_at,
+            is_gateway: remote.is_gateway,
+            last_seen_at: 0,
+        };
+        let (ba, _) = merge_device_record(Some(&remote_as_local), &WireDevice::from(&local));
+        assert_eq!(device_canonical_str(&ab), device_canonical_str(&ba));
+        assert_eq!(ab.relay_updated_at, 0);
+        assert_eq!(ba.relay_updated_at, 0);
+    }
+
+    #[test]
+    fn concurrent_delete_proposals_same_timestamp_are_commutative() {
+        let a = DeleteState {
+            proposed_by: "devA".into(),
+            proposed_at: 5000,
+            cancelled_at: 0,
+            acked_by: vec!["devA".into()],
+            confirmed_by: vec![],
+        };
+        let b = DeleteState {
+            proposed_by: "devB".into(),
+            proposed_at: 5000,
+            cancelled_at: 0,
+            acked_by: vec!["devB".into()],
+            confirmed_by: vec![],
+        };
+        let (ab, _) = merge_delete_state(Some(&a), Some(&b));
+        let (ba, _) = merge_delete_state(Some(&b), Some(&a));
+        assert_eq!(
+            delete_state_canonical_str(ab.as_ref()),
+            delete_state_canonical_str(ba.as_ref())
+        );
+        assert_eq!(ab.as_ref().unwrap().proposed_by, "devB");
+    }
+
+    #[test]
+    fn delete_two_phase_confirmation_gating() {
+        let mut book = BookRecord {
+            content_hash: "book1".into(),
+            title: "Book".into(),
+            author: String::new(),
+            file_name: "book.epub".into(),
+            file_size: 100,
+            mime_type: "application/epub+zip".into(),
+            added_at: 1000,
+            meta_hlc: Hlc {
+                wall: 1000,
+                counter: 0,
+                node: "devA".into(),
+            },
+            completed: false,
+            completed_hlc: Hlc::default(),
+            cover_hash: Some("cov1".into()),
+            cover_hlc: Hlc {
+                wall: 1000,
+                counter: 0,
+                node: "devA".into(),
+            },
+            delete_state: Some(DeleteState {
+                proposed_by: "devA".into(),
+                proposed_at: 2000,
+                cancelled_at: 0,
+                acked_by: vec!["devA".into(), "gw".into()],
+                confirmed_by: vec!["gw".into()],
+            }),
+            cover_file_hash: None,
+            cover_mime_type: None,
+            has_file: false,
+            hidden_locally: true,
+            dismissed_delete_proposals: HashMap::new(),
+            full_ack_delivered_to: Vec::new(),
+        };
+        let active = vec!["devA".to_string(), "gw".to_string()];
+        assert!(are_all_devices_delete_acked(&book, &active));
+        assert!(!can_purge_deleted_book(&book, &active));
+
+        book.delete_state.as_mut().unwrap().confirmed_by = vec!["devA".into(), "gw".into()];
+        assert!(can_purge_deleted_book(&book, &active));
+    }
+
+    #[test]
+    fn hidden_local_book_and_deleted_cover_preserve_hashes() {
+        let active_book = BookRecord {
+            content_hash: "h1".into(),
+            title: "Test".into(),
+            author: "Auth".into(),
+            file_name: "t.epub".into(),
+            file_size: 10,
+            mime_type: "application/epub+zip".into(),
+            added_at: 100,
+            meta_hlc: Hlc {
+                wall: 100,
+                counter: 0,
+                node: "devA".into(),
+            },
+            completed: false,
+            completed_hlc: Hlc::default(),
+            cover_hash: Some("covHash".into()),
+            cover_hlc: Hlc {
+                wall: 100,
+                counter: 0,
+                node: "devA".into(),
+            },
+            delete_state: None,
+            cover_file_hash: Some("covHash".into()),
+            cover_mime_type: Some("image/webp".into()),
+            has_file: true,
+            hidden_locally: false,
+            dismissed_delete_proposals: HashMap::new(),
+            full_ack_delivered_to: Vec::new(),
+        };
+        let mut hidden_book = active_book.clone();
+        hidden_book.hidden_locally = true;
+        hidden_book.has_file = false;
+
+        let mut books_a = HashMap::new();
+        books_a.insert("h1".into(), active_book.clone());
+        let mut books_b = HashMap::new();
+        books_b.insert("h1".into(), hidden_book);
+
+        let ha = compute_state_hashes(
+            &HashMap::new(),
+            &books_a,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        );
+        let hb = compute_state_hashes(
+            &HashMap::new(),
+            &books_b,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(ha.root_hash, hb.root_hash);
+
+        // Honoring delete on gateway preserves cover_hash so canonical hash stays aligned with browser
+        let mut del_wire = WireBookMeta::from(&active_book);
+        del_wire.delete_state = Some(DeleteState {
+            proposed_by: "devA".into(),
+            proposed_at: 500,
+            cancelled_at: 0,
+            acked_by: vec!["devA".into()],
+            confirmed_by: vec![],
+        });
+        let outcome = merge_remote_book_meta(Some(&active_book), &del_wire, "gw", 600, true);
+        assert!(outcome.book.hidden_locally);
+        assert!(outcome.ack_added);
+        assert_eq!(outcome.book.cover_hash.as_deref(), Some("covHash"));
+        assert!(outcome.book.cover_file_hash.is_none());
+    }
+
+    #[test]
+    fn equal_hlc_deleted_tie_break_is_commutative() {
+        let live = BookmarkRecord {
+            content_hash: "h1".into(),
+            cfi: "epubcfi(/6/2)".into(),
+            label: String::new(),
+            chapter: "Ch1".into(),
+            fraction: 0.1,
+            created_at: 1000,
+            hlc: Hlc {
+                wall: 1000,
+                counter: 0,
+                node: "local".into(),
+            },
+            deleted: false,
+        };
+        let mut del = live.clone();
+        del.deleted = true;
+        let (ab, _) = merge_bookmark_record(Some(&live), &del);
+        let (ba, _) = merge_bookmark_record(Some(&del), &live);
+        assert!(ab.deleted);
+        assert!(ba.deleted);
+        assert_eq!(bookmark_canonical_str(&ab), bookmark_canonical_str(&ba));
+    }
+
+    #[test]
+    fn rich_fixture_cross_language_parity_hash() {
+        let mut devices = HashMap::new();
+        devices.insert(
+            "devA".into(),
+            DeviceRecord {
+                device_id: "devA".into(),
+                added_at: 1000,
+                removed_at: 0,
+                name: "Reader A".into(),
+                color: "#2e7d32".into(),
+                profile_hlc: Hlc {
+                    wall: 1000,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+                relay_url: "https://relay.example/".into(),
+                relay_updated_at: 1100,
+                is_gateway: false,
+                last_seen_at: 0,
+            },
+        );
+        devices.insert(
+            "devB".into(),
+            DeviceRecord {
+                device_id: "devB".into(),
+                added_at: 1200,
+                removed_at: 0,
+                name: "GW Client".into(),
+                color: String::new(),
+                profile_hlc: Hlc {
+                    wall: 1200,
+                    counter: 0,
+                    node: "devB".into(),
+                },
+                relay_url: String::new(),
+                relay_updated_at: 9999,
+                is_gateway: false,
+                last_seen_at: 0,
+            },
+        );
+
+        let mut books = HashMap::new();
+        books.insert(
+            "bookhash1".into(),
+            BookRecord {
+                content_hash: "bookhash1".into(),
+                title: "Dune".into(),
+                author: "Frank Herbert".into(),
+                file_name: "dune.epub".into(),
+                file_size: 12345,
+                mime_type: "application/epub+zip".into(),
+                added_at: 2000,
+                meta_hlc: Hlc {
+                    wall: 2000,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+                completed: true,
+                completed_hlc: Hlc {
+                    wall: 2500,
+                    counter: 1,
+                    node: "devA".into(),
+                },
+                cover_hash: Some("coverhash1".into()),
+                cover_hlc: Hlc {
+                    wall: 2000,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+                delete_state: Some(DeleteState {
+                    proposed_by: "devA".into(),
+                    proposed_at: 3000,
+                    cancelled_at: 0,
+                    acked_by: vec!["devA".into(), "devB".into()],
+                    confirmed_by: vec!["devA".into()],
+                }),
+                cover_file_hash: None,
+                cover_mime_type: None,
+                has_file: false,
+                hidden_locally: true,
+                dismissed_delete_proposals: HashMap::new(),
+                full_ack_delivered_to: Vec::new(),
+            },
+        );
+
+        let mut positions = HashMap::new();
+        positions.insert(
+            "bookhash1:devA".into(),
+            PositionRecord {
+                content_hash: "bookhash1".into(),
+                device_id: "devA".into(),
+                cfi: "epubcfi(/6/4!/4/2)".into(),
+                top_line_cfi: None,
+                fraction: 0.42,
+                chapter: "Ch 2".into(),
+                location_label: "10 / 24".into(),
+                read_at: 2100,
+                hlc: Hlc {
+                    wall: 2100,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+            },
+        );
+
+        let mut bookmarks = HashMap::new();
+        bookmarks.insert(
+            "bookhash1:epubcfi(/6/4!/4/2)".into(),
+            BookmarkRecord {
+                content_hash: "bookhash1".into(),
+                cfi: "epubcfi(/6/4!/4/2)".into(),
+                label: "Fav".into(),
+                chapter: "Ch 2".into(),
+                fraction: 0.42,
+                created_at: 2200,
+                hlc: Hlc {
+                    wall: 2200,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+                deleted: false,
+            },
+        );
+
+        let gc = GroupConfigRecord {
+            stun_servers: "stun:stun.example:3478".into(),
+            gateway_url: "wss://gw.example/ws".into(),
+            hlc: Hlc {
+                wall: 1500,
+                counter: 0,
+                node: "devA".into(),
+            },
+        };
+
+        let h = compute_state_hashes(
+            &devices,
+            &books,
+            &positions,
+            &bookmarks,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&gc),
+        );
+        println!(
+            "RICH_PARITY root={} devices={} books={} groupConfig={}",
+            h.root_hash, h.hashes.devices, h.hashes.books, h.hashes.group_config
+        );
+        assert_eq!(h.root_hash.len(), 16);
+    }
 }
