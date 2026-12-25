@@ -436,12 +436,16 @@ export class SyncManager {
         }
     }
 
-    async runManualSync() {
-        if (this._manualSyncRunning) return
+    async runManualSync(peerId = null) {
+        if (this._manualSyncRunning) return false
         this._manualSyncRunning = true
         try {
             await this.start()
+            if (peerId) {
+                return await this.syncWithPeer(peerId)
+            }
             await this.syncAllPeers()
+            return true
         } finally {
             this._manualSyncRunning = false
             if (this.syncMode === 'manual' && !this.activePairing && this.activeDownloads === 0 && this.activeUploads === 0) {

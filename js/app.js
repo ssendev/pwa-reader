@@ -3936,8 +3936,19 @@ class FoliatePWA {
 
         $('#sync-now-all-btn').addEventListener('click', async () => {
             this.showToast('Syncing with paired devices…')
-            await this.sync.syncAllPeers()
-            this.renderSyncPeers()
+            try {
+                if (this.sync.syncMode === 'manual') {
+                    await this.sync.runManualSync()
+                    this.showToast('Sync complete')
+                } else {
+                    await this.sync.syncAllPeers()
+                }
+            } catch (err) {
+                console.error('Sync failed:', err)
+                this.showToast(`Sync failed: ${err?.message || err}`)
+            } finally {
+                this.renderSyncPeers()
+            }
         })
 
         $('#sync-remove-self-btn').addEventListener('click', async () => {
@@ -4245,12 +4256,20 @@ class FoliatePWA {
             syncBtn.disabled = !this.sync.isEnabled
             syncBtn.addEventListener('click', async () => {
                 syncBtn.disabled = true
-                const ok = await this.sync.syncWithPeer(peer.deviceId)
-                const err = !ok && this.sync.peerErrors?.get(peer.deviceId)
-                this.showToast(ok
-                    ? `Synced with ${displayName}`
-                    : (err ? `${displayName}: ${err}` : `${displayName} is offline`))
-                this.renderSyncPeers()
+                try {
+                    const ok = this.sync.syncMode === 'manual'
+                        ? await this.sync.runManualSync(peer.deviceId)
+                        : await this.sync.syncWithPeer(peer.deviceId)
+                    const err = !ok && this.sync.peerErrors?.get(peer.deviceId)
+                    this.showToast(ok
+                        ? `Synced with ${displayName}`
+                        : (err ? `${displayName}: ${err}` : `${displayName} is offline`))
+                } catch (err) {
+                    console.error('Manual peer sync failed:', err)
+                    this.showToast(`Sync failed: ${err?.message || err}`)
+                } finally {
+                    this.renderSyncPeers()
+                }
             })
 
             const rmBtn = document.createElement('button')
