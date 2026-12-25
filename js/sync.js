@@ -1327,7 +1327,7 @@ export class SyncManager {
                     await saveDevice({
                         deviceId: g.deviceId,
                         name: g.name || 'Gateway',
-                        color: g.color || defaultColorForDevice(g.deviceId),
+                        color: g.color || '',
                         relayUrl: g.relayUrl || '',
                         addedAt: g.addedAt || now,
                         removedAt: 0,
@@ -1341,7 +1341,7 @@ export class SyncManager {
                 const peer = {
                     deviceId: remoteDev.deviceId || ticket.endpointId,
                     name: remoteDev.name || ticket.deviceName || 'Paired Device',
-                    color: remoteDev.color || ticket.deviceColor || defaultColorForDevice(ticket.endpointId),
+                    color: remoteDev.color || ticket.deviceColor || '',
                     relayUrl: remoteDev.relayUrl || ticket.relayUrl || '',
                     addedAt: remoteDev.addedAt || now,
                     removedAt: 0,
