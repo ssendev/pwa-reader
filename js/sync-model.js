@@ -285,8 +285,12 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
     let needsCover = false
     if (remoteBook.coverHash && !base.hiddenLocally) {
         const localMissing = !base.coverDataUrl
-        const remoteNewer = remoteBook.coverHash !== base.coverHash
-            && hlcCompare(remoteBook.coverHlc, base.coverHlc) > 0
+        const remoteHlcNewer = hlcCompare(remoteBook.coverHlc, base.coverHlc) > 0
+        if (remoteBook.coverHash === base.coverHash && remoteHlcNewer) {
+            base.coverHlc = remoteBook.coverHlc
+            changed = true
+        }
+        const remoteNewer = remoteBook.coverHash !== base.coverHash && remoteHlcNewer
         if (localMissing || remoteNewer) {
             needsCover = true
         }

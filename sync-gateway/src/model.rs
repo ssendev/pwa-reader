@@ -566,6 +566,15 @@ pub fn merge_remote_book_meta(
         changed = true;
     }
 
+    // 2b. Converge cover_hlc when both sides already have the same cover_hash
+    if remote.cover_hash.is_some()
+        && remote.cover_hash == base.cover_hash
+        && hlc_compare(Some(&remote.cover_hlc), Some(&base.cover_hlc)) == Ordering::Greater
+    {
+        base.cover_hlc = remote.cover_hlc.clone();
+        changed = true;
+    }
+
     // 3. Delete consensus merge
     let (merged_ds, ds_changed) =
         merge_delete_state(base.delete_state.as_ref(), remote.delete_state.as_ref());
