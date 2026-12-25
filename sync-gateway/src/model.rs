@@ -1103,6 +1103,7 @@ pub struct PairingTicket {
     pub device_name: String,
     pub device_color: String,
     pub is_gateway: bool,
+    pub custom_relay: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1118,6 +1119,8 @@ struct PairingPayload {
     c: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     g: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cr: bool,
 }
 
 pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
@@ -1147,6 +1150,7 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
         },
         device_color: payload.c,
         is_gateway: payload.g,
+        custom_relay: payload.cr,
     })
 }
 
@@ -1156,6 +1160,7 @@ pub fn encode_pairing_code(
     secret: &str,
     device_name: &str,
     is_gateway: bool,
+    custom_relay: bool,
 ) -> String {
     let payload = PairingPayload {
         v: PROTOCOL_VERSION,
@@ -1165,6 +1170,7 @@ pub fn encode_pairing_code(
         n: device_name.to_string(),
         c: String::new(),
         g: is_gateway,
+        cr: custom_relay,
     };
     let json = serde_json::to_vec(&payload).expect("PairingPayload serialization");
     format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
@@ -1235,10 +1241,18 @@ mod tests {
 
     #[test]
     fn pairing_code_v2_roundtrip() {
-        let code = encode_pairing_code("abc", "https://relay.example", "sec", "Gateway", true);
+        let code = encode_pairing_code(
+            "abc",
+            "https://relay.example",
+            "sec",
+            "Gateway",
+            true,
+            true,
+        );
         assert!(code.starts_with(PAIRING_PREFIX));
         let parsed = parse_pairing_code(&code).unwrap();
         assert_eq!(parsed.endpoint_id, "abc");
         assert!(parsed.is_gateway);
+        assert!(parsed.custom_relay);
     }
 }

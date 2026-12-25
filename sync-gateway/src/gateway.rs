@@ -198,7 +198,14 @@ impl Gateway {
 
         let self_dev = self.ensure_self_device_record().await;
         let relay = self.relay_url();
-        let code = encode_pairing_code(&self.endpoint_id, &relay, &secret, &self_dev.name, true);
+        let code = encode_pairing_code(
+            &self.endpoint_id,
+            &relay,
+            &secret,
+            &self_dev.name,
+            true,
+            self.custom_relay.is_some(),
+        );
 
         *self.active_pairing.lock().await = Some(PairingSession { secret, expires_at });
         code

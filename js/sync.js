@@ -197,21 +197,12 @@ export function parsePairingCode(raw) {
         deviceName: parsed.n ? String(parsed.n) : 'Peer Device',
         deviceColor: parsed.c ? String(parsed.c) : '',
         isGateway: Boolean(parsed.g),
+        customRelay: Boolean(parsed.cr),
     }
 }
 
 function normalizeRelayUrl(url) {
     return String(url || '').trim().replace(/\/+$/, '')
-}
-
-function isDefaultN0Relay(url) {
-    try {
-        const host = new URL(url).hostname.toLowerCase()
-        return host === 'iroh.network' || host.endsWith('.iroh.network')
-            || host === 'n0.computer' || host.endsWith('.n0.computer')
-    } catch {
-        return false
-    }
 }
 
 function bytesToDataUrl(bytes, mimeType) {
@@ -1013,6 +1004,7 @@ export class SyncManager {
             s: secret,
             n: this.deviceName,
             ...(this.deviceColor ? { c: this.deviceColor } : {}),
+            ...(this.settings.relayUrl?.trim() ? { cr: true } : {}),
         }
         const code = PAIRING_PREFIX + toBase64Url(JSON.stringify(payload))
         this.activePairing = { secret, expiresAt, code }
@@ -1033,7 +1025,7 @@ export class SyncManager {
         //   to switch to the new relay URL.
         const ticketRelay = (ticket.relayUrl || '').trim()
         const currentRelay = (this.settings.relayUrl || '').trim()
-        if (ticketRelay && !isDefaultN0Relay(ticketRelay)) {
+        if (ticket.customRelay && ticketRelay) {
             let shouldAdopt = false
             if (!currentRelay) {
                 shouldAdopt = true
