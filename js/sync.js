@@ -1391,9 +1391,12 @@ export class SyncManager {
                 : `Protocol v${incomingV} — please update this device`
             this.peerErrors.set(peerId, errMsg)
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            const replyErr = incomingV < PROTOCOL_VERSION
+                ? `Protocol v${PROTOCOL_VERSION} required (yours is v${incomingV}) — please update this device`
+                : `Peer is on protocol v${PROTOCOL_VERSION} (yours is v${incomingV}) — please update peer`
             await responder.reply(JSON.stringify({
                 ok: false,
-                error: `Protocol v${PROTOCOL_VERSION} required — please update this device`,
+                error: replyErr,
             }), null)
             return
         }

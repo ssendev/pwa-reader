@@ -577,11 +577,20 @@ impl Gateway {
 
         let version = msg.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         if version != PROTOCOL_VERSION {
+            let err_msg = if version < PROTOCOL_VERSION {
+                format!(
+                    "Protocol v{PROTOCOL_VERSION} required (yours is v{version}) — please update this device"
+                )
+            } else {
+                format!(
+                    "Peer is on protocol v{PROTOCOL_VERSION} (yours is v{version}) — please update peer"
+                )
+            };
             Self::reply(
                 send,
                 &json!({
                     "ok": false,
-                    "error": format!("Protocol v{PROTOCOL_VERSION} required — please update this device"),
+                    "error": err_msg,
                 }),
                 &[],
             )
