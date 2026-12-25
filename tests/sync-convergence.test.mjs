@@ -35,8 +35,8 @@ import {
     computeCompactionDeletes,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 16 and NUM_BUCKETS is 64', () => {
-    assert.equal(PROTOCOL_VERSION, 16)
+test('PROTOCOL_VERSION is 17 and NUM_BUCKETS is 64', () => {
+    assert.equal(PROTOCOL_VERSION, 17)
     assert.equal(NUM_BUCKETS, 64)
 })
 
@@ -547,17 +547,61 @@ test('compact gcState encoding uses min-base deltas, round-trips losslessly, and
     // Legacy v10 verbose format still decodes identically
     assert.deepEqual(normalizeGcState(state), state)
 
-    // Verify exact JS <-> Rust parity on compact wire JSON AND static-meta gcHash
+    // Verify exact JS <-> Rust parity on compact wire JSON, static-meta gc.id, AND frozen retired origins
     const jsGcHash = await computeGcStateHash(state)
+    const withRetiredFloor = {
+        devA: { wall: 1798196361568, counter: 0, node: 'devA' },
+        devB: { wall: 1798195877104, counter: 0, node: 'devB' },
+        retOld: { wall: 1797821059988, counter: 0, node: 'retOld' },
+        retLocal: { wall: 1798051509991, counter: 2, node: 'retLocal' },
+    }
+    const withRetired = {
+        groupId: 'grp-frozen',
+        gen: 1,
+        genId: '',
+        gcFloor: withRetiredFloor,
+        seenMatrix: {
+            devA: { ...withRetiredFloor, devA: { wall: 1798224526959, counter: 0, node: 'devA' } },
+            devB: { ...withRetiredFloor },
+        },
+    }
+    const jsFrozenHash = await computeGcStateHash(withRetired)
+    const jsFrozenData = encodeGcData(withRetired)
+    assert.equal(jsFrozenData.floor.length, 2, 'retired origins should be excluded from inline floor')
+    assert.equal(jsFrozenData.base, 1798195877104, 'base should ignore frozen retired origins')
+    assert.deepEqual(decodeGcDataWithMeta(jsFrozenData, withRetired), withRetired)
+
+    // Updating an active device keeps gc.id unchanged; mutating a frozen origin changes gc.id
+    const withRetiredEdited = {
+        ...withRetired,
+        seenMatrix: {
+            ...withRetired.seenMatrix,
+            devB: { ...withRetired.seenMatrix.devB, devB: { wall: 1798225000000, counter: 0, node: 'devB' } },
+        },
+    }
+    assert.equal(await computeGcStateHash(withRetiredEdited), jsFrozenHash)
+    assert.deepEqual(decodeGcDataWithMeta(encodeGcData(withRetiredEdited), withRetired), withRetiredEdited)
+
+    const onlyFrozen = {
+        groupId: 'grp-only-frozen',
+        gen: 1,
+        genId: '',
+        gcFloor: { ret1: { wall: 5000, counter: 0, node: 'ret1' } },
+        seenMatrix: { devA: { ret1: { wall: 5000, counter: 0, node: 'ret1' } } },
+    }
+    assert.deepEqual(decodeGcDataWithMeta(encodeGcData(onlyFrozen), onlyFrozen), onlyFrozen)
+
     const out = execFileSync(
         'cargo',
         ['test', '--manifest-path', 'sync-gateway/Cargo.toml', 'compact_gc_state_roundtrip_legacy_and_parity', '--', '--nocapture'],
         { encoding: 'utf8' },
     )
-    const match = out.match(/COMPACT_GC_PARITY_V14 hash=([0-9a-f]+) json=(\{[^\r\n]+\})/)
-    assert.ok(match, `Expected COMPACT_GC_PARITY_V14 line in cargo output, got:\n${out}`)
-    assert.equal(jsGcHash, match[1], 'gcHash mismatch between JS and Rust')
-    assert.equal(canonicalJson(encoded), match[2], 'Compact gcState JSON mismatch between JS and Rust')
+    const match = out.match(/COMPACT_GC_PARITY_V17 hash=([0-9a-f]+) fhash=([0-9a-f]+) fdata=(\{[^\r\n]+\}) json=(\{[^\r\n]+\})/)
+    assert.ok(match, `Expected COMPACT_GC_PARITY_V17 line in cargo output, got:\n${out}`)
+    assert.equal(jsGcHash, match[1], 'gc.id mismatch between JS and Rust')
+    assert.equal(jsFrozenHash, match[2], 'frozen gc.id mismatch between JS and Rust')
+    assert.equal(canonicalJson(jsFrozenData), match[3], 'frozen inline gcData mismatch between JS and Rust')
+    assert.equal(canonicalJson(encoded), match[4], 'Compact gcState JSON mismatch between JS and Rust')
 
     // Mutating timestamps with the same {groupId, gen, genId, nodes} keeps gcHash unchanged
     // and round-trips losslessly through inline encodeGcData + decodeGcDataWithMeta

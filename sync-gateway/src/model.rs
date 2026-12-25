@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 pub const NUM_BUCKETS: usize = 64;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
@@ -801,48 +801,243 @@ struct WireGcMeta {
     gen_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    frozen: BTreeMap<String, CompactHlc>,
+}
+
+/// Partition a normalized `GcState` into:
+/// - `frozen_floor`: origins in `gc_floor` with no row in `seen_matrix` (retired/historical
+///   origins) where every row in `seen_matrix` already equals `gc_floor[origin]`.
+/// - `dyn_nodes`: sorted remaining node/origin IDs whose timestamps travel inline in `gc`.
+fn split_frozen_gc_origins(state: &GcState) -> (BTreeMap<String, Hlc>, Vec<String>) {
+    let mut frozen_floor: BTreeMap<String, Hlc> = BTreeMap::new();
+    if !state.seen_matrix.is_empty() {
+        for (origin, f_hlc) in &state.gc_floor {
+            if origin.is_empty() || hlc_is_zero(f_hlc) {
+                continue;
+            }
+            if state.seen_matrix.contains_key(origin) {
+                continue;
+            }
+            let all_match = state
+                .seen_matrix
+                .values()
+                .all(|row| row.get(origin) == Some(f_hlc));
+            if all_match {
+                frozen_floor.insert(origin.clone(), f_hlc.clone());
+            }
+        }
+    }
+
+    let mut dyn_set: BTreeSet<String> = BTreeSet::new();
+    for origin in state.gc_floor.keys() {
+        if !frozen_floor.contains_key(origin) {
+            dyn_set.insert(origin.clone());
+        }
+    }
+    for (dev_id, row) in &state.seen_matrix {
+        dyn_set.insert(dev_id.clone());
+        for origin in row.keys() {
+            if !frozen_floor.contains_key(origin) {
+                dyn_set.insert(origin.clone());
+            }
+        }
+    }
+    (frozen_floor, dyn_set.into_iter().collect())
+}
+
+fn encode_matrix_for_nodes(
+    state: &GcState,
+    nodes: &[String],
+    frozen_count: usize,
+) -> (u64, Vec<CompactHlc>, Vec<WireSeenGroup>) {
+    let mut min_wall: Option<u64> = None;
+    for origin in nodes {
+        if let Some(h) = state.gc_floor.get(origin) {
+            if !hlc_is_zero(h) {
+                min_wall = Some(min_wall.map_or(h.wall, |m| m.min(h.wall)));
+            }
+        }
+    }
+    for dev_id in nodes {
+        if let Some(row) = state.seen_matrix.get(dev_id) {
+            for origin in nodes {
+                if let Some(h) = row.get(origin) {
+                    if !hlc_is_zero(h) {
+                        min_wall = Some(min_wall.map_or(h.wall, |m| m.min(h.wall)));
+                    }
+                }
+            }
+        }
+    }
+    let base_wall = min_wall.unwrap_or(0);
+
+    let mut floor: Vec<CompactHlc> = Vec::with_capacity(nodes.len());
+    let mut last_floor_idx: Option<usize> = None;
+    for (i, origin) in nodes.iter().enumerate() {
+        if let Some(h) = state.gc_floor.get(origin) {
+            if !hlc_is_zero(h) {
+                floor.push(CompactHlc::from_hlc(h, base_wall));
+                last_floor_idx = Some(i);
+                continue;
+            }
+        }
+        floor.push(CompactHlc::Absent);
+    }
+    floor.truncate(last_floor_idx.map(|i| i + 1).unwrap_or(0));
+
+    let mut groups: Vec<WireSeenGroup> = Vec::new();
+    let mut group_idx_by_key: HashMap<String, usize> = HashMap::new();
+
+    for (dev_idx, dev_id) in nodes.iter().enumerate() {
+        let Some(row) = state.seen_matrix.get(dev_id) else {
+            continue;
+        };
+
+        let mut diff_entries: Vec<(usize, CompactHlc)> = Vec::new();
+        let mut abs_entries: Vec<(usize, CompactHlc)> = Vec::new();
+
+        for (origin_idx, origin) in nodes.iter().enumerate() {
+            let f_hlc = state.gc_floor.get(origin);
+            let s_hlc = row.get(origin);
+            if let Some(s) = s_hlc {
+                if !hlc_is_zero(s) {
+                    abs_entries.push((origin_idx, CompactHlc::from_hlc(s, base_wall)));
+                }
+            }
+            if s_hlc != f_hlc {
+                let encoded = s_hlc
+                    .filter(|s| !hlc_is_zero(s))
+                    .map(|s| CompactHlc::from_hlc(s, base_wall))
+                    .unwrap_or(CompactHlc::Absent);
+                diff_entries.push((origin_idx, encoded));
+            }
+        }
+        if abs_entries.is_empty() && frozen_count == 0 {
+            continue;
+        }
+
+        let (mode, entries): (&str, Vec<(usize, CompactHlc)>) = if diff_entries.is_empty() {
+            ("floor", Vec::new())
+        } else if abs_entries.len() < diff_entries.len() {
+            ("abs", abs_entries)
+        } else {
+            ("diff", diff_entries)
+        };
+
+        let key = format!(
+            "{mode}:{}",
+            entries
+                .iter()
+                .map(|(i, v)| format!("{i}={}", v.key_fragment()))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+
+        if let Some(&gidx) = group_idx_by_key.get(&key) {
+            groups[gidx].d.push(dev_idx);
+        } else {
+            let mut m = BTreeMap::new();
+            let mut a = BTreeMap::new();
+            if mode == "diff" {
+                for (i, v) in entries {
+                    m.insert(i, v);
+                }
+            } else if mode == "abs" {
+                for (i, v) in entries {
+                    a.insert(i, v);
+                }
+            }
+            let gidx = groups.len();
+            groups.push(WireSeenGroup {
+                d: vec![dev_idx],
+                m,
+                a,
+            });
+            group_idx_by_key.insert(key, gidx);
+        }
+    }
+
+    (base_wall, floor, groups)
 }
 
 /// Extract only the dynamic timestamp/matrix fields (`base`, `floor`, `seen`)
-/// for inline transmission in `SYNC_HELLO` / `SYNC_HELLO_ACK`.
-pub fn encode_gc_data(state: &GcState) -> WireGcData {
-    let encoded = encode_gc_state(state);
-    WireGcData {
-        base: encoded.base,
-        floor: encoded.floor,
-        seen: encoded.seen,
-    }
+/// for non-frozen origins for inline transmission in `SYNC_HELLO` / `SYNC_HELLO_ACK`.
+pub fn encode_gc_data(raw: &GcState) -> WireGcData {
+    let state = normalize_gc_state(raw);
+    let (frozen_floor, dyn_nodes) = split_frozen_gc_origins(&state);
+    let (base, floor, seen) = encode_matrix_for_nodes(&state, &dyn_nodes, frozen_floor.len());
+    WireGcData { base, floor, seen }
 }
 
 /// Reconstruct a peer's full `GcState` from its inline `gc` (`{ base, floor, seen }`)
-/// using our local `{ groupId, gen, genId, nodes }` once `gcHash` matches.
+/// using our local `{ groupId, gen, genId, dynNodes, frozenFloor }` once `gc.id` matches.
 pub fn decode_gc_data_with_meta(gc_data_val: Option<&Value>, local_gc: &GcState) -> GcState {
-    let local_encoded = encode_gc_state(local_gc);
+    let local = normalize_gc_state(local_gc);
+    let (frozen_floor, dyn_nodes) = split_frozen_gc_origins(&local);
     let data: WireGcData = gc_data_val
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     let combined = WireGcState {
-        group_id: local_encoded.group_id,
-        generation: local_encoded.generation,
-        gen_id: local_encoded.gen_id,
-        nodes: local_encoded.nodes,
+        group_id: local.group_id.clone(),
+        generation: local.generation,
+        gen_id: local.gen_id.clone(),
+        nodes: dyn_nodes.clone(),
         base: data.base,
         floor: data.floor,
-        seen: data.seen,
+        seen: data.seen.clone(),
     };
     let val = serde_json::to_value(&combined).unwrap_or(Value::Null);
-    decode_gc_state_value(&val).unwrap_or_default()
+    let mut decoded_dyn = decode_gc_state_value(&val).unwrap_or_default();
+
+    if frozen_floor.is_empty() {
+        return decoded_dyn;
+    }
+
+    for (origin, hlc) in &frozen_floor {
+        decoded_dyn
+            .gc_floor
+            .entry(origin.clone())
+            .or_insert_with(|| hlc.clone());
+    }
+    let mut seen_matrix: HashMap<String, HlcMap> = HashMap::new();
+    for grp in &data.seen {
+        for &dev_idx in &grp.d {
+            let Some(dev_id) = dyn_nodes.get(dev_idx).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let mut row: HlcMap = frozen_floor
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(dyn_row) = decoded_dyn.seen_matrix.get(dev_id) {
+                for (k, v) in dyn_row {
+                    row.insert(k.clone(), v.clone());
+                }
+            }
+            seen_matrix.insert(dev_id.clone(), row);
+        }
+    }
+    decoded_dyn.seen_matrix = seen_matrix;
+    decoded_dyn
 }
 
-/// Deterministic 16-char hash of the static GC header (`{ groupId, gen, genId, nodes }`),
+/// Deterministic 16-char hash of the static GC header
+/// (`{ groupId, gen, genId, nodes: dynNodes, frozen: frozenFloor }`),
 /// identical to JS `computeGcStateHash`.
-pub fn compute_gc_state_hash(state: &GcState) -> String {
-    let encoded = encode_gc_state(state);
+pub fn compute_gc_state_hash(raw: &GcState) -> String {
+    let state = normalize_gc_state(raw);
+    let (frozen_floor, dyn_nodes) = split_frozen_gc_origins(&state);
+    let frozen: BTreeMap<String, CompactHlc> = frozen_floor
+        .iter()
+        .map(|(k, v)| (k.clone(), CompactHlc::from_hlc(v, 0)))
+        .collect();
     let meta = WireGcMeta {
-        group_id: encoded.group_id,
-        generation: encoded.generation,
-        gen_id: encoded.gen_id,
-        nodes: encoded.nodes,
+        group_id: state.group_id,
+        generation: state.generation,
+        gen_id: state.gen_id,
+        nodes: dyn_nodes,
+        frozen,
     };
     let val = serde_json::to_value(&meta).unwrap_or(Value::Null);
     short_hash(&canonical_json(&val))
@@ -1739,6 +1934,56 @@ mod tests {
             .insert("devNew".into(), Hlc { wall: 10000, counter: 0, node: "devNew".into() });
         assert_ne!(compute_gc_state_hash(&expanded), gc_hash);
 
-        println!("COMPACT_GC_PARITY_V14 hash={gc_hash} json={}", canonical_json(&encoded_val));
+        // Retired/converged origins (no row in seenMatrix, all active rows match gcFloor)
+        // are frozen into gc.id and excluded from inline encode_gc_data!
+        let mut with_retired_floor = HlcMap::new();
+        with_retired_floor.insert("devA".into(), Hlc { wall: 1_798_196_361_568, counter: 0, node: "devA".into() });
+        with_retired_floor.insert("devB".into(), Hlc { wall: 1_798_195_877_104, counter: 0, node: "devB".into() });
+        with_retired_floor.insert("retOld".into(), Hlc { wall: 1_797_821_059_988, counter: 0, node: "retOld".into() });
+        with_retired_floor.insert("retLocal".into(), Hlc { wall: 1_798_051_509_991, counter: 2, node: "retLocal".into() });
+
+        let mut with_retired_seen: HashMap<String, HlcMap> = HashMap::new();
+        let mut row_a = with_retired_floor.clone();
+        row_a.insert("devA".into(), Hlc { wall: 1_798_224_526_959, counter: 0, node: "devA".into() });
+        with_retired_seen.insert("devA".into(), row_a);
+        with_retired_seen.insert("devB".into(), with_retired_floor.clone());
+
+        let with_retired = GcState {
+            group_id: "grp-frozen".into(),
+            generation: 1,
+            gen_id: String::new(),
+            seen_matrix: with_retired_seen,
+            gc_floor: with_retired_floor,
+        };
+        let frozen_hash = compute_gc_state_hash(&with_retired);
+        let frozen_inline = encode_gc_data(&with_retired);
+        // Only the 2 active devices remain in floor, and base skips retOld!
+        assert_eq!(frozen_inline.floor.len(), 2);
+        assert_eq!(frozen_inline.base, 1_798_195_877_104);
+        let frozen_inline_val = serde_json::to_value(&frozen_inline).unwrap();
+        assert_eq!(
+            decode_gc_data_with_meta(Some(&frozen_inline_val), &with_retired),
+            with_retired
+        );
+
+        // Edge case: active row whose ONLY entries are frozen origins
+        let mut only_frozen = GcState {
+            group_id: "grp-only-frozen".into(),
+            generation: 1,
+            gen_id: String::new(),
+            seen_matrix: HashMap::new(),
+            gc_floor: HlcMap::new(),
+        };
+        let ret_hlc = Hlc { wall: 5000, counter: 0, node: "ret1".into() };
+        only_frozen.gc_floor.insert("ret1".into(), ret_hlc.clone());
+        only_frozen.seen_matrix.entry("devA".into()).or_default().insert("ret1".into(), ret_hlc);
+        let of_val = serde_json::to_value(encode_gc_data(&only_frozen)).unwrap();
+        assert_eq!(decode_gc_data_with_meta(Some(&of_val), &only_frozen), only_frozen);
+
+        println!(
+            "COMPACT_GC_PARITY_V17 hash={gc_hash} fhash={frozen_hash} fdata={} json={}",
+            canonical_json(&frozen_inline_val),
+            canonical_json(&encoded_val)
+        );
     }
 }

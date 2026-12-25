@@ -5,7 +5,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 16
+export const PROTOCOL_VERSION = 17
 export const NUM_BUCKETS = 64
 export const MAX_POSITION_HISTORY = 10
 
@@ -621,56 +621,216 @@ export function encodeGcState(gcStateRaw) {
 }
 
 /**
+ * Partition a normalized GcState into:
+ * - `frozenFloor`: origins in `gcFloor` with no row in `seenMatrix` (retired/historical
+ *   origins like removed devices or `'local'`) where every row in `seenMatrix` already
+ *   equals `gcFloor[origin]`. These never change during normal edits and are hashed into
+ *   `gc.id` instead of being sent on every `SYNC_HELLO`.
+ * - `dynNodes`: sorted remaining node/origin IDs whose timestamps travel inline in `gc`.
+ */
+function splitFrozenGcOrigins(state) {
+    const seenEntries = Object.entries(state.seenMatrix)
+    const frozenFloor = {}
+    if (seenEntries.length > 0) {
+        for (const [origin, fHlc] of Object.entries(state.gcFloor)) {
+            if (!origin || hlcIsZero(fHlc)) continue
+            if (state.seenMatrix[origin]) continue
+            let allMatch = true
+            for (const [, row] of seenEntries) {
+                if (!hlcEqual(row[origin] || null, fHlc)) {
+                    allMatch = false
+                    break
+                }
+            }
+            if (allMatch) frozenFloor[origin] = fHlc
+        }
+    }
+
+    const dynSet = new Set()
+    for (const origin of Object.keys(state.gcFloor)) {
+        if (!frozenFloor[origin]) dynSet.add(origin)
+    }
+    for (const [devId, row] of seenEntries) {
+        dynSet.add(devId)
+        for (const origin of Object.keys(row)) {
+            if (!frozenFloor[origin]) dynSet.add(origin)
+        }
+    }
+    const dynNodes = [...dynSet].sort(cmpStr)
+    return { frozenFloor, dynNodes }
+}
+
+function encodeMatrixForNodes(state, nodes, frozenCount = 0) {
+    let minWall = Infinity
+    for (const origin of nodes) {
+        const f = state.gcFloor[origin]
+        if (f && !hlcIsZero(f) && f.wall < minWall) minWall = f.wall
+    }
+    for (const devId of nodes) {
+        const row = state.seenMatrix[devId]
+        if (!row) continue
+        for (const origin of nodes) {
+            const s = row[origin]
+            if (s && !hlcIsZero(s) && s.wall < minWall) minWall = s.wall
+        }
+    }
+    const baseWall = Number.isFinite(minWall) && minWall > 0 ? Math.floor(minWall) : 0
+
+    const floor = []
+    let lastFloorIdx = -1
+    for (let i = 0; i < nodes.length; i++) {
+        const h = state.gcFloor[nodes[i]]
+        if (h && !hlcIsZero(h)) {
+            floor.push(encodeCompactHlc(h, baseWall))
+            lastFloorIdx = i
+        } else {
+            floor.push(null)
+        }
+    }
+    floor.length = lastFloorIdx + 1
+
+    const groups = []
+    const groupByKey = new Map()
+    for (let devIdx = 0; devIdx < nodes.length; devIdx++) {
+        const devId = nodes[devIdx]
+        const row = state.seenMatrix[devId]
+        if (!row) continue
+
+        const diffEntries = []
+        const absEntries = []
+        for (let originIdx = 0; originIdx < nodes.length; originIdx++) {
+            const origin = nodes[originIdx]
+            const fHlc = state.gcFloor[origin] || null
+            const sHlc = row[origin] || null
+            if (sHlc && !hlcIsZero(sHlc)) {
+                absEntries.push([originIdx, encodeCompactHlc(sHlc, baseWall)])
+            }
+            if (!hlcEqual(sHlc, fHlc)) {
+                diffEntries.push([originIdx, sHlc ? encodeCompactHlc(sHlc, baseWall) : null])
+            }
+        }
+        if (absEntries.length === 0 && frozenCount === 0) continue
+
+        let mode = 'diff'
+        let entries = diffEntries
+        if (diffEntries.length === 0) {
+            mode = 'floor'
+            entries = []
+        } else if (absEntries.length < diffEntries.length) {
+            mode = 'abs'
+            entries = absEntries
+        }
+
+        const key = `${mode}:${entries.map(([i, v]) => `${i}=${v === null ? 'null' : Array.isArray(v) ? `${v[0]},${v[1]}` : v}`).join(';')}`
+        let grp = groupByKey.get(key)
+        if (!grp) {
+            grp = { d: [devIdx] }
+            if (mode === 'diff') {
+                const m = {}
+                for (const [i, v] of entries) m[String(i)] = v
+                grp.m = m
+            } else if (mode === 'abs') {
+                const a = {}
+                for (const [i, v] of entries) a[String(i)] = v
+                grp.a = a
+            }
+            groupByKey.set(key, grp)
+            groups.push(grp)
+        } else {
+            grp.d.push(devIdx)
+        }
+    }
+
+    return { baseWall, floor, groups }
+}
+
+/**
  * Extract only the dynamic timestamp/matrix fields (`base`, `floor`, `seen`)
- * from a GcState for inline inclusion in `SYNC_HELLO` / `SYNC_HELLO_ACK`.
- * Indices refer to the sorted `nodes` palette identified by `computeGcStateHash`.
+ * for non-frozen origins for inline inclusion in `SYNC_HELLO` / `SYNC_HELLO_ACK`.
+ * Indices refer to the sorted `dynNodes` palette identified by `computeGcStateHash`.
  */
 export function encodeGcData(gcStateRaw) {
-    const encoded = encodeGcState(gcStateRaw)
+    const state = normalizeGcState(gcStateRaw)
+    const { frozenFloor, dynNodes } = splitFrozenGcOrigins(state)
+    const { baseWall, floor, groups } = encodeMatrixForNodes(
+        state,
+        dynNodes,
+        Object.keys(frozenFloor).length,
+    )
     const data = {}
-    if (typeof encoded.base === 'number' && encoded.base > 0) data.base = encoded.base
-    if (Array.isArray(encoded.floor) && encoded.floor.length > 0) data.floor = encoded.floor
-    if (Array.isArray(encoded.seen) && encoded.seen.length > 0) data.seen = encoded.seen
+    if (baseWall > 0) data.base = baseWall
+    if (floor.length > 0) data.floor = floor
+    if (groups.length > 0) data.seen = groups
     return data
 }
 
 /**
  * Reconstruct a peer's full `GcState` from its inline `gc` (`{ base, floor, seen }`)
- * using our local `{ groupId, gen, genId, nodes }` once `gcHash` matches.
+ * using our local `{ groupId, gen, genId, dynNodes, frozenFloor }` once `gc.id` matches.
  */
 export function decodeGcDataWithMeta(gcData, localGcRaw) {
-    const localEncoded = encodeGcState(localGcRaw)
+    const local = normalizeGcState(localGcRaw)
+    const { frozenFloor, dynNodes } = splitFrozenGcOrigins(local)
     const combined = {
-        groupId: localEncoded.groupId,
-        gen: localEncoded.gen,
+        groupId: local.groupId,
+        gen: local.gen,
     }
-    if (localEncoded.genId) combined.genId = localEncoded.genId
-    if (Array.isArray(localEncoded.nodes) && localEncoded.nodes.length > 0) {
-        combined.nodes = localEncoded.nodes
-    }
+    if (local.genId) combined.genId = local.genId
+    if (dynNodes.length > 0) combined.nodes = dynNodes
     if (gcData && typeof gcData === 'object') {
         if (typeof gcData.base === 'number' && gcData.base > 0) combined.base = gcData.base
         if (Array.isArray(gcData.floor) && gcData.floor.length > 0) combined.floor = gcData.floor
         if (Array.isArray(gcData.seen) && gcData.seen.length > 0) combined.seen = gcData.seen
     }
-    return normalizeGcState(combined)
+
+    const decodedDyn = normalizeGcState(combined)
+    const frozenEntries = Object.entries(frozenFloor)
+    if (frozenEntries.length === 0) return decodedDyn
+
+    const gcFloor = { ...frozenFloor, ...decodedDyn.gcFloor }
+    const seenMatrix = {}
+    // Handle rows that had dynamic entries OR rows whose only entries were frozen
+    const seenList = Array.isArray(gcData?.seen) ? gcData.seen : []
+    for (const grp of seenList) {
+        if (!grp || typeof grp !== 'object' || !Array.isArray(grp.d)) continue
+        for (const devIdx of grp.d) {
+            if (!Number.isInteger(devIdx) || devIdx < 0 || devIdx >= dynNodes.length) continue
+            const devId = dynNodes[devIdx]
+            if (!devId) continue
+            seenMatrix[devId] = { ...frozenFloor, ...(decodedDyn.seenMatrix[devId] || {}) }
+        }
+    }
+    return {
+        groupId: decodedDyn.groupId,
+        gen: decodedDyn.gen,
+        genId: decodedDyn.genId,
+        seenMatrix,
+        gcFloor,
+    }
 }
 
 /**
- * Deterministic 16-char hash of the static GC header (`{ groupId, gen, genId, nodes }`),
- * identical in JS and Rust. Sent in `SYNC_HELLO` / `SYNC_HELLO_ACK` alongside inline
- * `{ base, floor, seen }`: when `gcHash` matches, peers decode the inline matrix in
- * 1 RTT with zero 64-char node IDs on the wire; full `GET_GC_STATE` is only needed
- * when `groupId`, `gen`, `genId`, or `nodes` changes.
+ * Deterministic 16-char hash of the static GC header
+ * (`{ groupId, gen, genId, nodes: dynNodes, frozen: frozenFloor }`),
+ * identical in JS and Rust. Sent as `gc.id` in `SYNC_HELLO` / `SYNC_HELLO_ACK`:
+ * retired/converged origins stay frozen inside `gc.id` (zero bytes on wire), while
+ * active origins travel inline in `gc.{base,floor,seen}` in 1 RTT.
  */
 export async function computeGcStateHash(gcStateRaw) {
-    const encoded = encodeGcState(gcStateRaw)
+    const state = normalizeGcState(gcStateRaw)
+    const { frozenFloor, dynNodes } = splitFrozenGcOrigins(state)
     const meta = {
-        groupId: encoded.groupId,
-        gen: encoded.gen,
+        groupId: state.groupId,
+        gen: state.gen,
     }
-    if (encoded.genId) meta.genId = encoded.genId
-    if (Array.isArray(encoded.nodes) && encoded.nodes.length > 0) meta.nodes = encoded.nodes
+    if (state.genId) meta.genId = state.genId
+    if (dynNodes.length > 0) meta.nodes = dynNodes
+    const frozenKeys = Object.keys(frozenFloor).sort(cmpStr)
+    if (frozenKeys.length > 0) {
+        const frozen = {}
+        for (const k of frozenKeys) frozen[k] = encodeCompactHlc(frozenFloor[k], 0)
+        meta.frozen = frozen
+    }
     return shortHash(canonicalJson(meta))
 }
 
