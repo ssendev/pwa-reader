@@ -868,7 +868,6 @@ class FoliatePWA {
         syncBtn.addEventListener('pointercancel', cancelSyncLongPress)
         syncBtn.addEventListener('pointerleave', cancelSyncLongPress)
         syncBtn.addEventListener('contextmenu', e => {
-            if (this.sync?.syncMode !== 'manual') return
             e.preventDefault()
             clearTimeout(syncLongPressTimer)
             this.openSyncDialog()
