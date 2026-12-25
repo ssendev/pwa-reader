@@ -708,6 +708,7 @@ fn migrate_v1_state(val: &Value) -> GatewayState {
                 proposed_at,
                 cancelled_at,
                 acked_by,
+                confirmed_by: Vec::new(),
             }));
 
             let dismissed: HashMap<String, u64> = b
@@ -768,6 +769,7 @@ fn migrate_v1_state(val: &Value) -> GatewayState {
                     },
                 },
                 delete_state,
+                cover_file_hash: None,
                 cover_mime_type: b
                     .get("coverMimeType")
                     .and_then(|v| v.as_str())
@@ -778,6 +780,7 @@ fn migrate_v1_state(val: &Value) -> GatewayState {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 dismissed_delete_proposals: dismissed,
+                full_ack_delivered_to: Vec::new(),
             };
             state.books.insert(content_hash, book);
         }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v393'
+const CACHE_NAME = 'foliate-pwa-v394'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 const DB_NAME = 'foliate-pwa-db'
 const CSP_HEADER = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss: ws:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"

@@ -4,7 +4,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 6
+export const PROTOCOL_VERSION = 7
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()
@@ -77,6 +77,18 @@ export function isDeviceActive(device) {
 
 export function mergeDeviceRecord(local, remote) {
     if (!remote?.deviceId) return { record: local, changed: false }
+    const remoteRelayUrl = remote.relayUrl || ''
+    const remoteRelayUpdatedAt = remoteRelayUrl ? (remote.relayUpdatedAt || 0) : 0
+    const remoteHasProfileHlc = Boolean(
+        remote.profileHlc
+        && ((remote.profileHlc.wall || 0) > 0
+            || (remote.profileHlc.counter || 0) > 0
+            || Boolean(remote.profileHlc.node)),
+    )
+    const remoteProfileHlc = remoteHasProfileHlc
+        ? remote.profileHlc
+        : { wall: remote.addedAt || 0, counter: 0, node: remote.deviceId }
+
     if (!local) {
         return {
             record: {
@@ -85,9 +97,9 @@ export function mergeDeviceRecord(local, remote) {
                 removedAt: remote.removedAt || 0,
                 name: remote.name || 'Paired Device',
                 color: remote.color || '',
-                profileHlc: remote.profileHlc || { wall: remote.addedAt || 0, counter: 0, node: remote.deviceId },
-                relayUrl: remote.relayUrl || '',
-                relayUpdatedAt: remote.relayUpdatedAt || 0,
+                profileHlc: remoteProfileHlc,
+                relayUrl: remoteRelayUrl,
+                relayUpdatedAt: remoteRelayUpdatedAt,
                 isGateway: Boolean(remote.isGateway),
                 lastSeenAt: 0,
             },
@@ -103,27 +115,40 @@ export function mergeDeviceRecord(local, remote) {
     if (nextAdded !== (local.addedAt || 0)) { next.addedAt = nextAdded; changed = true }
     if (nextRemoved !== (local.removedAt || 0)) { next.removedAt = nextRemoved; changed = true }
 
-    if (remote.profileHlc && hlcCompare(remote.profileHlc, local.profileHlc) > 0) {
+    const hlcCmp = hlcCompare(remote.profileHlc, local.profileHlc)
+    if (hlcCmp > 0) {
         next.name = remote.name || local.name || 'Paired Device'
         next.color = remote.color ?? local.color ?? ''
         next.isGateway = Boolean(remote.isGateway)
         next.profileHlc = remote.profileHlc
         changed = true
-    } else if (hlcCompare(remote.profileHlc, local.profileHlc) === 0 && remote.isGateway && !local.isGateway) {
-        next.isGateway = true
-        changed = true
+    } else if (hlcCmp === 0) {
+        if (remote.isGateway && !local.isGateway) {
+            next.isGateway = true
+            changed = true
+        }
+        if (!local.name && remote.name) {
+            next.name = remote.name
+            changed = true
+        }
     } else if (!local.name && remote.name) {
         next.name = remote.name
         changed = true
     }
 
-    if ((remote.relayUpdatedAt || 0) > (local.relayUpdatedAt || 0) && remote.relayUrl) {
-        next.relayUrl = remote.relayUrl
-        next.relayUpdatedAt = remote.relayUpdatedAt
+    const localRelayUrl = local.relayUrl || ''
+    const localRelayUpdatedAt = localRelayUrl ? (local.relayUpdatedAt || 0) : 0
+    if ((local.relayUpdatedAt || 0) !== localRelayUpdatedAt || (local.relayUrl || '') !== localRelayUrl) {
+        next.relayUrl = localRelayUrl
+        next.relayUpdatedAt = localRelayUpdatedAt
         changed = true
-    } else if (!local.relayUrl && remote.relayUrl) {
-        next.relayUrl = remote.relayUrl
-        next.relayUpdatedAt = Math.max(local.relayUpdatedAt || 0, remote.relayUpdatedAt || 0)
+    }
+    if (
+        remoteRelayUpdatedAt > localRelayUpdatedAt
+        || (remoteRelayUpdatedAt === localRelayUpdatedAt && cmpStr(remoteRelayUrl, localRelayUrl) > 0)
+    ) {
+        next.relayUrl = remoteRelayUrl
+        next.relayUpdatedAt = remoteRelayUpdatedAt
         changed = true
     }
 
@@ -131,6 +156,7 @@ export function mergeDeviceRecord(local, remote) {
 }
 
 export function serializeDeviceForSync(d) {
+    const relayUrl = d.relayUrl || ''
     return {
         deviceId: d.deviceId,
         addedAt: d.addedAt || 0,
@@ -138,14 +164,16 @@ export function serializeDeviceForSync(d) {
         name: d.name || 'Paired Device',
         color: d.color || '',
         profileHlc: d.profileHlc || { wall: 0, counter: 0, node: '' },
-        relayUrl: d.relayUrl || '',
-        relayUpdatedAt: d.relayUpdatedAt || 0,
+        relayUrl,
+        relayUpdatedAt: relayUrl ? (d.relayUpdatedAt || 0) : 0,
         isGateway: Boolean(d.isGateway),
     }
 }
 
 export function deviceCanonicalStr(d) {
-    return `${d.deviceId}|${d.addedAt || 0}|${d.removedAt || 0}|${hlcStr(d.profileHlc)}|${d.relayUpdatedAt || 0}|${d.isGateway ? 1 : 0}`
+    const relayUrl = d.relayUrl || ''
+    const relayUpdatedAt = relayUrl ? (d.relayUpdatedAt || 0) : 0
+    return `${d.deviceId}|${d.addedAt || 0}|${d.removedAt || 0}|${hlcStr(d.profileHlc)}|${relayUpdatedAt}|${relayUrl}|${d.isGateway ? 1 : 0}`
 }
 
 // -----------------------------------------------------------------------------
@@ -158,11 +186,15 @@ export function normalizeDeleteState(ds) {
     const ackedBy = proposedAt > 0
         ? [...new Set((ds.ackedBy || []).filter(Boolean))].sort(cmpStr)
         : []
+    const confirmedBy = proposedAt > 0
+        ? [...new Set((ds.confirmedBy || []).filter(Boolean))].sort(cmpStr)
+        : []
     return {
         proposedBy: ds.proposedBy || '',
         proposedAt,
         cancelledAt: ds.cancelledAt || 0,
         ackedBy,
+        confirmedBy,
     }
 }
 
@@ -177,13 +209,19 @@ export function deleteProposalKey(deleteState) {
     return `${deleteState.proposedBy || ''}:${deleteState.proposedAt}`
 }
 
-export function canPurgeDeletedBook(book, activeDeviceIds) {
+export function areAllDevicesDeleteAcked(book, activeDeviceIds) {
     if (!isBookGloballyDeleted(book)) return false
     if (!book.hiddenLocally || book.hasFile) return false
     const ds = book.deleteState
     const ackSet = new Set(ds.ackedBy || [])
     if (!activeDeviceIds.length) return false
     return activeDeviceIds.every(id => id === ds.proposedBy || ackSet.has(id))
+}
+
+export function canPurgeDeletedBook(book, activeDeviceIds) {
+    if (!areAllDevicesDeleteAcked(book, activeDeviceIds)) return false
+    const confirmedSet = new Set(book.deleteState.confirmedBy || [])
+    return activeDeviceIds.every(id => confirmedSet.has(id))
 }
 
 export function mergeDeleteState(localDs, remoteDs) {
@@ -196,17 +234,22 @@ export function mergeDeleteState(localDs, remoteDs) {
     let proposedBy = l.proposedBy
     let proposedAt = l.proposedAt
     let ackedBy = l.ackedBy
+    let confirmedBy = l.confirmedBy
 
-    if (r.proposedAt > l.proposedAt) {
+    if (
+        r.proposedAt > l.proposedAt
+        || (r.proposedAt === l.proposedAt && r.proposedAt > 0 && cmpStr(r.proposedBy, l.proposedBy) > 0)
+    ) {
         proposedBy = r.proposedBy
         proposedAt = r.proposedAt
         ackedBy = [...r.ackedBy]
-    } else if (r.proposedAt === l.proposedAt && r.proposedAt > 0) {
+        confirmedBy = [...r.confirmedBy]
+    } else if (r.proposedAt === l.proposedAt && r.proposedAt > 0 && r.proposedBy === l.proposedBy) {
         ackedBy = [...new Set([...l.ackedBy, ...r.ackedBy])].sort(cmpStr)
-        if (!proposedBy && r.proposedBy) proposedBy = r.proposedBy
+        confirmedBy = [...new Set([...l.confirmedBy, ...r.confirmedBy])].sort(cmpStr)
     }
 
-    const next = normalizeDeleteState({ proposedBy, proposedAt, cancelledAt, ackedBy })
+    const next = normalizeDeleteState({ proposedBy, proposedAt, cancelledAt, ackedBy, confirmedBy })
     const changed = deleteStateCanonicalStr(next) !== deleteStateCanonicalStr(l)
     return { deleteState: next, changed }
 }
@@ -214,7 +257,7 @@ export function mergeDeleteState(localDs, remoteDs) {
 export function deleteStateCanonicalStr(ds) {
     const n = normalizeDeleteState(ds)
     if (!n) return ''
-    return `${n.proposedBy}:${n.proposedAt}:${n.cancelledAt}:${n.ackedBy.join(',')}`
+    return `${n.proposedBy}:${n.proposedAt}:${n.cancelledAt}:${n.ackedBy.join(',')}:${n.confirmedBy.join(',')}`
 }
 
 export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = Date.now() }) {
@@ -224,6 +267,8 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
 
     const isNew = !localBook
     let changed = isNew
+    const remoteCoverHash = remoteBook.coverHash || null
+    const remoteCoverHlc = remoteBook.coverHlc || { wall: 0, counter: 0, node: '' }
     const base = isNew
         ? {
             id: remoteBook.contentHash,
@@ -238,9 +283,10 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
             metaHlc: remoteBook.metaHlc || { wall: remoteBook.addedAt || now, counter: 0, node: '' },
             completed: Boolean(remoteBook.completed),
             completedHlc: remoteBook.completedHlc || { wall: 0, counter: 0, node: '' },
-            coverHash: null,
-            coverHlc: { wall: 0, counter: 0, node: '' },
+            coverHash: remoteCoverHash,
+            coverHlc: remoteCoverHlc,
             coverDataUrl: null,
+            coverDataHash: null,
             hasFile: false,
             hiddenLocally: false,
             deleteState: null,
@@ -274,25 +320,24 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
         changed = true
     }
 
-    // 2. Completed LWW
-    if (hlcCompare(remoteBook.completedHlc, base.completedHlc) > 0) {
+    // 2. Completed LWW (with deterministic tie-break on equal HLC)
+    const compCmp = hlcCompare(remoteBook.completedHlc, base.completedHlc)
+    if (compCmp > 0 || (compCmp === 0 && Boolean(remoteBook.completed) && !base.completed)) {
         base.completed = Boolean(remoteBook.completed)
-        base.completedHlc = remoteBook.completedHlc
+        base.completedHlc = remoteBook.completedHlc || { wall: 0, counter: 0, node: '' }
         changed = true
     }
 
-    // 3. Cover check
-    let needsCover = false
-    if (remoteBook.coverHash && !base.hiddenLocally) {
-        const localMissing = !base.coverDataUrl
-        const remoteHlcNewer = hlcCompare(remoteBook.coverHlc, base.coverHlc) > 0
-        if (remoteBook.coverHash === base.coverHash && remoteHlcNewer) {
-            base.coverHlc = remoteBook.coverHlc
+    // 3. Cover metadata LWW (decoupled from local coverDataUrl asset caching)
+    if (!isNew) {
+        const coverCmp = hlcCompare(remoteCoverHlc, base.coverHlc)
+        if (coverCmp > 0) {
+            base.coverHash = remoteCoverHash
+            base.coverHlc = remoteCoverHlc
             changed = true
-        }
-        const remoteNewer = remoteBook.coverHash !== base.coverHash && remoteHlcNewer
-        if (localMissing || remoteNewer) {
-            needsCover = true
+        } else if (coverCmp === 0 && cmpStr(remoteCoverHash || '', base.coverHash || '') > 0) {
+            base.coverHash = remoteCoverHash
+            changed = true
         }
     }
 
@@ -346,6 +391,14 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
             }
         }
     }
+
+    const localCoverHash = base.coverDataUrl ? (base.coverDataHash ?? localBook?.coverHash ?? null) : null
+    const needsCover = Boolean(
+        !base.hiddenLocally
+        && base.coverHash
+        && remoteCoverHash === base.coverHash
+        && (!base.coverDataUrl || localCoverHash !== base.coverHash),
+    )
 
     return { book: base, changed, needsCover, incomingDeleteProposal, ackAdded }
 }
@@ -574,7 +627,8 @@ export function reconcileBookActivePosition(book, allPositionsForBook, {
 
 export function mergeBookmarkRecord(local, remote) {
     if (!remote?.contentHash || !remote?.cfi) return { record: local, changed: false }
-    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+    const cmp = local ? hlcCompare(remote.hlc, local.hlc) : 1
+    if (!local || cmp > 0 || (cmp === 0 && Boolean(remote.deleted) && !local.deleted)) {
         return {
             record: {
                 key: `${remote.contentHash}:${remote.cfi}`,
@@ -616,7 +670,8 @@ export function bookmarkCanonicalStr(bm) {
 
 export function mergeThemeRecord(local, remote) {
     if (!remote?.id) return { record: local, changed: false }
-    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+    const cmp = local ? hlcCompare(remote.hlc, local.hlc) : 1
+    if (!local || cmp > 0 || (cmp === 0 && Boolean(remote.deleted) && !local.deleted)) {
         return {
             record: {
                 id: remote.id,
@@ -681,7 +736,8 @@ export function themeCanonicalStr(t) {
 
 export function mergeFontRecord(local, remote) {
     if (!remote?.id) return { record: local, changed: false }
-    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+    const cmp = local ? hlcCompare(remote.hlc, local.hlc) : 1
+    if (!local || cmp > 0 || (cmp === 0 && Boolean(remote.deleted) && !local.deleted)) {
         return {
             record: {
                 id: remote.id,
@@ -836,16 +892,12 @@ export async function computeStateHashes({
     }
 
     const perBookHashes = {}
-    const bookKeys = []
+    const bookByHash = new Map()
     for (const b of books) {
         if (!b?.contentHash) continue
-        // Skip locally hidden books that have no active/historical deleteState
-        if (b.hiddenLocally && !b.deleteState) continue
-        bookKeys.push(b.contentHash)
+        bookByHash.set(b.contentHash, b)
     }
-    bookKeys.sort(cmpStr)
-
-    const bookByHash = new Map(books.filter(b => b?.contentHash).map(b => [b.contentHash, b]))
+    const bookKeys = [...bookByHash.keys()].sort(cmpStr)
     const bookEntries = []
     for (const ch of bookKeys) {
         const b = bookByHash.get(ch)
