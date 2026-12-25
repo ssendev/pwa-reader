@@ -4,7 +4,7 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 7
+export const PROTOCOL_VERSION = 8
 export const MAX_POSITION_HISTORY = 10
 
 const TEXT_ENCODER = new TextEncoder()
@@ -23,8 +23,18 @@ export async function shortHash(str) {
     return (await sha256Hex(str)).slice(0, 16)
 }
 
-function cmpStr(a, b) {
-    return a < b ? -1 : a > b ? 1 : 0
+export function cmpStr(a, b) {
+    if (a === b) return 0
+    const lenA = a.length
+    const lenB = b.length
+    let i = 0
+    while (i < lenA && i < lenB) {
+        const ca = a.codePointAt(i)
+        const cb = b.codePointAt(i)
+        if (ca !== cb) return ca < cb ? -1 : 1
+        i += ca > 0xffff ? 2 : 1
+    }
+    return lenA < lenB ? -1 : lenA > lenB ? 1 : 0
 }
 
 // -----------------------------------------------------------------------------
@@ -40,7 +50,7 @@ export function hlcCompare(a, b) {
     if (ac !== bc) return ac - bc
     const an = a?.node || ''
     const bn = b?.node || ''
-    return an < bn ? -1 : an > bn ? 1 : 0
+    return cmpStr(an, bn)
 }
 
 export function hlcStr(h) {
@@ -127,8 +137,16 @@ export function mergeDeviceRecord(local, remote) {
             next.isGateway = true
             changed = true
         }
-        if (!local.name && remote.name) {
-            next.name = remote.name
+        const localName = local.name || ''
+        const remoteName = remote.name || ''
+        if (remoteName && (!localName || cmpStr(remoteName, localName) > 0)) {
+            next.name = remoteName
+            changed = true
+        }
+        const localColor = local.color || ''
+        const remoteColor = remote.color || ''
+        if (cmpStr(remoteColor, localColor) > 0) {
+            next.color = remoteColor
             changed = true
         }
     } else if (!local.name && remote.name) {
@@ -173,7 +191,9 @@ export function serializeDeviceForSync(d) {
 export function deviceCanonicalStr(d) {
     const relayUrl = d.relayUrl || ''
     const relayUpdatedAt = relayUrl ? (d.relayUpdatedAt || 0) : 0
-    return `${d.deviceId}|${d.addedAt || 0}|${d.removedAt || 0}|${hlcStr(d.profileHlc)}|${relayUpdatedAt}|${relayUrl}|${d.isGateway ? 1 : 0}`
+    const name = d.name || 'Paired Device'
+    const color = d.color || ''
+    return `${d.deviceId}|${d.addedAt || 0}|${d.removedAt || 0}|${hlcStr(d.profileHlc)}|${name}|${color}|${relayUpdatedAt}|${relayUrl}|${d.isGateway ? 1 : 0}`
 }
 
 // -----------------------------------------------------------------------------
@@ -190,7 +210,7 @@ export function normalizeDeleteState(ds) {
         ? [...new Set((ds.confirmedBy || []).filter(Boolean))].sort(cmpStr)
         : []
     return {
-        proposedBy: ds.proposedBy || '',
+        proposedBy: proposedAt > 0 ? (ds.proposedBy || '') : '',
         proposedAt,
         cancelledAt: ds.cancelledAt || 0,
         ackedBy,
@@ -330,21 +350,33 @@ export function mergeRemoteBookMeta(localBook, remoteBook, { myDeviceId, now = D
 
     // 3. Cover metadata LWW (decoupled from local coverDataUrl asset caching)
     if (!isNew) {
+        const prevCoverHash = base.coverHash || null
         const coverCmp = hlcCompare(remoteCoverHlc, base.coverHlc)
         if (coverCmp > 0) {
+            if (base.coverDataUrl && !base.coverDataHash && prevCoverHash && prevCoverHash !== remoteCoverHash) {
+                base.coverDataHash = prevCoverHash
+            }
             base.coverHash = remoteCoverHash
             base.coverHlc = remoteCoverHlc
             changed = true
         } else if (coverCmp === 0 && cmpStr(remoteCoverHash || '', base.coverHash || '') > 0) {
+            if (base.coverDataUrl && !base.coverDataHash && prevCoverHash && prevCoverHash !== remoteCoverHash) {
+                base.coverDataHash = prevCoverHash
+            }
             base.coverHash = remoteCoverHash
             changed = true
         }
     }
 
     // 4. Delete consensus merge
+    const prevProposalKey = deleteProposalKey(base.deleteState)
     const delMerge = mergeDeleteState(base.deleteState, remoteBook.deleteState)
     if (delMerge.changed) {
         base.deleteState = delMerge.deleteState
+        const nextProposalKey = deleteProposalKey(base.deleteState)
+        if (nextProposalKey !== prevProposalKey || !isBookGloballyDeleted(base)) {
+            base.fullAckDeliveredTo = []
+        }
         changed = true
     }
 
@@ -422,7 +454,7 @@ export function serializeBookMetaForSync(book) {
 }
 
 export function bookMetaCanonicalStr(b) {
-    return `${b.contentHash}|${hlcStr(b.metaHlc)}|${hlcStr(b.completedHlc)}|${hlcStr(b.coverHlc)}|${b.coverHash || ''}|${deleteStateCanonicalStr(b.deleteState)}`
+    return `${b.contentHash}|${hlcStr(b.metaHlc)}|${b.completed ? 1 : 0}|${hlcStr(b.completedHlc)}|${hlcStr(b.coverHlc)}|${b.coverHash || ''}|${deleteStateCanonicalStr(b.deleteState)}`
 }
 
 // -----------------------------------------------------------------------------
@@ -826,11 +858,32 @@ export function deviceSettingsCanonicalStr(s) {
 
 export function mergeGroupConfig(local, remote) {
     if (!remote?.hlc) return { record: local || null, changed: false }
-    if (!local || hlcCompare(remote.hlc, local.hlc) > 0) {
+    const remoteStun = typeof remote.stunServers === 'string' ? remote.stunServers.trim() : ''
+    const remoteGw = typeof remote.gatewayUrl === 'string' ? remote.gatewayUrl.trim() : ''
+    if (!local) {
         return {
             record: {
-                stunServers: typeof remote.stunServers === 'string' ? remote.stunServers.trim() : '',
-                gatewayUrl: typeof remote.gatewayUrl === 'string' ? remote.gatewayUrl.trim() : '',
+                stunServers: remoteStun,
+                gatewayUrl: remoteGw,
+                hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
+            },
+            changed: true,
+        }
+    }
+    const cmp = hlcCompare(remote.hlc, local.hlc)
+    const localStun = typeof local.stunServers === 'string' ? local.stunServers.trim() : ''
+    const localGw = typeof local.gatewayUrl === 'string' ? local.gatewayUrl.trim() : ''
+    if (
+        cmp > 0
+        || (cmp === 0 && (
+            cmpStr(remoteGw, localGw) > 0
+            || (remoteGw === localGw && cmpStr(remoteStun, localStun) > 0)
+        ))
+    ) {
+        return {
+            record: {
+                stunServers: remoteStun,
+                gatewayUrl: remoteGw,
                 hlc: remote.hlc || { wall: 0, counter: 0, node: '' },
             },
             changed: true,
@@ -848,7 +901,10 @@ export function serializeGroupConfigForSync(gc) {
 }
 
 export function groupConfigCanonicalStr(gc) {
-    return gc?.hlc ? hlcStr(gc.hlc) : ''
+    if (!gc?.hlc) return ''
+    const stun = typeof gc.stunServers === 'string' ? gc.stunServers.trim() : ''
+    const gw = typeof gc.gatewayUrl === 'string' ? gc.gatewayUrl.trim() : ''
+    return `${hlcStr(gc.hlc)}|${stun}|${gw}`
 }
 
 // -----------------------------------------------------------------------------

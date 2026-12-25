@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
     PROTOCOL_VERSION,
+    cmpStr,
     deviceCanonicalStr,
     mergeDeviceRecord,
     serializeDeviceForSync,
@@ -19,11 +20,13 @@ import {
     mergeThemeRecord,
     fontCanonicalStr,
     mergeFontRecord,
+    groupConfigCanonicalStr,
+    mergeGroupConfig,
     computeStateHashes,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 7', () => {
-    assert.equal(PROTOCOL_VERSION, 7)
+test('PROTOCOL_VERSION is 8', () => {
+    assert.equal(PROTOCOL_VERSION, 8)
 })
 
 test('mergeDeviceRecord: GW-only empty relayUrl converges regardless of relayUpdatedAt', () => {
@@ -266,12 +269,22 @@ test('JS and Rust compute identical rootHash and collection hashes on rich fixtu
         bookmarks: [
             {
                 contentHash: 'bookhash1',
-                cfi: 'epubcfi(/6/4!/4/2)',
-                label: 'Fav',
+                cfi: 'epubcfi(/6/4!/4/2[，])',
+                label: 'CJK',
                 chapter: 'Ch 2',
                 fraction: 0.42,
                 createdAt: 2200,
                 hlc: { wall: 2200, counter: 0, node: 'devA' },
+                deleted: false,
+            },
+            {
+                contentHash: 'bookhash1',
+                cfi: 'epubcfi(/6/4!/4/2[😀])',
+                label: 'Emoji',
+                chapter: 'Ch 2',
+                fraction: 0.43,
+                createdAt: 2201,
+                hlc: { wall: 2201, counter: 0, node: 'devA' },
                 deleted: false,
             },
         ],
@@ -293,4 +306,87 @@ test('JS and Rust compute identical rootHash and collection hashes on rich fixtu
     assert.equal(jsHashes.hashes.devices, match[2], 'devices hash mismatch between JS and Rust')
     assert.equal(jsHashes.hashes.books, match[3], 'books hash mismatch between JS and Rust')
     assert.equal(jsHashes.hashes.groupConfig, match[4], 'groupConfig hash mismatch between JS and Rust')
+})
+
+test('cmpStr orders by Unicode code point (matching Rust UTF-8) rather than UTF-16', () => {
+    assert.ok(cmpStr('epubcfi(/6/4!/4/2[，])', 'epubcfi(/6/4!/4/2[😀])') < 0)
+    assert.ok(cmpStr('epubcfi(/6/4!/4/2[😀])', 'epubcfi(/6/4!/4/2[，])') > 0)
+})
+
+test('equal-HLC tie-breaks and canonical hashes converge for completed, devices, and groupConfig', () => {
+    const hlc = { wall: 1000, counter: 0, node: 'local' }
+
+    const b1 = {
+        contentHash: 'b1',
+        title: 'T',
+        author: '',
+        fileName: 't.epub',
+        fileSize: 10,
+        mimeType: '',
+        addedAt: 1000,
+        metaHlc: hlc,
+        completed: false,
+        completedHlc: hlc,
+        coverHash: null,
+        coverHlc: { wall: 0, counter: 0, node: '' },
+        deleteState: null,
+    }
+    const b2 = { ...b1, completed: true }
+    assert.notEqual(bookMetaCanonicalStr(b1), bookMetaCanonicalStr(b2))
+    const m12 = mergeRemoteBookMeta(b1, serializeBookMetaForSync(b2), { myDeviceId: 'devA', now: 1100 }).book
+    const m21 = mergeRemoteBookMeta(b2, serializeBookMetaForSync(b1), { myDeviceId: 'devB', now: 1100 }).book
+    assert.equal(m12.completed, true)
+    assert.equal(m21.completed, true)
+    assert.equal(bookMetaCanonicalStr(m12), bookMetaCanonicalStr(m21))
+
+    const d1 = { deviceId: 'devX', addedAt: 1000, removedAt: 0, name: 'Alpha', color: '#111', profileHlc: hlc, relayUrl: '', relayUpdatedAt: 0, isGateway: false }
+    const d2 = { ...d1, name: 'Beta', color: '#222' }
+    assert.notEqual(deviceCanonicalStr(d1), deviceCanonicalStr(d2))
+    const dm12 = mergeDeviceRecord(d1, serializeDeviceForSync(d2)).record
+    const dm21 = mergeDeviceRecord(d2, serializeDeviceForSync(d1)).record
+    assert.equal(deviceCanonicalStr(dm12), deviceCanonicalStr(dm21))
+    assert.equal(dm12.name, 'Beta')
+    assert.equal(dm12.color, '#222')
+
+    const gc1 = { stunServers: '', gatewayUrl: 'wss://a.example/ws', hlc: { wall: 0, counter: 0, node: '' } }
+    const gc2 = { stunServers: '', gatewayUrl: 'wss://b.example/ws', hlc: { wall: 0, counter: 0, node: '' } }
+    assert.notEqual(groupConfigCanonicalStr(gc1), groupConfigCanonicalStr(gc2))
+    const gm12 = mergeGroupConfig(gc1, gc2).record
+    const gm21 = mergeGroupConfig(gc2, gc1).record
+    assert.equal(groupConfigCanonicalStr(gm12), groupConfigCanonicalStr(gm21))
+    assert.equal(gm12.gatewayUrl, 'wss://b.example/ws')
+})
+
+test('mergeRemoteBookMeta clears stale fullAckDeliveredTo on new delete proposal and preserves coverDataHash', () => {
+    const local = {
+        id: 'b1',
+        contentHash: 'b1',
+        title: 'T',
+        author: '',
+        fileName: 't.epub',
+        fileSize: 10,
+        mimeType: '',
+        addedAt: 1000,
+        metaHlc: { wall: 1000, counter: 0, node: 'devA' },
+        completed: false,
+        completedHlc: { wall: 0, counter: 0, node: '' },
+        coverHash: 'oldCov',
+        coverHlc: { wall: 1000, counter: 0, node: 'devA' },
+        coverDataUrl: 'data:image/webp;base64,AA==',
+        coverDataHash: null,
+        hiddenLocally: true,
+        hasFile: false,
+        fullAckDeliveredTo: ['devA'],
+        deleteState: { proposedBy: 'devA', proposedAt: 2000, cancelledAt: 0, ackedBy: ['devA', 'devB'], confirmedBy: ['devA', 'devB'] },
+    }
+    const remote = {
+        ...serializeBookMetaForSync(local),
+        coverHash: 'newCov',
+        coverHlc: { wall: 3000, counter: 0, node: 'devA' },
+        deleteState: { proposedBy: 'devA', proposedAt: 4000, cancelledAt: 3000, ackedBy: ['devA'], confirmedBy: [] },
+    }
+    const res = mergeRemoteBookMeta(local, remote, { myDeviceId: 'devB', now: 4100 })
+    assert.deepEqual(res.book.fullAckDeliveredTo, [])
+    assert.equal(res.book.coverHash, 'newCov')
+    assert.equal(res.book.coverDataHash, 'oldCov')
 })

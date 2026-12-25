@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 
 pub fn now_ms() -> u64 {
@@ -253,8 +253,14 @@ pub fn merge_device_record(
             next.is_gateway = true;
             changed = true;
         }
-        if local.name.is_empty() && !remote.name.is_empty() {
+        if !remote.name.is_empty()
+            && (local.name.is_empty() || remote.name.as_str() > local.name.as_str())
+        {
             next.name = remote.name.clone();
+            changed = true;
+        }
+        if remote.color.as_str() > local.color.as_str() {
+            next.color = remote.color.clone();
             changed = true;
         }
     } else if local.name.is_empty() && !remote.name.is_empty() {
@@ -289,12 +295,19 @@ pub fn device_canonical_str(d: &DeviceRecord) -> String {
     } else {
         d.relay_updated_at
     };
+    let name = if d.name.is_empty() {
+        "Paired Device"
+    } else {
+        d.name.as_str()
+    };
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         d.device_id,
         d.added_at,
         d.removed_at,
         hlc_str(Some(&d.profile_hlc)),
+        name,
+        d.color,
         relay_updated_at,
         d.relay_url,
         if d.is_gateway { 1 } else { 0 }
@@ -343,7 +356,11 @@ pub fn normalize_delete_state(ds: Option<&DeleteState>) -> Option<DeleteState> {
         (Vec::new(), Vec::new())
     };
     Some(DeleteState {
-        proposed_by: ds.proposed_by.clone(),
+        proposed_by: if ds.proposed_at > 0 {
+            ds.proposed_by.clone()
+        } else {
+            String::new()
+        },
         proposed_at: ds.proposed_at,
         cancelled_at: ds.cancelled_at,
         acked_by,
@@ -530,9 +547,10 @@ impl From<&BookRecord> for WireBookMeta {
 
 pub fn book_meta_canonical_str(b: &BookRecord) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         b.content_hash,
         hlc_str(Some(&b.meta_hlc)),
+        if b.completed { 1 } else { 0 },
         hlc_str(Some(&b.completed_hlc)),
         hlc_str(Some(&b.cover_hlc)),
         b.cover_hash.as_deref().unwrap_or(""),
@@ -635,8 +653,16 @@ pub fn merge_remote_book_meta(
 
     // 2b. Cover metadata LWW (decoupled from local cover file caching on disk)
     if !is_new {
+        let prev_cover_hash = base.cover_hash.clone();
         let cover_ord = hlc_compare(Some(&remote.cover_hlc), Some(&base.cover_hlc));
         if cover_ord == Ordering::Greater {
+            if has_cover_on_disk
+                && base.cover_file_hash.is_none()
+                && prev_cover_hash.is_some()
+                && prev_cover_hash != remote_cover_hash
+            {
+                base.cover_file_hash = prev_cover_hash;
+            }
             base.cover_hash = remote_cover_hash.clone();
             base.cover_hlc = remote.cover_hlc.clone();
             changed = true;
@@ -644,16 +670,36 @@ pub fn merge_remote_book_meta(
             && remote_cover_hash.as_deref().unwrap_or("")
                 > base.cover_hash.as_deref().unwrap_or("")
         {
+            if has_cover_on_disk
+                && base.cover_file_hash.is_none()
+                && prev_cover_hash.is_some()
+                && prev_cover_hash != remote_cover_hash
+            {
+                base.cover_file_hash = prev_cover_hash;
+            }
             base.cover_hash = remote_cover_hash.clone();
             changed = true;
         }
     }
 
     // 3. Delete consensus merge
+    let prev_proposal_key = base
+        .delete_state
+        .as_ref()
+        .filter(|ds| ds.proposed_at > 0)
+        .map(|ds| format!("{}:{}", ds.proposed_by, ds.proposed_at));
     let (merged_ds, ds_changed) =
         merge_delete_state(base.delete_state.as_ref(), remote.delete_state.as_ref());
     if ds_changed {
         base.delete_state = merged_ds;
+        let next_proposal_key = base
+            .delete_state
+            .as_ref()
+            .filter(|ds| ds.proposed_at > 0)
+            .map(|ds| format!("{}:{}", ds.proposed_by, ds.proposed_at));
+        if next_proposal_key != prev_proposal_key || !base.is_globally_deleted() {
+            base.full_ack_delivered_to.clear();
+        }
         changed = true;
     }
 
@@ -1020,23 +1066,49 @@ pub fn merge_group_config(
     local: Option<&GroupConfigRecord>,
     remote: &GroupConfigRecord,
 ) -> (GroupConfigRecord, bool) {
-    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    let remote_stun = remote.stun_servers.trim().to_string();
+    let remote_gw = remote.gateway_url.trim().to_string();
+    let Some(l) = local else {
+        return (
+            GroupConfigRecord {
+                stun_servers: remote_stun,
+                gateway_url: remote_gw,
+                hlc: remote.hlc.clone(),
+            },
+            true,
+        );
+    };
+    let ord = hlc_compare(Some(&remote.hlc), Some(&l.hlc));
+    let local_stun = l.stun_servers.trim();
+    let local_gw = l.gateway_url.trim();
+    if ord == Ordering::Greater
+        || (ord == Ordering::Equal
+            && (remote_gw.as_str() > local_gw
+                || (remote_gw.as_str() == local_gw && remote_stun.as_str() > local_stun)))
     {
         (
             GroupConfigRecord {
-                stun_servers: remote.stun_servers.trim().to_string(),
-                gateway_url: remote.gateway_url.trim().to_string(),
+                stun_servers: remote_stun,
+                gateway_url: remote_gw,
                 hlc: remote.hlc.clone(),
             },
             true,
         )
     } else {
-        (local.unwrap().clone(), false)
+        (l.clone(), false)
     }
 }
 
 pub fn group_config_canonical_str(gc: Option<&GroupConfigRecord>) -> String {
-    gc.map(|g| hlc_str(Some(&g.hlc))).unwrap_or_default()
+    match gc {
+        Some(g) => format!(
+            "{}|{}|{}",
+            hlc_str(Some(&g.hlc)),
+            g.stun_servers.trim(),
+            g.gateway_url.trim()
+        ),
+        None => String::new(),
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1351,7 +1423,7 @@ mod tests {
         assert_eq!(h.root_hash.len(), 16);
         assert_eq!(
             device_canonical_str(&devices["devA"]),
-            "devA|1000|0|1000:0:devA|0||0"
+            "devA|1000|0|1000:0:devA|Kindle|#ff0000|0||0"
         );
         println!("RUST_PARITY_HASH={}", h.root_hash);
     }
@@ -1730,16 +1802,33 @@ mod tests {
 
         let mut bookmarks = HashMap::new();
         bookmarks.insert(
-            "bookhash1:epubcfi(/6/4!/4/2)".into(),
+            "bookhash1:epubcfi(/6/4!/4/2[，])".into(),
             BookmarkRecord {
                 content_hash: "bookhash1".into(),
-                cfi: "epubcfi(/6/4!/4/2)".into(),
-                label: "Fav".into(),
+                cfi: "epubcfi(/6/4!/4/2[，])".into(),
+                label: "CJK".into(),
                 chapter: "Ch 2".into(),
                 fraction: 0.42,
                 created_at: 2200,
                 hlc: Hlc {
                     wall: 2200,
+                    counter: 0,
+                    node: "devA".into(),
+                },
+                deleted: false,
+            },
+        );
+        bookmarks.insert(
+            "bookhash1:epubcfi(/6/4!/4/2[😀])".into(),
+            BookmarkRecord {
+                content_hash: "bookhash1".into(),
+                cfi: "epubcfi(/6/4!/4/2[😀])".into(),
+                label: "Emoji".into(),
+                chapter: "Ch 2".into(),
+                fraction: 0.43,
+                created_at: 2201,
+                hlc: Hlc {
+                    wall: 2201,
                     counter: 0,
                     node: "devA".into(),
                 },
@@ -1772,5 +1861,113 @@ mod tests {
             h.root_hash, h.hashes.devices, h.hashes.books, h.hashes.group_config
         );
         assert_eq!(h.root_hash.len(), 16);
+    }
+
+    #[test]
+    fn equal_hlc_tie_breaks_for_device_group_config_and_completed() {
+        let hlc = Hlc {
+            wall: 1000,
+            counter: 0,
+            node: "local".into(),
+        };
+        let d1 = DeviceRecord {
+            device_id: "devX".into(),
+            added_at: 1000,
+            removed_at: 0,
+            name: "Alpha".into(),
+            color: "#111".into(),
+            profile_hlc: hlc.clone(),
+            relay_url: String::new(),
+            relay_updated_at: 0,
+            is_gateway: false,
+            last_seen_at: 0,
+        };
+        let mut d2 = d1.clone();
+        d2.name = "Beta".into();
+        d2.color = "#222".into();
+        assert_ne!(device_canonical_str(&d1), device_canonical_str(&d2));
+        let (dm12, _) = merge_device_record(Some(&d1), &WireDevice::from(&d2));
+        let (dm21, _) = merge_device_record(Some(&d2), &WireDevice::from(&d1));
+        assert_eq!(device_canonical_str(&dm12), device_canonical_str(&dm21));
+        assert_eq!(dm12.name, "Beta");
+        assert_eq!(dm12.color, "#222");
+
+        let gc1 = GroupConfigRecord {
+            stun_servers: String::new(),
+            gateway_url: "wss://a.example/ws".into(),
+            hlc: Hlc::default(),
+        };
+        let gc2 = GroupConfigRecord {
+            stun_servers: String::new(),
+            gateway_url: "wss://b.example/ws".into(),
+            hlc: Hlc::default(),
+        };
+        assert_ne!(
+            group_config_canonical_str(Some(&gc1)),
+            group_config_canonical_str(Some(&gc2))
+        );
+        let (gm12, _) = merge_group_config(Some(&gc1), &gc2);
+        let (gm21, _) = merge_group_config(Some(&gc2), &gc1);
+        assert_eq!(
+            group_config_canonical_str(Some(&gm12)),
+            group_config_canonical_str(Some(&gm21))
+        );
+        assert_eq!(gm12.gateway_url, "wss://b.example/ws");
+
+        let mut b1 = BookRecord {
+            content_hash: "b1".into(),
+            title: "T".into(),
+            author: String::new(),
+            file_name: "t.epub".into(),
+            file_size: 10,
+            mime_type: String::new(),
+            added_at: 1000,
+            meta_hlc: hlc.clone(),
+            completed: false,
+            completed_hlc: hlc.clone(),
+            cover_hash: Some("oldCov".into()),
+            cover_hlc: hlc.clone(),
+            delete_state: Some(DeleteState {
+                proposed_by: "devA".into(),
+                proposed_at: 2000,
+                cancelled_at: 0,
+                acked_by: vec!["devA".into(), "gw".into()],
+                confirmed_by: vec!["devA".into(), "gw".into()],
+            }),
+            cover_file_hash: None,
+            cover_mime_type: None,
+            has_file: false,
+            hidden_locally: true,
+            dismissed_delete_proposals: HashMap::new(),
+            full_ack_delivered_to: vec!["devA".into()],
+        };
+        let mut b2 = b1.clone();
+        b2.completed = true;
+        assert_ne!(book_meta_canonical_str(&b1), book_meta_canonical_str(&b2));
+
+        let mut remote_new = WireBookMeta::from(&b2);
+        remote_new.cover_hash = Some("newCov".into());
+        remote_new.cover_hlc = Hlc {
+            wall: 3000,
+            counter: 0,
+            node: "devA".into(),
+        };
+        remote_new.delete_state = Some(DeleteState {
+            proposed_by: "devA".into(),
+            proposed_at: 4000,
+            cancelled_at: 3000,
+            acked_by: vec!["devA".into()],
+            confirmed_by: vec![],
+        });
+        let outcome = merge_remote_book_meta(Some(&b1), &remote_new, "gw", 4100, true);
+        assert!(outcome.book.completed);
+        assert!(outcome.book.full_ack_delivered_to.is_empty());
+        assert_eq!(outcome.book.cover_hash.as_deref(), Some("newCov"));
+        assert_eq!(outcome.book.cover_file_hash.as_deref(), Some("oldCov"));
+        b1.completed = true;
+        assert_eq!(
+            book_meta_canonical_str(&b1),
+            book_meta_canonical_str(&b2)
+        );
     }
 }
