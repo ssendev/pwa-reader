@@ -2487,6 +2487,7 @@ export class SyncManager {
             // Fast path: root hashes match -> DONE in 1 RTT!
             if (helloAck.rootHash && helloAck.rootHash === snap.rootHash) {
                 this._markPeerAckedUpTo(peerId, seqAtStart)
+                this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
                 return true
             }
 
@@ -2567,6 +2568,7 @@ export class SyncManager {
 
             await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
             this._markPeerAckedUpTo(peerId, seqAtStart)
+            this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
             return true
         } catch (err) {
             if (!this.peerErrors.has(peerId)) {
@@ -2824,6 +2826,30 @@ export class SyncManager {
         }
     }
 
+    async _fetchMissingAssetsFromPeer(peerId) {
+        if (!this.node || !peerId) return
+        const [books, fonts] = await Promise.all([
+            getAllBookRecords(),
+            getAllFontRecords(),
+        ])
+        for (const b of books) {
+            if (!b?.contentHash || b.hiddenLocally || !b.coverHash) continue
+            const localCoverHash = b.coverDataUrl ? (b.coverDataHash ?? b.coverHash) : null
+            if (!b.coverDataUrl || localCoverHash !== b.coverHash) {
+                this._fetchCoverFromPeer(peerId, b.contentHash).catch(() => {})
+            }
+        }
+        const missingFonts = new Set()
+        for (const f of fonts) {
+            if (f && !f.deleted && f.blobHash && !(await hasFontBlob(f.blobHash))) {
+                missingFonts.add(f.blobHash)
+            }
+        }
+        for (const blobHash of missingFonts) {
+            this._fetchFontFromPeer(peerId, blobHash).catch(() => {})
+        }
+    }
+
     async _fetchCoverFromPeer(peerId, contentHash) {
         if (!this.node) return
         const peer = await getPeer(peerId)
@@ -2839,11 +2865,19 @@ export class SyncManager {
         const dataUrl = await bytesToDataUrl(resp.body, header.mimeType)
         const book = await getBookByContentHash(contentHash)
         if (!book) return
-        await updateBookProgress(book.id, {
+        const fetchedHash = header.coverHash || book.coverHash || null
+        const fetchedHlc = header.coverHlc || null
+        const patch = {
             coverDataUrl: dataUrl,
-            coverHash: header.coverHash,
-            coverHlc: header.coverHlc || book.coverHlc || { wall: Date.now(), counter: 0, node: peerId },
-        })
+            coverDataHash: fetchedHash,
+        }
+        if (fetchedHlc && hlcCompare(fetchedHlc, book.coverHlc) > 0) {
+            patch.coverHash = fetchedHash
+            patch.coverHlc = fetchedHlc
+        } else if (!book.coverHash && fetchedHash) {
+            patch.coverHash = fetchedHash
+        }
+        await updateBookProgress(book.id, patch)
         this.callbacks.onLibraryChanged?.()
     }
 
@@ -3028,6 +3062,7 @@ export class SyncManager {
             this._localFileHashes(),
             this._loadFullSyncSnapshot(),
         ])
+        const localFilesHash = await computeLocalFilesHash(localFileHashes)
         const peers = await getAllPeers(this.endpointId)
         for (const peer of this._targetPeersForBroadcast(peers)) {
             this.node.send_rpc(
@@ -3040,7 +3075,7 @@ export class SyncManager {
                     isGateway: false,
                     rootHash: snap.rootHash,
                     hashes: snap.hashes,
-                    localFileHashes,
+                    localFilesHash,
                 }),
                 null,
             ).catch(() => {})

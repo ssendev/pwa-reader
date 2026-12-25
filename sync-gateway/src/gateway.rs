@@ -1739,6 +1739,7 @@ impl Gateway {
             .and_then(|v| v.as_str())
             .is_some_and(|h| h == state_hashes.root_hash)
         {
+            self.spawn_missing_assets_from_peer(peer_id).await;
             return Ok(());
         }
 
@@ -1877,6 +1878,7 @@ impl Gateway {
         }
 
         self.purge_fully_acked_deletions(Some(peer_id)).await;
+        self.spawn_missing_assets_from_peer(peer_id).await;
         Ok(())
     }
 
@@ -2454,6 +2456,56 @@ impl Gateway {
     // Lazy Binary Asset Fetching (Covers, Fonts, Books)
     // -------------------------------------------------------------------------
 
+    async fn spawn_missing_assets_from_peer(self: &Arc<Self>, peer_id: &str) {
+        let (missing_covers, missing_fonts) = {
+            let store = self.store.lock().await;
+            let mut covers = Vec::new();
+            for b in store.state().books.values() {
+                if b.hidden_locally {
+                    continue;
+                }
+                if let Some(ref ch) = b.cover_hash {
+                    if ch.is_empty() {
+                        continue;
+                    }
+                    let has_disk = store.has_cover_on_disk(&b.content_hash);
+                    let disk_hash = if has_disk {
+                        b.cover_file_hash.as_deref().or(Some(ch.as_str()))
+                    } else {
+                        None
+                    };
+                    if !has_disk || disk_hash != Some(ch.as_str()) {
+                        covers.push(b.content_hash.clone());
+                    }
+                }
+            }
+            let mut fonts = Vec::new();
+            for f in store.state().fonts.values() {
+                if !f.deleted && !f.blob_hash.is_empty() && !store.has_font_on_disk(&f.blob_hash) {
+                    fonts.push(f.blob_hash.clone());
+                }
+            }
+            fonts.sort();
+            fonts.dedup();
+            (covers, fonts)
+        };
+
+        for content_hash in missing_covers {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.fetch_cover_from_peer(&pid, &content_hash).await;
+            });
+        }
+        for blob_hash in missing_fonts {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.fetch_font_from_peer(&pid, &blob_hash).await;
+            });
+        }
+    }
+
     async fn fetch_cover_from_peer(self: &Arc<Self>, peer_id: &str, content_hash: &str) {
         let relay = {
             let store = self.store.lock().await;
@@ -2495,27 +2547,53 @@ impl Gateway {
             return;
         }
 
-        let mut store = self.store.lock().await;
-        if let Err(e) = store.write_cover_file(content_hash, &bytes) {
-            warn!("Failed to write cover for {content_hash}: {e}");
-            return;
-        }
-        if let Some(book) = store.state_mut().books.get_mut(content_hash) {
-            book.cover_hash = header
-                .get("coverHash")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            book.cover_mime_type = header
-                .get("mimeType")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if let Some(hlc) = header
-                .get("coverHlc")
-                .and_then(|v| serde_json::from_value::<Hlc>(v.clone()).ok())
-            {
-                book.cover_hlc = hlc;
+        let mut forwarded_book: Option<WireBookMeta> = None;
+        {
+            let mut store = self.store.lock().await;
+            if let Err(e) = store.write_cover_file(content_hash, &bytes) {
+                warn!("Failed to write cover for {content_hash}: {e}");
+                return;
             }
-            let _ = store.save_state();
+            if let Some(book) = store.state_mut().books.get_mut(content_hash) {
+                let fetched_hash = header
+                    .get("coverHash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let fetched_hlc = header
+                    .get("coverHlc")
+                    .and_then(|v| serde_json::from_value::<Hlc>(v.clone()).ok());
+                book.cover_file_hash = fetched_hash.clone().or_else(|| book.cover_hash.clone());
+                book.cover_mime_type = header
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let mut meta_changed = false;
+                if let Some(hlc) = fetched_hlc {
+                    if hlc_compare(Some(&hlc), Some(&book.cover_hlc)) == Ordering::Greater {
+                        book.cover_hash = fetched_hash.or_else(|| book.cover_hash.clone());
+                        book.cover_hlc = hlc;
+                        meta_changed = true;
+                    }
+                } else if book.cover_hash.is_none() && fetched_hash.is_some() {
+                    book.cover_hash = fetched_hash;
+                    meta_changed = true;
+                }
+                if meta_changed {
+                    forwarded_book = Some(WireBookMeta::from(&*book));
+                }
+                let _ = store.save_state();
+            }
+        }
+        if let Some(wb) = forwarded_book {
+            self.forward_patch_to_other_peers(
+                peer_id,
+                &SyncPatch {
+                    books: vec![wb],
+                    ..Default::default()
+                },
+            )
+            .await;
         }
     }
 
@@ -2672,12 +2750,6 @@ impl Gateway {
                 .map(|m| m.len() as usize)
                 .unwrap_or(0);
 
-            let Ok(conn) = self.get_or_connect(&peer.device_id, relay).await else {
-                continue;
-            };
-            let Ok((mut send, mut recv)) = conn.open_bi().await else {
-                continue;
-            };
             let req_header = json!({
                 "type": "GET_BOOK",
                 "v": PROTOCOL_VERSION,
@@ -2685,74 +2757,125 @@ impl Gateway {
                 "offset": existing_len,
             })
             .to_string();
-            if write_frame(&mut send, &req_header, &[]).await.is_err() {
-                continue;
-            }
-            let Ok((resp_header, resp_len)) = read_header_and_len(&mut recv).await else {
-                continue;
-            };
-            let Ok(header) = serde_json::from_str::<Value>(&resp_header) else {
-                continue;
-            };
-            if !header.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                continue;
-            }
-            if resp_len > MAX_BLOB_BYTES {
-                continue;
-            }
 
-            let resp_offset = header.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let append = resp_offset > 0 && resp_offset == existing_len;
-
-            let mut file = match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(append)
-                .truncate(!append)
-                .open(&part_path)
-                .await
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!("Failed to open part file {}: {e}", part_path.display());
-                    return false;
+            // Prefer active WebSocket transport (for GW-Sync-only browsers without Iroh),
+            // otherwise stream directly over Iroh QUIC.
+            let ws_conn = self.ws_peers.lock().await.get(&peer.device_id).cloned();
+            let header = if let Some(ws) = ws_conn.filter(|w| !w.is_closed()) {
+                let Ok((resp_header, resp_body)) =
+                    ws.send_rpc(&req_header, &[], MAX_BLOB_BYTES).await
+                else {
+                    continue;
+                };
+                let Ok(header) = serde_json::from_str::<Value>(&resp_header) else {
+                    continue;
+                };
+                if !header.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
                 }
-            };
+                let resp_offset =
+                    header.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let append = resp_offset > 0 && resp_offset == existing_len;
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(append)
+                    .truncate(!append)
+                    .open(&part_path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        warn!("Failed to open part file {}: {e}", part_path.display());
+                        return false;
+                    }
+                };
+                if tokio::io::AsyncWriteExt::write_all(&mut file, &resp_body)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let _ = tokio::io::AsyncWriteExt::flush(&mut file).await;
+                header
+            } else {
+                let Ok(conn) = self.get_or_connect(&peer.device_id, relay).await else {
+                    continue;
+                };
+                let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                    continue;
+                };
+                if write_frame(&mut send, &req_header, &[]).await.is_err() {
+                    continue;
+                }
+                let Ok((resp_header, resp_len)) = read_header_and_len(&mut recv).await else {
+                    continue;
+                };
+                let Ok(header) = serde_json::from_str::<Value>(&resp_header) else {
+                    continue;
+                };
+                if !header.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                if resp_len > MAX_BLOB_BYTES {
+                    continue;
+                }
 
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut read_total = 0usize;
-            let mut stream_ok = true;
-            while read_total < resp_len {
-                let to_read = (resp_len - read_total).min(buf.len());
-                match recv.read(&mut buf[..to_read]).await {
-                    Ok(Some(0)) => continue,
-                    Ok(Some(n)) => {
-                        if tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n])
-                            .await
-                            .is_err()
-                        {
+                let resp_offset =
+                    header.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let append = resp_offset > 0 && resp_offset == existing_len;
+
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(append)
+                    .truncate(!append)
+                    .open(&part_path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        warn!("Failed to open part file {}: {e}", part_path.display());
+                        return false;
+                    }
+                };
+
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut read_total = 0usize;
+                let mut stream_ok = true;
+                while read_total < resp_len {
+                    let to_read = (resp_len - read_total).min(buf.len());
+                    match recv.read(&mut buf[..to_read]).await {
+                        Ok(Some(0)) => continue,
+                        Ok(Some(n)) => {
+                            if tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n])
+                                .await
+                                .is_err()
+                            {
+                                stream_ok = false;
+                                break;
+                            }
+                            read_total += n;
+                        }
+                        _ => {
                             stream_ok = false;
                             break;
                         }
-                        read_total += n;
-                    }
-                    _ => {
-                        stream_ok = false;
-                        break;
                     }
                 }
-            }
-            let _ = tokio::io::AsyncWriteExt::flush(&mut file).await;
-            drop(file);
+                let _ = tokio::io::AsyncWriteExt::flush(&mut file).await;
+                drop(file);
 
-            if !stream_ok {
-                info!(
-                    "Partial download saved for {content_hash} ({} bytes so far) from {}",
-                    fmt_bytes(resp_offset + read_total),
-                    peer.name
-                );
-                continue;
-            }
+                if !stream_ok {
+                    info!(
+                        "Partial download saved for {content_hash} ({} bytes so far) from {}",
+                        fmt_bytes(resp_offset + read_total),
+                        peer.name
+                    );
+                    continue;
+                }
+                header
+            };
 
             let Ok(bytes) = tokio::fs::read(&part_path).await else {
                 continue;
@@ -2814,9 +2937,10 @@ impl Gateway {
     }
 
     async fn broadcast_available_files(self: &Arc<Self>) {
-        let (local_file_hashes, state_hashes, peers) = {
+        let (local_files_hash, state_hashes, peers) = {
             let store = self.store.lock().await;
             let hashes = store.local_file_hashes();
+            let fh = compute_local_files_hash(&hashes);
             let sh = Self::compute_hashes_locked(&store);
             let active: Vec<DeviceRecord> = store
                 .state()
@@ -2825,7 +2949,7 @@ impl Gateway {
                 .filter(|d| d.is_active() && d.device_id != self.endpoint_id)
                 .cloned()
                 .collect();
-            (hashes, sh, active)
+            (fh, sh, active)
         };
 
         let payload = json!({
@@ -2835,7 +2959,7 @@ impl Gateway {
             "isGateway": true,
             "rootHash": state_hashes.root_hash,
             "hashes": state_hashes.hashes,
-            "localFileHashes": local_file_hashes,
+            "localFilesHash": local_files_hash,
         })
         .to_string();
 
