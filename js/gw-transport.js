@@ -287,7 +287,7 @@ export class GatewayNode {
             if (p.onProgress && body.byteLength > 0) {
                 try { p.onProgress(body.byteLength, body.byteLength) } catch { /* ignore */ }
             }
-            p.resolve({ header, body })
+            p.resolve({ headerJson: header, body })
             return
         }
 
@@ -327,7 +327,7 @@ export class GatewayNode {
                 out.set(c, off)
                 off += c.byteLength
             }
-            p.resolve({ header: p.header || '{}', body: out })
+            p.resolve({ headerJson: p.header || '{}', body: out })
         }
     }
 
