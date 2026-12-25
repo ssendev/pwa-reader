@@ -23,6 +23,7 @@ import {
     getDeviceRecord,
     getPeer,
     saveDevice,
+    deleteDevice,
     getAllThemeRecords,
     getThemeRecord,
     saveThemeRecord,
@@ -1165,26 +1166,19 @@ export class SyncManager {
                 )),
             )
         }
+        // Remove all local device records (do NOT write removedAt tombstones for
+        // other peers — if this device later re-pairs with the group, local peer
+        // tombstones would gossip and unpair those other devices from the group!).
         for (const peer of peers) {
-            await saveDevice({
-                ...peer,
-                removedAt: Math.max(now, (peer.addedAt || 0) + 1),
-            })
+            await deleteDevice(peer.deviceId)
             this.onlinePeers.delete(peer.deviceId)
             this.peerAvailableFiles.delete(peer.deviceId)
             this.node?.disconnect_peer(peer.deviceId)
         }
 
-        // Rotate secret key so this device gets a brand-new Endpoint ID
         const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
         if (oldEndpointId) {
-            const oldSelf = await getDeviceRecord(oldEndpointId)
-            if (oldSelf) {
-                await saveDevice({
-                    ...oldSelf,
-                    removedAt: Math.max(now, (oldSelf.addedAt || 0) + 1),
-                })
-            }
+            await deleteDevice(oldEndpointId)
         }
         if (this.node) {
             await this.stop()
