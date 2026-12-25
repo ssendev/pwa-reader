@@ -1550,7 +1550,13 @@ export class SyncManager {
         let lastLocalChanged = false
         const now = Date.now()
         for (const { contentHash, deleteRecord } of readyBooks) {
-            const hlc = hlcTickMonotonic(lastLocal, deleteRecord.hlc, this.endpointId, now)
+            let maxBookHlc = deleteRecord.hlc
+            for (const r of allRecords) {
+                if (bookContentHashFromKey(r.key) === contentHash && hlcCompare(r.hlc, maxBookHlc) > 0) {
+                    maxBookHlc = r.hlc
+                }
+            }
+            const hlc = hlcTickMonotonic(lastLocal, maxBookHlc, this.endpointId, now)
             const rec = {
                 key: Keys.bookDelete(contentHash),
                 hlc,

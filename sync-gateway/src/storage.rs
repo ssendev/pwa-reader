@@ -1077,8 +1077,9 @@ impl Store {
         let active = self.active_device_ids();
         let (stable, floor_changed) = advance_gc_floor(&mut self.gc_state, &active);
 
-        // Step 1: mark eligible deleted books as `{ purged: true }`
-        let ready_books: Vec<(String, Value)> = {
+        // Step 1: mark eligible deleted books as `{ purged: true }`, ticking above ALL
+        // records for that book so clock skew on another device cannot leave stray keys behind
+        let ready_books: Vec<(String, Value, Hlc)> = {
             find_books_ready_for_purge_step1(self.all_records(), &active, &stable)
                 .into_iter()
                 .map(|(ch, del_rec)| {
@@ -1086,15 +1087,35 @@ impl Store {
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("purged".to_string(), json!(true));
                     }
-                    (ch, val)
+                    let mut max_book_hlc = del_rec.hlc.clone();
+                    for r in self.all_records() {
+                        if book_content_hash_from_key(&r.key) == Some(ch.as_str()) {
+                            max_book_hlc = hlc_max(Some(&max_book_hlc), Some(&r.hlc));
+                        }
+                    }
+                    (ch, val, max_book_hlc)
                 })
                 .collect()
         };
 
         let mut step1_written = Vec::new();
-        for (ch, val) in ready_books {
-            if let Some(rec) = self.put_local_record(key_book_delete(&ch), self_id, val)? {
-                step1_written.push(rec);
+        for (ch, val, max_book_hlc) in ready_books {
+            let hlc = hlc_tick_monotonic(
+                Some(&self.last_local_hlc),
+                Some(&max_book_hlc),
+                self_id,
+                now_ms(),
+            );
+            let rec = SyncRecord {
+                key: key_book_delete(&ch),
+                hlc,
+                value: val,
+            };
+            if let Some(written) = self.merge_records_batch(&[rec])?.into_iter().next() {
+                self.last_local_hlc = hlc_max(Some(&self.last_local_hlc), Some(&written.hlc));
+                record_self_local_write(&mut self.gc_state, self_id, &written.hlc);
+                self.persist_meta()?;
+                step1_written.push(written);
             }
         }
 

@@ -337,7 +337,23 @@ test('3-node cluster compacts single-key tombstones & 2-step books without resur
         const { state: nextGc, stable } = advanceGcFloor(node.gcState, active)
         node.gcState = nextGc
         for (const { contentHash, deleteRecord } of findBooksReadyForPurgeStep1([...node.records.values()], active, stable)) {
-            writeLocal(node, Keys.bookDelete(contentHash), { ...deleteRecord.value, purged: true }, now)
+            let maxBookHlc = deleteRecord.hlc
+            for (const r of node.records.values()) {
+                if (bookContentHashFromKey(r.key) === contentHash && hlcCompare(r.hlc, maxBookHlc) > 0) {
+                    maxBookHlc = r.hlc
+                }
+            }
+            const hlc = hlcTickMonotonic(node.lastLocalHlc, maxBookHlc, node.id, now)
+            const { record, changed } = mergeSyncRecord(deleteRecord, {
+                key: Keys.bookDelete(contentHash),
+                hlc,
+                value: { ...deleteRecord.value, purged: true },
+            })
+            if (changed && record) {
+                node.records.set(record.key, record)
+                node.lastLocalHlc = record.hlc
+                node.gcState = recordSelfLocalWrite(node.gcState, node.id, record.hlc).state
+            }
         }
         const toDel = computeCompactionDeletes([...node.records.values()], node.gcState.gcFloor)
         for (const k of toDel) node.records.delete(k)
