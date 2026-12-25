@@ -26,6 +26,7 @@ import {
 import {
     buildLocalNavigationUpdate,
     isBookGloballyDeleted,
+    normalizeDeleteState,
     hlcTick,
 } from './sync-model.js'
 import {
@@ -2474,11 +2475,23 @@ class FoliatePWA {
             if (existing) {
                 id = existing.id
                 await saveBookFile(id, file)
+                const undeletePatch = isBookGloballyDeleted(existing)
+                    ? {
+                        deleteState: normalizeDeleteState({
+                            ...existing.deleteState,
+                            cancelledAt: Math.max(now, (existing.deleteState?.proposedAt || 0) + 1),
+                        }),
+                        fullAckDeliveredTo: [],
+                    }
+                    : {}
                 await updateBookProgress(id, {
                     title: existing.title || title,
                     author: existing.author || author,
                     coverDataUrl: existing.coverDataUrl || coverDataUrl,
                     coverHash: existing.coverHash || meta.coverHash,
+                    coverDataHash: existing.coverDataUrl
+                        ? (existing.coverDataHash ?? existing.coverHash ?? null)
+                        : meta.coverHash,
                     coverHlc: existing.coverHash ? existing.coverHlc : meta.coverHlc,
                     importVersion: IMPORT_VERSION,
                     fileName: file.name,
@@ -2487,6 +2500,7 @@ class FoliatePWA {
                     hasFile: true,
                     hiddenLocally: false,
                     lastOpenedAt: now,
+                    ...undeletePatch,
                 })
                 this.sync.notifyBookMetaChanged(id)
                 this.sync.broadcastAvailableFiles().catch(() => {})
@@ -2500,6 +2514,7 @@ class FoliatePWA {
                     author,
                     coverDataUrl,
                     coverHash: meta.coverHash,
+                    coverDataHash: meta.coverHash,
                     coverHlc: meta.coverHlc,
                     importVersion: IMPORT_VERSION,
                     fileName: file.name,

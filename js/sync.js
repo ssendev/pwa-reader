@@ -54,6 +54,7 @@ import {
     normalizeDeleteState,
     isBookGloballyDeleted,
     deleteProposalKey,
+    areAllDevicesDeleteAcked,
     canPurgeDeletedBook,
     mergeRemoteBookMeta,
     serializeBookMetaForSync,
@@ -996,9 +997,6 @@ export class SyncManager {
         }
         this.onlinePeers.clear()
         this.peerErrors.clear()
-        this.peerAvailableFiles.clear()
-        this.peerLocalFilesHash.clear()
-        this.peerLastRemoteSeq.clear()
         this.syncingPeers.clear()
 
         if (this.node) {
@@ -1458,8 +1456,11 @@ export class SyncManager {
             await deleteDevice(peer.deviceId)
             this.onlinePeers.delete(peer.deviceId)
             this.peerAvailableFiles.delete(peer.deviceId)
+            this.peerLocalFilesHash.delete(peer.deviceId)
+            this.peerLastRemoteSeq.delete(peer.deviceId)
             this.node?.disconnect_peer(peer.deviceId)
         }
+        this._savePeerCaches()
 
         const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
         if (oldEndpointId) {
@@ -1925,6 +1926,11 @@ export class SyncManager {
             needBooks,
             needSettings,
         }), null)
+
+        if (Array.isArray(replyPatch.books) && replyPatch.books.length > 0) {
+            await this._recordFullAckDeliveredToPeer(peerId, replyPatch.books.map(b => b.contentHash))
+            this.purgeFullyAckedDeletions({ sourcePeerId: peerId }).catch(() => {})
+        }
     }
 
     async _handleSyncPatch(peerId, msg, responder) {
@@ -2517,9 +2523,9 @@ export class SyncManager {
             const recAck = JSON.parse(recResp.headerJson)
             if (!recAck.ok) throw new Error(recAck.error || 'SYNC_RECONCILE failed')
 
-            // 3. Apply incoming entities from peer
+            // 3. Apply incoming entities from peer (defer purge until after step 4 push)
             if (recAck.patch) {
-                await this._applyIncomingPatch(peerId, recAck.patch)
+                await this._applyIncomingPatch(peerId, recAck.patch, { deferPurge: true })
             }
 
             // 4. Send back ONLY the exact books/settings peer asked for
@@ -2553,9 +2559,13 @@ export class SyncManager {
                 }
                 if (pushPatch.books || pushPatch.positions || pushPatch.bookmarks || pushPatch.deviceSettings) {
                     await this.node.send_rpc(peerId, relayHint, JSON.stringify(pushPatch), null)
+                    if (pushPatch.books?.length) {
+                        await this._recordFullAckDeliveredToPeer(peerId, pushPatch.books.map(b => b.contentHash))
+                    }
                 }
             }
 
+            await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
             this._markPeerAckedUpTo(peerId, seqAtStart)
             return true
         } catch (err) {
@@ -2575,7 +2585,7 @@ export class SyncManager {
     // Universal Incoming Patch Merger (All 7 Entities)
     // -------------------------------------------------------------------------
 
-    async _applyIncomingPatch(peerId, patch) {
+    async _applyIncomingPatch(peerId, patch, { deferPurge = false } = {}) {
         if (!patch) return
         let libraryChanged = false
         let devicesChanged = false
@@ -2612,14 +2622,33 @@ export class SyncManager {
             }
         }
 
+        const activeDeviceIds = await this._getActiveDeviceIds()
+
         // 2. Book metadata
         for (const remoteBook of Array.isArray(patch.books) ? patch.books : []) {
             if (!remoteBook?.contentHash) continue
             const localBook = await getBookByContentHash(remoteBook.contentHash)
+            const remoteDs = normalizeDeleteState(remoteBook.deleteState)
+            // Never resurrect a book that every active device has already confirmed for purge
+            if (
+                !localBook
+                && remoteDs
+                && canPurgeDeletedBook({ deleteState: remoteDs, hiddenLocally: true, hasFile: false }, activeDeviceIds)
+            ) {
+                continue
+            }
             const res = mergeRemoteBookMeta(localBook, remoteBook, {
                 myDeviceId: this.endpointId,
                 now: Date.now(),
             })
+            if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
+                const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
+                if (!delivered.has(peerId)) {
+                    delivered.add(peerId)
+                    res.book.fullAckDeliveredTo = [...delivered]
+                    res.changed = true
+                }
+            }
             if (res.changed && res.book) {
                 await saveBook(res.book)
                 libraryChanged = true
@@ -2757,12 +2786,14 @@ export class SyncManager {
                 const b = await getBookByContentHash(ch)
                 if (b) books.push(serializeBookMetaForSync(b))
             }
-            if (books.length) this._pushPatchToOnlinePeers({ books }).catch(() => {})
+            if (books.length) {
+                await this._pushPatchToOnlinePeers({ books }, null, { includePeerId: peerId }).catch(() => [])
+            }
         }
 
         if (devicesChanged) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            await this.purgeFullyAckedDeletions()
+            if (!deferPurge) await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
             if (newlyAddedPeers.length) {
                 const allPeers = await getAllPeers(this.endpointId)
                 const hasOnlineGw = allPeers.some(p => p.isGateway && this.onlinePeers.has(p.deviceId))
@@ -2775,7 +2806,7 @@ export class SyncManager {
         }
 
         if (libraryChanged) {
-            await this.purgeFullyAckedDeletions()
+            if (!deferPurge) await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
             this.callbacks.onLibraryChanged?.()
         }
         if (themesOrFontsChanged) {
@@ -2883,13 +2914,17 @@ export class SyncManager {
         return false
     }
 
-    async _pushPatchToOnlinePeers(patchBody, entityKey = null) {
+    async _pushPatchToOnlinePeers(patchBody, entityKey = null, { includePeerId = null } = {}) {
         this._recordChangeLog(patchBody)
-        if (!this.node) return
+        if (!this.node) return []
         const seq = entityKey ? (this._unsyncedSeq.get(entityKey) || this._localChangeSeq) : null
         const peers = await getAllPeers(this.endpointId)
-        const targets = this._targetPeersForBroadcast(peers)
-        if (!targets.length) return
+        const targets = [...this._targetPeersForBroadcast(peers)]
+        if (includePeerId && !targets.some(p => p.deviceId === includePeerId)) {
+            const extra = peers.find(p => p.deviceId === includePeerId)
+            if (extra) targets.push(extra)
+        }
+        if (!targets.length) return []
 
         const payload = JSON.stringify({
             type: 'SYNC_PATCH',
@@ -2900,16 +2935,21 @@ export class SyncManager {
             this.node.send_rpc(peer.deviceId, peer.relayUrl || null, payload, null)
                 .then(() => peer.deviceId),
         ))
+        const deliveredPeerIds = []
         let anyAcked = false
         for (const r of results) {
-            if (r.status === 'fulfilled' && entityKey) {
-                this._recordPeerAck(r.value, entityKey, seq)
-                anyAcked = true
+            if (r.status === 'fulfilled') {
+                deliveredPeerIds.push(r.value)
+                if (entityKey) {
+                    this._recordPeerAck(r.value, entityKey, seq)
+                    anyAcked = true
+                }
             }
         }
         if (anyAcked && this._checkAnyPeerHasAllUnsynced()) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         }
+        return deliveredPeerIds
     }
 
     async _broadcastDevices(subset = null) {
@@ -3018,7 +3058,7 @@ export class SyncManager {
     async undeleteBook(book) {
         if (!book?.id) return
         const ds = normalizeDeleteState(book.deleteState)
-        const updates = { hiddenLocally: false }
+        const updates = { hiddenLocally: false, fullAckDeliveredTo: [] }
         if (ds && ds.proposedAt > ds.cancelledAt) {
             updates.deleteState = normalizeDeleteState({
                 ...ds,
@@ -3179,6 +3219,7 @@ export class SyncManager {
                     proposedAt: p.proposedAt,
                     cancelledAt: 0,
                     ackedBy: [],
+                    confirmedBy: [],
                 }
                 const ackedBy = this.endpointId && !ds.ackedBy.includes(this.endpointId)
                     ? [...ds.ackedBy, this.endpointId]
@@ -3187,7 +3228,9 @@ export class SyncManager {
                 const updated = await updateBookProgress(book.id, {
                     hasFile: false,
                     coverDataUrl: null,
+                    coverDataHash: null,
                     hiddenLocally: true,
+                    fullAckDeliveredTo: [],
                     deleteState: normalizeDeleteState({ ...ds, ackedBy }),
                     dismissedDeleteProposals: dismissed,
                 })
@@ -3203,16 +3246,104 @@ export class SyncManager {
         this.broadcastAvailableFiles().catch(() => {})
     }
 
-    async purgeFullyAckedDeletions() {
+    async _getActiveDeviceIds() {
         const devices = await getAllDeviceRecords()
         const activeDeviceIds = devices.filter(isDeviceActive).map(d => d.deviceId)
         if (this.endpointId && !activeDeviceIds.includes(this.endpointId)) {
             activeDeviceIds.push(this.endpointId)
         }
+        return activeDeviceIds
+    }
+
+    async _recordFullAckDeliveredToPeer(peerId, contentHashes) {
+        if (!peerId || !contentHashes?.length) return
+        const activeDeviceIds = await this._getActiveDeviceIds()
+        for (const ch of contentHashes) {
+            const book = await getBookByContentHash(ch)
+            if (!book || !canPurgeDeletedBook(book, activeDeviceIds)) continue
+            const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
+            if (!delivered.has(peerId)) {
+                delivered.add(peerId)
+                await updateBookProgress(book.id, { fullAckDeliveredTo: [...delivered] })
+            }
+        }
+    }
+
+    async purgeFullyAckedDeletions({ sourcePeerId = null } = {}) {
+        const devices = await getAllDeviceRecords()
+        const activeDevices = devices.filter(isDeviceActive)
+        const activeDeviceIds = activeDevices.map(d => d.deviceId)
+        if (this.endpointId && !activeDeviceIds.includes(this.endpointId)) {
+            activeDeviceIds.push(this.endpointId)
+        }
+        const otherActivePeers = activeDeviceIds.filter(id => id !== this.endpointId)
+        const activeGateways = activeDevices
+            .filter(d => d.isGateway && d.deviceId !== this.endpointId)
+            .map(d => d.deviceId)
+        const requiredDeliveryPeers = activeGateways.length > 0 ? activeGateways : otherActivePeers
+
         const books = await getAllBookRecords()
-        let purged = false
+        const booksToPush = []
+        const updatedBooks = new Map()
+
+        // Phase 1 -> Phase 2: once every active device has acked deletion, add self to confirmedBy
         for (const book of books) {
-            if (canPurgeDeletedBook(book, activeDeviceIds)) {
+            if (!areAllDevicesDeleteAcked(book, activeDeviceIds)) continue
+            const ds = normalizeDeleteState(book.deleteState)
+            if (!ds) continue
+            let current = book
+            if (this.endpointId && !ds.confirmedBy.includes(this.endpointId)) {
+                const nextDs = normalizeDeleteState({
+                    ...ds,
+                    confirmedBy: [...ds.confirmedBy, this.endpointId],
+                })
+                const saved = await updateBookProgress(book.id, { deleteState: nextDs })
+                if (saved) {
+                    current = saved
+                    updatedBooks.set(book.id, saved)
+                    booksToPush.push(saved)
+                }
+            } else if (canPurgeDeletedBook(current, activeDeviceIds) && requiredDeliveryPeers.length > 0) {
+                const delivered = new Set(Array.isArray(current.fullAckDeliveredTo) ? current.fullAckDeliveredTo : [])
+                if (requiredDeliveryPeers.some(id => !delivered.has(id))) {
+                    booksToPush.push(current)
+                }
+            }
+        }
+
+        if (booksToPush.length > 0 && this.node) {
+            const deliveredPeers = await this._pushPatchToOnlinePeers(
+                { books: booksToPush.map(serializeBookMetaForSync) },
+                null,
+                { includePeerId: sourcePeerId },
+            ).catch(() => [])
+            if (deliveredPeers.length > 0) {
+                for (const book of booksToPush) {
+                    if (!canPurgeDeletedBook(book, activeDeviceIds)) continue
+                    const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
+                    let changed = false
+                    for (const pid of deliveredPeers) {
+                        if (!delivered.has(pid)) {
+                            delivered.add(pid)
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        const saved = await updateBookProgress(book.id, { fullAckDeliveredTo: [...delivered] })
+                        if (saved) updatedBooks.set(book.id, saved)
+                    }
+                }
+            }
+        }
+
+        // Phase 2 -> Purge: only delete tombstone once confirmed by all active devices
+        // AND delivered to required peer(s) so offline peers cannot resurrect it.
+        let purged = false
+        for (const orig of books) {
+            const book = updatedBooks.get(orig.id) || orig
+            if (!canPurgeDeletedBook(book, activeDeviceIds)) continue
+            const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
+            if (requiredDeliveryPeers.every(id => delivered.has(id))) {
                 await deleteBook(book.id)
                 purged = true
             }
@@ -3223,22 +3354,29 @@ export class SyncManager {
     async proposeDeleteOnAllDevices(book) {
         const now = Date.now()
         const proposer = this.endpointId || 'local'
+        const prevCancelled = book.deleteState?.cancelledAt || 0
+        const prevProposed = book.deleteState?.proposedAt || 0
+        const proposedAt = Math.max(now, prevCancelled + 1, prevProposed + 1)
         const ds = normalizeDeleteState({
             proposedBy: proposer,
-            proposedAt: now,
-            cancelledAt: book.deleteState?.cancelledAt || 0,
+            proposedAt,
+            cancelledAt: prevCancelled,
             ackedBy: [proposer],
+            confirmedBy: [],
         })
         const key = deleteProposalKey(ds)
         await deleteBookFile(book.id)
         await updateBookProgress(book.id, {
             hasFile: false,
             coverDataUrl: null,
+            coverDataHash: null,
             hiddenLocally: true,
+            fullAckDeliveredTo: [],
             deleteState: ds,
             dismissedDeleteProposals: { ...(book.dismissedDeleteProposals || {}), [key]: now },
         })
         this.notifyBookMetaChanged(book.id)
+        await this.purgeFullyAckedDeletions()
         this.broadcastAvailableFiles().catch(() => {})
     }
 

@@ -19,13 +19,13 @@ use tracing::{debug, info, warn};
 use crate::ws_server::{WsPeerConn, write_ws_reply};
 
 use crate::model::{
-    CollectionHashes, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes, SyncPatch,
-    ThemeRecord, WireBookMeta, WireDevice, can_purge_deleted_book, compute_local_files_hash,
-    compute_state_hashes,
-    constant_time_eq, encode_pairing_code, hlc_compare, merge_bookmark_record,
-    merge_device_record, merge_device_settings_record, merge_font_record, merge_group_config,
-    merge_position_record,
-    merge_remote_book_meta, merge_theme_record, now_ms, parse_pairing_code, sha256_hex,
+    CollectionHashes, DeleteState, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes,
+    SyncPatch, ThemeRecord, WireBookMeta, WireDevice, are_all_devices_delete_acked,
+    can_purge_deleted_book, compute_local_files_hash, compute_state_hashes, constant_time_eq,
+    encode_pairing_code, hlc_compare, merge_bookmark_record, merge_device_record,
+    merge_device_settings_record, merge_font_record, merge_group_config, merge_position_record,
+    merge_remote_book_meta, merge_theme_record, normalize_delete_state, now_ms,
+    parse_pairing_code, sha256_hex,
 };
 use crate::storage::Store;
 use crate::wire::{
@@ -1373,6 +1373,12 @@ impl Gateway {
             }
         }
 
+        let sent_book_hashes: Vec<String> = reply_patch
+            .books
+            .iter()
+            .map(|b| b.content_hash.clone())
+            .collect();
+
         Self::reply(
             send,
             &json!({
@@ -1386,6 +1392,12 @@ impl Gateway {
             &[],
         )
         .await;
+
+        if !sent_book_hashes.is_empty() {
+            self.record_full_ack_delivered_to_peer(peer_id, &sent_book_hashes)
+                .await;
+            self.purge_fully_acked_deletions(Some(peer_id)).await;
+        }
     }
 
     async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
@@ -1802,11 +1814,11 @@ impl Gateway {
             bail!("SYNC_RECONCILE failed");
         }
 
-        // 3. Apply incoming patch
+        // 3. Apply incoming patch (defer purge until after step 4 push)
         if let Some(patch_val) = rec_ack.get("patch") {
             if let Ok(patch) = serde_json::from_value::<SyncPatch>(patch_val.clone()) {
                 if !patch.is_empty() {
-                    self.apply_incoming_patch(peer_id, &patch).await;
+                    self.apply_incoming_patch_inner(peer_id, &patch, true).await;
                 }
             }
         }
@@ -1846,15 +1858,25 @@ impl Gateway {
             };
 
             if !push_patch.is_empty() {
+                let sent_book_hashes: Vec<String> = push_patch
+                    .books
+                    .iter()
+                    .map(|b| b.content_hash.clone())
+                    .collect();
                 let mut body = serde_json::to_value(&push_patch)?;
                 body["type"] = json!("SYNC_PATCH");
                 body["v"] = json!(PROTOCOL_VERSION);
                 let _ = self
                     .send_rpc(peer_id, relay_hint, &body.to_string(), &[], MAX_RPC_BODY_BYTES)
                     .await?;
+                if !sent_book_hashes.is_empty() {
+                    self.record_full_ack_delivered_to_peer(peer_id, &sent_book_hashes)
+                        .await;
+                }
             }
         }
 
+        self.purge_fully_acked_deletions(Some(peer_id)).await;
         Ok(())
     }
 
@@ -1867,11 +1889,22 @@ impl Gateway {
         source_peer_id: &str,
         patch: &SyncPatch,
     ) {
+        self.apply_incoming_patch_inner(source_peer_id, patch, false)
+            .await;
+    }
+
+    async fn apply_incoming_patch_inner(
+        self: &Arc<Self>,
+        source_peer_id: &str,
+        patch: &SyncPatch,
+        defer_purge: bool,
+    ) {
         if patch.is_empty() {
             return;
         }
 
         let mut forward_patch = SyncPatch::default();
+        let mut acked_books_for_source: Vec<WireBookMeta> = Vec::new();
         let mut covers_to_fetch = Vec::new();
         let mut files_to_fetch = Vec::new();
         let mut fonts_to_fetch = Vec::new();
@@ -1910,6 +1943,17 @@ impl Gateway {
                 }
             }
 
+            let mut active_ids: Vec<String> = store
+                .state()
+                .devices
+                .values()
+                .filter(|d| d.is_active())
+                .map(|d| d.device_id.clone())
+                .collect();
+            if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+                active_ids.push(self.endpoint_id.clone());
+            }
+
             // 2. Book Metadata
             for remote_book in &patch.books {
                 if remote_book.content_hash.is_empty() {
@@ -1917,13 +1961,45 @@ impl Gateway {
                 }
                 let has_cover = store.has_cover_on_disk(&remote_book.content_hash);
                 let local = store.state().books.get(&remote_book.content_hash);
-                let outcome = merge_remote_book_meta(
+                let remote_ds = normalize_delete_state(remote_book.delete_state.as_ref());
+                let remote_purge_ready = remote_ds.as_ref().is_some_and(|ds| {
+                    ds.proposed_at > 0
+                        && ds.proposed_at > ds.cancelled_at
+                        && !active_ids.is_empty()
+                        && active_ids
+                            .iter()
+                            .all(|id| id == &ds.proposed_by || ds.acked_by.iter().any(|a| a == id))
+                        && active_ids
+                            .iter()
+                            .all(|id| ds.confirmed_by.iter().any(|c| c == id))
+                });
+                // Never resurrect a book already confirmed for purge by every active device
+                if local.is_none() && remote_purge_ready {
+                    continue;
+                }
+
+                let mut outcome = merge_remote_book_meta(
                     local,
                     remote_book,
                     &self.endpoint_id,
                     now,
                     has_cover,
                 );
+
+                if remote_purge_ready
+                    && !source_peer_id.is_empty()
+                    && !outcome
+                        .book
+                        .full_ack_delivered_to
+                        .iter()
+                        .any(|id| id == source_peer_id)
+                {
+                    outcome
+                        .book
+                        .full_ack_delivered_to
+                        .push(source_peer_id.to_string());
+                    outcome.changed = true;
+                }
 
                 if outcome.should_delete {
                     info!(
@@ -1947,6 +2023,9 @@ impl Gateway {
                 }
                 if outcome.needs_file {
                     files_to_fetch.push(outcome.book.content_hash.clone());
+                }
+                if outcome.ack_added {
+                    acked_books_for_source.push(WireBookMeta::from(&outcome.book));
                 }
 
                 if outcome.changed {
@@ -2086,7 +2165,18 @@ impl Gateway {
                 .await;
         }
 
-        self.purge_fully_acked_deletions().await;
+        if !acked_books_for_source.is_empty() && !source_peer_id.is_empty() {
+            let ack_patch = SyncPatch {
+                books: acked_books_for_source,
+                ..Default::default()
+            };
+            self.push_patch_to_peer_and_wait(source_peer_id, &ack_patch)
+                .await;
+        }
+
+        if !defer_purge {
+            self.purge_fully_acked_deletions(Some(source_peer_id)).await;
+        }
 
         for peer_id in newly_added_peers {
             info!("Discovered new peer via device sync: {peer_id}");
@@ -2123,21 +2213,172 @@ impl Gateway {
         }
     }
 
-    async fn purge_fully_acked_deletions(&self) {
+    async fn push_patch_to_peer_and_wait(
+        self: &Arc<Self>,
+        peer_id: &str,
+        patch: &SyncPatch,
+    ) -> bool {
+        if patch.is_empty() || peer_id.is_empty() || peer_id == self.endpoint_id {
+            return false;
+        }
+        if !self.is_peer_connected(peer_id).await {
+            return false;
+        }
+        let relay = {
+            let store = self.store.lock().await;
+            store
+                .state()
+                .devices
+                .get(peer_id)
+                .filter(|d| d.is_active())
+                .map(|d| d.relay_url.clone())
+        };
+        let Some(relay_url) = relay else {
+            return false;
+        };
+        let Ok(mut body_val) = serde_json::to_value(patch) else {
+            return false;
+        };
+        body_val["type"] = json!("SYNC_PATCH");
+        body_val["v"] = json!(PROTOCOL_VERSION);
+        let relay_opt = if relay_url.is_empty() {
+            None
+        } else {
+            Some(relay_url.as_str())
+        };
+        self.send_rpc(peer_id, relay_opt, &body_val.to_string(), &[], MAX_RPC_BODY_BYTES)
+            .await
+            .is_ok()
+    }
+
+    async fn record_full_ack_delivered_to_peer(&self, peer_id: &str, content_hashes: &[String]) {
+        if peer_id.is_empty() || content_hashes.is_empty() {
+            return;
+        }
         let mut store = self.store.lock().await;
-        let active_ids: Vec<String> = store
+        let mut active_ids: Vec<String> = store
             .state()
             .devices
             .values()
             .filter(|d| d.is_active())
             .map(|d| d.device_id.clone())
             .collect();
+        if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+            active_ids.push(self.endpoint_id.clone());
+        }
+        let mut dirty = false;
+        for ch in content_hashes {
+            if let Some(book) = store.state_mut().books.get_mut(ch) {
+                if can_purge_deleted_book(book, &active_ids)
+                    && !book.full_ack_delivered_to.iter().any(|id| id == peer_id)
+                {
+                    book.full_ack_delivered_to.push(peer_id.to_string());
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            let _ = store.save_state();
+        }
+    }
 
+    async fn purge_fully_acked_deletions(self: &Arc<Self>, source_peer_id: Option<&str>) {
+        // Phase 1 -> Phase 2: once every active device has acked deletion, add self to confirmed_by
+        let (active_ids, other_active_peers, books_to_push) = {
+            let mut store = self.store.lock().await;
+            let mut active_ids: Vec<String> = store
+                .state()
+                .devices
+                .values()
+                .filter(|d| d.is_active())
+                .map(|d| d.device_id.clone())
+                .collect();
+            if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+                active_ids.push(self.endpoint_id.clone());
+            }
+            let other_active: Vec<String> = active_ids
+                .iter()
+                .filter(|id| id.as_str() != self.endpoint_id)
+                .cloned()
+                .collect();
+
+            let mut dirty = false;
+            let mut to_push: Vec<WireBookMeta> = Vec::new();
+            for book in store.state_mut().books.values_mut() {
+                if !are_all_devices_delete_acked(book, &active_ids) {
+                    continue;
+                }
+                let Some(ds) = book.delete_state.clone() else {
+                    continue;
+                };
+                if !ds.confirmed_by.iter().any(|id| id == &self.endpoint_id) {
+                    let mut conf = ds.confirmed_by.clone();
+                    conf.push(self.endpoint_id.clone());
+                    book.delete_state = normalize_delete_state(Some(&DeleteState {
+                        proposed_by: ds.proposed_by,
+                        proposed_at: ds.proposed_at,
+                        cancelled_at: ds.cancelled_at,
+                        acked_by: ds.acked_by,
+                        confirmed_by: conf,
+                    }));
+                    dirty = true;
+                    to_push.push(WireBookMeta::from(&*book));
+                } else if can_purge_deleted_book(book, &active_ids)
+                    && other_active
+                        .iter()
+                        .any(|id| !book.full_ack_delivered_to.iter().any(|d| d == id))
+                {
+                    to_push.push(WireBookMeta::from(&*book));
+                }
+            }
+            if dirty {
+                let _ = store.save_state();
+            }
+            (active_ids, other_active, to_push)
+        };
+
+        // Push phase-2 confirmations to all connected active peers (including source_peer_id) and await delivery
+        if !books_to_push.is_empty() {
+            let push_patch = SyncPatch {
+                books: books_to_push.clone(),
+                ..Default::default()
+            };
+            self.record_change_log(&push_patch).await;
+
+            let mut target_peers = other_active_peers.clone();
+            if let Some(src) = source_peer_id {
+                if !src.is_empty()
+                    && src != self.endpoint_id
+                    && !target_peers.iter().any(|id| id == src)
+                {
+                    target_peers.push(src.to_string());
+                }
+            }
+            let pushed_hashes: Vec<String> = books_to_push
+                .iter()
+                .map(|b| b.content_hash.clone())
+                .collect();
+            for pid in target_peers {
+                if self.push_patch_to_peer_and_wait(&pid, &push_patch).await {
+                    self.record_full_ack_delivered_to_peer(&pid, &pushed_hashes)
+                        .await;
+                }
+            }
+        }
+
+        // Phase 2 -> Purge: delete tombstone only after every active device confirmed
+        // AND every other active peer has received the fully-confirmed state.
+        let mut store = self.store.lock().await;
         let to_purge: Vec<(String, String)> = store
             .state()
             .books
             .values()
-            .filter(|b| can_purge_deleted_book(b, &active_ids))
+            .filter(|b| {
+                can_purge_deleted_book(b, &active_ids)
+                    && other_active_peers
+                        .iter()
+                        .all(|id| b.full_ack_delivered_to.iter().any(|d| d == id))
+            })
             .map(|b| (b.content_hash.clone(), b.title.clone()))
             .collect();
 
