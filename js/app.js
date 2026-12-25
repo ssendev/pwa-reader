@@ -851,46 +851,48 @@ class FoliatePWA {
         $('#add-book-btn').addEventListener('click', onAddClick)
         $('#empty-add-btn').addEventListener('click', onAddClick)
 
-        const syncBtn = $('#library-sync-btn')
-        let syncLongPressTimer = null
-        let syncLongPressFired = false
-        syncBtn.addEventListener('pointerdown', e => {
-            if (this.sync?.syncMode !== 'manual' || e.button === 2) return
-            syncLongPressFired = false
-            clearTimeout(syncLongPressTimer)
-            syncLongPressTimer = setTimeout(() => {
-                syncLongPressFired = true
-                this.openSyncDialog()
-            }, 500)
-        })
-        const cancelSyncLongPress = () => clearTimeout(syncLongPressTimer)
-        syncBtn.addEventListener('pointerup', cancelSyncLongPress)
-        syncBtn.addEventListener('pointercancel', cancelSyncLongPress)
-        syncBtn.addEventListener('pointerleave', cancelSyncLongPress)
-        syncBtn.addEventListener('contextmenu', e => {
-            e.preventDefault()
-            clearTimeout(syncLongPressTimer)
-            this.openSyncDialog()
-        })
-        syncBtn.addEventListener('click', async () => {
-            if (syncLongPressFired) {
-                syncLongPressFired = false
-                return
-            }
-            if (this.sync?.syncMode === 'manual') {
-                this.showToast('Syncing…')
-                try {
-                    await this.sync.runManualSync()
-                    this.showToast('Sync complete')
-                } catch (err) {
-                    console.error('Manual sync failed:', err)
-                    this.showToast(`Sync failed: ${err?.message || err}`)
+        const bindSyncHeaderBtn = (btn, onOpen) => {
+            let longPressTimer = null
+            let longPressFired = false
+            btn.addEventListener('pointerdown', e => {
+                if (this.sync?.syncMode !== 'manual' || e.button === 2) return
+                longPressFired = false
+                clearTimeout(longPressTimer)
+                longPressTimer = setTimeout(() => {
+                    longPressFired = true
+                    onOpen()
+                }, 500)
+            })
+            const cancelLongPress = () => clearTimeout(longPressTimer)
+            btn.addEventListener('pointerup', cancelLongPress)
+            btn.addEventListener('pointercancel', cancelLongPress)
+            btn.addEventListener('pointerleave', cancelLongPress)
+            btn.addEventListener('contextmenu', e => {
+                e.preventDefault()
+                clearTimeout(longPressTimer)
+                onOpen()
+            })
+            btn.addEventListener('click', async () => {
+                if (longPressFired) {
+                    longPressFired = false
+                    return
                 }
-                return
-            }
-            this.openSyncDialog()
-        })
-        $('#reader-sync-btn').addEventListener('click', () => this.openDrawer('positions'))
+                if (this.sync?.syncMode === 'manual') {
+                    this.showToast('Syncing…')
+                    try {
+                        await this.sync.runManualSync()
+                        this.showToast('Sync complete')
+                    } catch (err) {
+                        console.error('Manual sync failed:', err)
+                        this.showToast(`Sync failed: ${err?.message || err}`)
+                    }
+                    return
+                }
+                onOpen()
+            })
+        }
+        bindSyncHeaderBtn($('#library-sync-btn'), () => this.openSyncDialog())
+        bindSyncHeaderBtn($('#reader-sync-btn'), () => this.openDrawer('positions'))
         $('#open-sync-btn').addEventListener('click', () => {
             this.closeModals()
             this.openSyncDialog()
