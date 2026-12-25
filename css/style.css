@@ -1553,8 +1553,8 @@ foliate-view {
 /* Toast */
 .toast {
     position: fixed;
-    left: 50%;
-    bottom: calc(24px + var(--safe-bottom));
+    margin: 0;
+    inset: auto auto calc(24px + var(--safe-bottom)) 50%;
     transform: translateX(-50%) translateY(20px);
     background: var(--menu-bg);
     color: var(--menu-text);
@@ -1573,6 +1573,10 @@ foliate-view {
     pointer-events: none;
     transition: opacity 0.2s ease, transform 0.2s ease;
     z-index: 50;
+}
+
+.toast:popover-open {
+    display: inline-flex;
 }
 
 .toast.show {

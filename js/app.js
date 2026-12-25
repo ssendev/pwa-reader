@@ -762,10 +762,18 @@ class FoliatePWA {
         const el = $('#toast')
         el.classList.remove('show', 'has-action')
         clearTimeout(this._toastTimer)
+        clearTimeout(this._toastHideTimer)
         this._toastDismissOnClick = false
         if (this._toastDismissHandler) {
             document.removeEventListener('pointerdown', this._toastDismissHandler, true)
             this._toastDismissHandler = null
+        }
+        if (typeof el.hidePopover === 'function') {
+            this._toastHideTimer = setTimeout(() => {
+                if (!el.classList.contains('show')) {
+                    try { el.hidePopover() } catch {}
+                }
+            }, 220)
         }
     }
 
@@ -774,6 +782,7 @@ class FoliatePWA {
         const msgEl = $('#toast-msg')
         const btnEl = $('#toast-action')
         this.dismissToast()
+        clearTimeout(this._toastHideTimer)
         msgEl.textContent = msg
         if (actionLabel && onAction) {
             btnEl.textContent = actionLabel
@@ -788,7 +797,12 @@ class FoliatePWA {
             btnEl.onclick = null
             el.classList.remove('has-action')
         }
-        el.classList.add('show')
+        // Re-promote popover to top of the top-layer stack so it always appears above open <dialog> modals
+        if (typeof el.showPopover === 'function') {
+            try { el.hidePopover() } catch {}
+            try { el.showPopover() } catch {}
+        }
+        requestAnimationFrame(() => el.classList.add('show'))
         if (dismissOnClick) {
             this._toastDismissOnClick = true
             this._toastDismissHandler = e => {
