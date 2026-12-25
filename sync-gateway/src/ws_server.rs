@@ -32,7 +32,8 @@ pub const FRAME_GW_AUTH_OK: u8 = 7;
 
 const WS_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_UNPAIRED_WS_CONNS: usize = 4;
-const UNPAIRED_WS_TTL_SECS: u64 = 5 * 60;
+const UNPAIRED_WS_TTL_SECS: u64 = 30;
+const UNPAIRED_WS_PAIRING_TTL_SECS: u64 = 5 * 60;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static UNPAIRED_WS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -366,6 +367,11 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
                     Ok(s) => s.to_string(),
                     Err(_) => continue,
                 };
+                if unpaired_deadline.is_some() && header_json.contains("\"PAIR_REQUEST\"") {
+                    unpaired_deadline = Some(Box::pin(tokio::time::sleep(
+                        std::time::Duration::from_secs(UNPAIRED_WS_PAIRING_TTL_SECS),
+                    )));
+                }
                 let body = data[9 + header_len..].to_vec();
                 let gw_clone = Arc::clone(&gw);
                 let peer_id = device_id.clone();
@@ -388,6 +394,11 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
                     Ok(s) => s.to_string(),
                     Err(_) => continue,
                 };
+                if unpaired_deadline.is_some() && header_json.contains("\"PAIR_REQUEST\"") {
+                    unpaired_deadline = Some(Box::pin(tokio::time::sleep(
+                        std::time::Duration::from_secs(UNPAIRED_WS_PAIRING_TTL_SECS),
+                    )));
+                }
                 let body = data[9 + header_len..].to_vec();
                 if let Some(p) = conn.pending.lock().await.remove(&req_id) {
                     if body.len() > p.max_resp_bytes {
