@@ -1574,6 +1574,7 @@ class FoliatePWA {
         }
         document.addEventListener('pointerdown', onReaderActivity, { passive: true })
         document.addEventListener('keydown', onReaderActivity, { passive: true })
+        document.addEventListener('wheel', onReaderActivity, { passive: true })
 
         $('#storage-prompt-picker').addEventListener('click', async e => {
             const btn = e.target.closest('[data-storage-prompt]')
@@ -1818,7 +1819,9 @@ class FoliatePWA {
         document.addEventListener('keydown', e => this.handleKeydown(e))
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible' && this.currentBookId) {
-                this.requestWakeLock()
+                this.resetWakeLockTimer()
+            } else if (document.visibilityState !== 'visible') {
+                this.releaseWakeLock()
             }
         })
         window.addEventListener('hashchange', () => this.syncFromHash())
@@ -2923,7 +2926,7 @@ class FoliatePWA {
         }
 
         this.currentBookId = id
-        this.requestWakeLock()
+        this.resetWakeLockTimer()
         this.requestReaderFullscreen()
         this.lockedReaderHeight = 0
         this.lockedReaderWidth = 0
@@ -3053,10 +3056,17 @@ class FoliatePWA {
     }
 
     onSectionLoad({ detail: { doc } }) {
-        doc.addEventListener('keydown', e => this.handleKeydown(e))
+        doc.addEventListener('keydown', e => {
+            this.resetWakeLockTimer()
+            this.handleKeydown(e)
+        })
         doc.addEventListener('pointerdown', () => {
+            this.resetWakeLockTimer()
             if (this._toastDismissOnClick) this.dismissToast()
             this.clearHoverToolbars?.()
+        }, { capture: true, passive: true })
+        doc.addEventListener('wheel', () => {
+            this.resetWakeLockTimer()
         }, { capture: true, passive: true })
         doc.addEventListener('pointerenter', e => {
             if (e.pointerType === 'mouse') this.clearHoverToolbars?.()
@@ -3070,6 +3080,7 @@ class FoliatePWA {
         let touchMoved = false
 
         doc.addEventListener('touchstart', e => {
+            this.resetWakeLockTimer()
             touchMoved = false
             if (e.touches.length !== 1) return
             touchStartX = e.touches[0].screenX
