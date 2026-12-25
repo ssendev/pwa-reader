@@ -4134,10 +4134,11 @@ class FoliatePWA {
         }
         for (const dot of [$('#library-sync-dot'), $('#reader-sync-dot')]) {
             if (!dot) continue
+            const peerErrOnly = status.status === 'online' && status.onlineCount === 0 && Boolean(status.hasPeerError)
             dot.classList.toggle('hidden', !status.enabled)
-            dot.classList.toggle('online', status.status === 'online')
+            dot.classList.toggle('online', status.status === 'online' && !peerErrOnly)
             dot.classList.toggle('connected', status.status === 'online' && status.onlineCount > 0)
-            dot.classList.toggle('error', status.status === 'error')
+            dot.classList.toggle('error', status.status === 'error' || peerErrOnly)
         }
         const spinDownload = Boolean(status.downloading)
         const spinUpload = !spinDownload && Boolean(status.uploading)
@@ -4156,7 +4157,7 @@ class FoliatePWA {
             else if (status.status === 'online') {
                 summary.textContent = status.onlineCount > 0
                     ? `Online · ${status.onlineCount} connected`
-                    : 'Online · waiting for peers'
+                    : (status.hasPeerError ? 'Sync error · update required' : 'Online · waiting for peers')
             } else if (status.status === 'starting') summary.textContent = 'Starting…'
             else if (status.status === 'error') summary.textContent = `Error: ${status.error || 'failed'}`
             else summary.textContent = 'Offline'
@@ -4309,13 +4310,14 @@ class FoliatePWA {
         }
         const sortedPeers = [...peers].sort((a, b) => Number(Boolean(b.isGateway)) - Number(Boolean(a.isGateway)))
         for (const peer of sortedPeers) {
-            const online = this.sync.onlinePeers.has(peer.deviceId)
+            const peerErr = this.sync.peerErrors?.get(peer.deviceId)
+            const connected = this.sync.isPeerConnected(peer.deviceId)
             const row = document.createElement('div')
             row.className = 'sync-peer-row'
 
             const dot = document.createElement('span')
-            dot.className = `sync-peer-dot${online ? ' online' : ''}`
-            dot.title = online ? 'Connected' : 'Offline'
+            dot.className = `sync-peer-dot${connected ? ' online' : ''}`
+            dot.title = peerErr ? peerErr : (connected ? 'Connected' : 'Offline')
 
             const info = document.createElement('div')
             info.className = 'sync-peer-info'
@@ -4358,10 +4360,9 @@ class FoliatePWA {
             }
             const metaEl = document.createElement('div')
             metaEl.className = 'sync-peer-meta'
-            const peerErr = this.sync.peerErrors?.get(peer.deviceId)
             metaEl.textContent = peerErr
-                ? `${online ? 'Connected' : 'Offline'} · ${peerErr}`
-                : `${online ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
+                ? `Error · ${peerErr}`
+                : `${connected ? 'Connected' : 'Offline'} · Last seen ${formatRelativeTime(peer.lastSeenAt)}`
             info.append(nameEl, metaEl)
 
             let colorInput = null

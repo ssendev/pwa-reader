@@ -583,7 +583,15 @@ export class SyncManager {
         this.callbacks.onTransfersChange?.(this.getActiveTransfers())
     }
 
+    isPeerConnected(peerId) {
+        return Boolean(peerId && this.onlinePeers.has(peerId) && !this.peerErrors.has(peerId))
+    }
+
     getStatusSnapshot() {
+        let onlineCount = 0
+        for (const pid of this.onlinePeers) {
+            if (!this.peerErrors.has(pid)) onlineCount++
+        }
         return {
             enabled: this.isEnabled,
             syncMode: this.syncMode,
@@ -597,7 +605,8 @@ export class SyncManager {
             relayUrl: this.relayUrl,
             deviceName: this.deviceName,
             deviceColor: this.deviceColor,
-            onlineCount: this.onlinePeers.size,
+            onlineCount,
+            hasPeerError: this.peerErrors.size > 0,
             syncing: this.syncingPeers.size > 0,
             downloading: this.activeDownloads > 0,
             uploading: this.activeUploads > 0,
@@ -3678,7 +3687,7 @@ export class SyncManager {
     // -------------------------------------------------------------------------
 
     _targetPeersForBroadcast(peers) {
-        const online = peers.filter(p => this.onlinePeers.has(p.deviceId))
+        const online = peers.filter(p => this.isPeerConnected(p.deviceId))
         const onlineGateways = online.filter(p => p.isGateway)
         return onlineGateways.length > 0 ? onlineGateways : online
     }
@@ -3692,16 +3701,16 @@ export class SyncManager {
         const regularPeers = peers.filter(p => !p.isGateway)
 
         if (gateways.length > 0) {
-            const gatewaysToTry = gateways.filter(p => !onlyOffline || !this.onlinePeers.has(p.deviceId))
+            const gatewaysToTry = gateways.filter(p => !onlyOffline || !this.isPeerConnected(p.deviceId))
             if (gatewaysToTry.length > 0) {
                 await Promise.allSettled(gatewaysToTry.map(p => this.syncWithPeer(p.deviceId)))
             }
-            if (this._activeTransport === 'gateway' || gateways.some(p => this.onlinePeers.has(p.deviceId))) return
+            if (this._activeTransport === 'gateway' || gateways.some(p => this.isPeerConnected(p.deviceId))) return
         }
 
         if (this._activeTransport === 'gateway') return
 
-        const othersToTry = regularPeers.filter(p => !onlyOffline || !this.onlinePeers.has(p.deviceId))
+        const othersToTry = regularPeers.filter(p => !onlyOffline || !this.isPeerConnected(p.deviceId))
         if (othersToTry.length > 0) {
             await Promise.allSettled(othersToTry.map(p => this.syncWithPeer(p.deviceId)))
         }
@@ -4793,7 +4802,7 @@ export class SyncManager {
         const peers = await getAllPeers(this.endpointId)
         return peers.map(p => ({
             ...p,
-            online: this.onlinePeers.has(p.deviceId),
+            online: this.isPeerConnected(p.deviceId),
             hasBook: this.peerAvailableFiles.get(p.deviceId)?.has(contentHash) || false,
         }))
     }
