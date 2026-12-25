@@ -645,6 +645,7 @@ impl Gateway {
         }
 
         match msg_type {
+            "PAIR_WITH_CODE" => self.handle_pair_with_code(&msg, send).await,
             "SYNC_HELLO" => self.handle_sync_hello(peer_id, &msg, send).await,
             "SYNC_RECONCILE" => self.handle_sync_reconcile(peer_id, &msg, send).await,
             "SYNC_PATCH" => self.handle_sync_patch(peer_id, &msg, send).await,
@@ -657,6 +658,44 @@ impl Gateway {
                 Self::reply(
                     send,
                     &json!({ "ok": false, "error": format!("Unknown message type: {other}") }),
+                    &[],
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn handle_pair_with_code(self: &Arc<Self>, msg: &Value, send: ReplySink) {
+        let Some(code) = msg.get("code").and_then(|v| v.as_str()) else {
+            Self::reply(
+                send,
+                &json!({ "ok": false, "error": "Missing pairing code" }),
+                &[],
+            )
+            .await;
+            return;
+        };
+        match self.pair_with_code(code).await {
+            Ok(dev) => {
+                let wire = WireDevice::from(&dev);
+                Self::reply(
+                    send,
+                    &json!({
+                        "ok": true,
+                        "v": PROTOCOL_VERSION,
+                        "device": wire,
+                    }),
+                    &[],
+                )
+                .await;
+            }
+            Err(e) => {
+                Self::reply(
+                    send,
+                    &json!({
+                        "ok": false,
+                        "error": format!("Gateway pairing failed: {e}"),
+                    }),
                     &[],
                 )
                 .await;

@@ -200,6 +200,8 @@ export function parsePairingCode(raw) {
         deviceColor: parsed.c ? String(parsed.c) : '',
         isGateway: Boolean(parsed.g),
         customRelay: Boolean(parsed.cr),
+        gatewayUrl: parsed.gwl ? String(parsed.gwl).trim() : (parsed.gw ? String(parsed.gw).trim() : ''),
+        gatewayShared: Boolean(parsed.gw && !parsed.gwl),
     }
 }
 
@@ -1186,6 +1188,8 @@ export class SyncManager {
 
         const secret = randomSecretBase64Url(16)
         const expiresAt = Date.now() + PAIRING_TTL_MS
+        const localGw = (this.settings.gatewayUrl || '').trim()
+        const sharedGw = (this.sharedGatewayUrl || '').trim()
         const payload = {
             v: PROTOCOL_VERSION,
             id: this.endpointId,
@@ -1194,6 +1198,7 @@ export class SyncManager {
             n: this.deviceName,
             ...(this.deviceColor ? { c: this.deviceColor } : {}),
             ...(this.settings.relayUrl?.trim() ? { cr: true } : {}),
+            ...(localGw ? { gwl: localGw } : (sharedGw ? { gw: sharedGw } : {})),
         }
         const code = PAIRING_PREFIX + toBase64Url(JSON.stringify(payload))
         this.activePairing = { secret, expiresAt, code }
@@ -1233,6 +1238,26 @@ export class SyncManager {
             }
         }
 
+        if (ticket.gatewayUrl) {
+            if (ticket.gatewayShared) {
+                if (!this.sharedGatewayUrl) {
+                    const existing = await getGroupConfig().catch(() => null)
+                    const rec = {
+                        stunServers: typeof existing?.stunServers === 'string' ? existing.stunServers.trim() : this.sharedStunServers,
+                        gatewayUrl: ticket.gatewayUrl,
+                        hlc: existing?.hlc || { wall: 0, counter: 0, node: '' },
+                    }
+                    await saveGroupConfig(rec)
+                    this.sharedGatewayUrl = ticket.gatewayUrl
+                    this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                }
+            } else if (!(this.settings.gatewayUrl || '').trim()) {
+                this.settings = { ...this.settings, gatewayUrl: ticket.gatewayUrl }
+                await saveSyncSettings(this.settings)
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            }
+        }
+
         if (!this.settings.enabled) {
             throw new Error('Enable P2P sync first to pair with another device')
         }
@@ -1253,6 +1278,46 @@ export class SyncManager {
             if (this.relayUrl) {
                 await this._ensureSelfDeviceRecord()
                 this._setStatus('online')
+            }
+        }
+
+        // In GW Sync mode, if the pairing code is for another device (not the gateway itself),
+        // ask the gateway to connect to that device over Iroh and pair it into the group.
+        if (this._activeTransport === 'gateway') {
+            const gwId = this.node.gateway_endpoint_id?.() || ''
+            if (gwId && ticket.endpointId !== gwId) {
+                const gwResp = await this.node.send_rpc(
+                    gwId,
+                    null,
+                    JSON.stringify({
+                        type: 'PAIR_WITH_CODE',
+                        v: PROTOCOL_VERSION,
+                        code: rawCode.trim(),
+                    }),
+                    null,
+                )
+                const gwHeader = JSON.parse(gwResp.headerJson)
+                if (!gwHeader.ok) {
+                    throw new Error(gwHeader.error || 'Gateway pairing failed')
+                }
+                const remoteDev = gwHeader.device || {}
+                const now = Date.now()
+                const peer = {
+                    deviceId: remoteDev.deviceId || ticket.endpointId,
+                    name: remoteDev.name || ticket.deviceName || 'Paired Device',
+                    color: remoteDev.color || ticket.deviceColor || defaultColorForDevice(ticket.endpointId),
+                    relayUrl: remoteDev.relayUrl || ticket.relayUrl || '',
+                    addedAt: remoteDev.addedAt || now,
+                    removedAt: 0,
+                    lastSeenAt: now,
+                    profileHlc: remoteDev.profileHlc || { wall: now, counter: 0, node: ticket.endpointId },
+                    relayUpdatedAt: remoteDev.relayUpdatedAt || now,
+                    isGateway: Boolean(remoteDev.isGateway || ticket.isGateway),
+                }
+                await saveDevice(peer)
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                this.syncWithPeer(gwId).catch(() => {})
+                return peer
             }
         }
 

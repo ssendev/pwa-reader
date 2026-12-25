@@ -1115,6 +1115,8 @@ pub struct PairingTicket {
     pub device_name: String,
     pub device_color: String,
     pub is_gateway: bool,
+    pub gateway_url: String,
+    pub gateway_shared: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1132,6 +1134,10 @@ struct PairingPayload {
     g: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cr: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    gw: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    gwl: String,
 }
 
 pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
@@ -1150,6 +1156,13 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
     if payload.v != PROTOCOL_VERSION || payload.id.is_empty() || payload.s.is_empty() {
         bail!("Incomplete or unsupported sync code");
     }
+    let (gateway_url, gateway_shared) = if !payload.gwl.is_empty() {
+        (payload.gwl, false)
+    } else if !payload.gw.is_empty() {
+        (payload.gw, true)
+    } else {
+        (String::new(), false)
+    };
     Ok(PairingTicket {
         endpoint_id: payload.id,
         relay_url: payload.r,
@@ -1161,6 +1174,8 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingTicket> {
         },
         device_color: payload.c,
         is_gateway: payload.g,
+        gateway_url,
+        gateway_shared,
     })
 }
 
@@ -1181,6 +1196,8 @@ pub fn encode_pairing_code(
         c: String::new(),
         g: is_gateway,
         cr: custom_relay,
+        gw: String::new(),
+        gwl: String::new(),
     };
     let json = serde_json::to_vec(&payload).expect("PairingPayload serialization");
     format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
