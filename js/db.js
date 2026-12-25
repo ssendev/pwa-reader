@@ -48,12 +48,14 @@ export const DEFAULT_SETTINGS = {
 
 export const DEFAULT_SYNC_SETTINGS = {
     enabled: false,
-    syncMode: 'off', // 'off' | 'wifi' | 'on'
+    syncMode: 'off', // 'off' | 'manual' | 'wifi' | 'on'
+    gwSyncMode: 'off', // 'off' | 'manual' | 'wifi' | 'on'
     uploadMode: 'wifi', // 'off' | 'wifi' | 'on'
     deviceName: '',
     deviceColor: '',
     secretKey: null, // Array<number>(32) persisted safely in IndexedDB
     relayUrl: '',
+    gatewayUrl: '',
     stunServers: '',
 }
 

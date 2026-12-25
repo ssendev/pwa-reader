@@ -3,6 +3,7 @@ mod model;
 mod storage;
 mod webrtc_transfer;
 mod wire;
+mod ws_server;
 
 use std::fs::{OpenOptions, TryLockError};
 use std::path::PathBuf;
@@ -37,6 +38,10 @@ struct Cli {
     /// Local STUN servers override for WebRTC (comma-separated URLs, or "none")
     #[arg(long, global = true)]
     stun_servers: Option<String>,
+
+    /// Optional WebSocket listen address for Iroh-less gateway sync (e.g. 0.0.0.0:8787)
+    #[arg(long, global = true)]
+    ws_addr: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -158,6 +163,10 @@ async fn main() -> Result<()> {
             let relay = gw.relay_url();
             if !relay.is_empty() {
                 info!("  Relay URL:   {relay}");
+            }
+
+            if let Some(ref ws_addr) = cli.ws_addr {
+                ws_server::start_ws_server(std::sync::Arc::clone(&gw), ws_addr).await?;
             }
 
             if let Some(code) = pair_code {

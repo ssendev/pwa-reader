@@ -13,8 +13,10 @@ use iroh::endpoint::{Connection, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl};
 use rand::RngCore;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
+
+use crate::ws_server::{WsPeerConn, write_ws_reply};
 
 use crate::model::{
     CollectionHashes, DeviceRecord, FontRecord, Hlc, PROTOCOL_VERSION, StateHashes, SyncPatch,
@@ -48,11 +50,20 @@ struct PairingSession {
     expires_at: u64,
 }
 
+pub enum ReplySink {
+    Iroh(SendStream),
+    Ws {
+        req_id: u32,
+        tx: mpsc::Sender<Vec<u8>>,
+    },
+}
+
 pub struct Gateway {
     endpoint: Endpoint,
     endpoint_id: String,
     store: Mutex<Store>,
     connections: Mutex<HashMap<EndpointId, Connection>>,
+    ws_peers: Mutex<HashMap<String, Arc<WsPeerConn>>>,
     peer_available_files: Mutex<HashMap<String, HashSet<String>>>,
     syncing_peers: Mutex<HashSet<String>>,
     downloading_books: Mutex<HashSet<String>>,
@@ -95,6 +106,7 @@ impl Gateway {
             endpoint_id,
             store: Mutex::new(store),
             connections: Mutex::new(HashMap::new()),
+            ws_peers: Mutex::new(HashMap::new()),
             peer_available_files: Mutex::new(HashMap::new()),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
@@ -129,6 +141,36 @@ impl Gateway {
 
     pub fn endpoint_id(&self) -> &str {
         &self.endpoint_id
+    }
+
+    pub async fn device_name(&self) -> String {
+        self.store.lock().await.device_name().to_string()
+    }
+
+    pub async fn register_ws_peer(&self, peer_id: &str, conn: Arc<WsPeerConn>) {
+        self.ws_peers
+            .lock()
+            .await
+            .insert(peer_id.to_string(), conn);
+    }
+
+    pub async fn unregister_ws_peer(&self, peer_id: &str, conn_id: u64) {
+        let mut map = self.ws_peers.lock().await;
+        if map.get(peer_id).is_some_and(|c| c.conn_id == conn_id) {
+            map.remove(peer_id);
+        }
+    }
+
+    pub async fn handle_incoming_ws_rpc(
+        self: &Arc<Self>,
+        peer_id: &str,
+        header_json: &str,
+        body: &[u8],
+        req_id: u32,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) {
+        self.handle_incoming_stream(peer_id, header_json, body, ReplySink::Ws { req_id, tx })
+            .await;
     }
 
     pub fn relay_url(&self) -> String {
@@ -365,7 +407,12 @@ impl Gateway {
                                     return;
                                 };
                                 gw_stream
-                                    .handle_incoming_stream(&p_str, &header_json, &body, send)
+                                    .handle_incoming_stream(
+                                        &p_str,
+                                        &header_json,
+                                        &body,
+                                        ReplySink::Iroh(send),
+                                    )
                                     .await;
                             });
                         }
@@ -426,6 +473,7 @@ impl Gateway {
     }
 
     async fn disconnect_peer(&self, peer_id_str: &str) {
+        self.ws_peers.lock().await.remove(peer_id_str);
         let Ok(peer_id) = EndpointId::from_str(peer_id_str) else {
             return;
         };
@@ -435,6 +483,15 @@ impl Gateway {
     }
 
     async fn is_peer_connected(&self, peer_id_str: &str) -> bool {
+        if self
+            .ws_peers
+            .lock()
+            .await
+            .get(peer_id_str)
+            .is_some_and(|c| !c.is_closed())
+        {
+            return true;
+        }
         let Ok(peer_id) = EndpointId::from_str(peer_id_str) else {
             return false;
         };
@@ -453,6 +510,12 @@ impl Gateway {
         body: &[u8],
         max_resp_bytes: usize,
     ) -> Result<(String, Vec<u8>)> {
+        let ws_conn = self.ws_peers.lock().await.get(peer_id_str).cloned();
+        if let Some(ws) = ws_conn {
+            if !ws.is_closed() {
+                return ws.send_rpc(header_json, body, max_resp_bytes).await;
+            }
+        }
         let conn = self.get_or_connect(peer_id_str, relay_url_str).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(&mut send, header_json, body).await?;
@@ -461,13 +524,22 @@ impl Gateway {
         Ok((resp_header, resp_body))
     }
 
-    async fn reply(mut send: SendStream, header: &Value, body: &[u8]) {
+    async fn reply(send: ReplySink, header: &Value, body: &[u8]) {
         let header_str = header.to_string();
-        if let Err(e) = write_frame(&mut send, &header_str, body).await {
-            debug!("Failed to write reply frame: {e}");
-            return;
+        match send {
+            ReplySink::Iroh(mut s) => {
+                if let Err(e) = write_frame(&mut s, &header_str, body).await {
+                    debug!("Failed to write reply frame: {e}");
+                    return;
+                }
+                let _ = s.stopped().await;
+            }
+            ReplySink::Ws { req_id, tx } => {
+                if let Err(e) = write_ws_reply(&tx, req_id, &header_str, body).await {
+                    debug!("Failed to write WS reply frame: {e}");
+                }
+            }
         }
-        let _ = send.stopped().await;
     }
 
     fn compute_hashes_locked(store: &Store) -> StateHashes {
@@ -493,7 +565,7 @@ impl Gateway {
         peer_id: &str,
         header_json: &str,
         _body: &[u8],
-        send: SendStream,
+        send: ReplySink,
     ) {
         let msg: Value = match serde_json::from_str(header_json) {
             Ok(v) => v,
@@ -579,7 +651,7 @@ impl Gateway {
         self: &Arc<Self>,
         peer_id: &str,
         msg: &Value,
-        send: SendStream,
+        send: ReplySink,
     ) {
         let mut pairing_guard = self.active_pairing.lock().await;
         let Some(session) = pairing_guard.as_ref() else {
@@ -717,7 +789,7 @@ impl Gateway {
         });
     }
 
-    async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
+    async fn handle_sync_hello(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
         let mut peer_hashes = HashSet::new();
         if let Some(arr) = msg.get("localFileHashes").and_then(|v| v.as_array()) {
             for item in arr {
@@ -789,7 +861,7 @@ impl Gateway {
         self: &Arc<Self>,
         peer_id: &str,
         msg: &Value,
-        send: SendStream,
+        send: ReplySink,
     ) {
         // Apply any incoming small collections first (devices, themes, fonts)
         let incoming_small = SyncPatch {
@@ -902,13 +974,13 @@ impl Gateway {
         .await;
     }
 
-    async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: SendStream) {
+    async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
         let patch: SyncPatch = serde_json::from_value(msg.clone()).unwrap_or_default();
         Self::reply(send, &json!({ "ok": true, "v": PROTOCOL_VERSION }), &[]).await;
         self.apply_incoming_patch(peer_id, &patch).await;
     }
 
-    async fn handle_get_cover(&self, msg: &Value, send: SendStream) {
+    async fn handle_get_cover(&self, msg: &Value, send: ReplySink) {
         let content_hash = msg.get("contentHash").and_then(|v| v.as_str()).unwrap_or("");
         let (meta, bytes) = {
             let store = self.store.lock().await;
@@ -935,7 +1007,7 @@ impl Gateway {
         Self::reply(send, &meta, &bytes).await;
     }
 
-    async fn handle_get_font(&self, msg: &Value, send: SendStream) {
+    async fn handle_get_font(&self, msg: &Value, send: ReplySink) {
         let blob_hash = msg.get("blobHash").and_then(|v| v.as_str()).unwrap_or("");
         let (meta, bytes) = {
             let store = self.store.lock().await;
@@ -956,7 +1028,7 @@ impl Gateway {
         Self::reply(send, &meta, &bytes).await;
     }
 
-    async fn handle_get_book(&self, msg: &Value, send: SendStream) {
+    async fn handle_get_book(&self, msg: &Value, send: ReplySink) {
         let content_hash = msg.get("contentHash").and_then(|v| v.as_str()).unwrap_or("");
         let req_offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let (meta, slice_bytes) = {
@@ -1006,7 +1078,7 @@ impl Gateway {
         Self::reply(send, &meta, &slice_bytes).await;
     }
 
-    async fn handle_webrtc_get_book(&self, msg: &Value, send: SendStream) {
+    async fn handle_webrtc_get_book(&self, msg: &Value, send: ReplySink) {
         let Some(offer_sdp) = msg.get("sdp").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
             Self::reply(
                 send,

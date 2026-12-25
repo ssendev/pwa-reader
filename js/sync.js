@@ -73,6 +73,7 @@ import {
     serializeGroupConfigForSync,
     computeStateHashes,
 } from './sync-model.js'
+import { GatewayNode } from './gw-transport.js'
 
 const PAIRING_PREFIX = 'reader-pair:v2:'
 const PAIRING_TTL_MS = 5 * 60 * 1000
@@ -316,6 +317,14 @@ export class SyncManager {
             this.settings.syncMode = this.settings.enabled ? 'on' : 'off'
             dirty = true
         }
+        if (!this.settings.gwSyncMode) {
+            this.settings.gwSyncMode = 'off'
+            dirty = true
+        }
+        if (typeof this.settings.gatewayUrl !== 'string') {
+            this.settings.gatewayUrl = ''
+            dirty = true
+        }
         if (!this.settings.uploadMode) {
             this.settings.uploadMode = 'wifi'
             dirty = true
@@ -390,19 +399,38 @@ export class SyncManager {
         return this.settings?.syncMode || (this.settings?.enabled ? 'on' : 'off')
     }
 
+    get gwSyncMode() {
+        return this.settings?.gwSyncMode || 'off'
+    }
+
+    get gatewayUrl() {
+        return (this.settings?.gatewayUrl || '').trim()
+    }
+
     get uploadMode() {
         return this.settings?.uploadMode || 'wifi'
     }
 
     get isEnabled() {
-        return this.syncMode !== 'off'
+        return this.syncMode !== 'off' || this.gwSyncMode !== 'off'
     }
 
-    canSyncNow() {
+    canP2pSyncNow() {
         if (this.syncMode === 'off') return false
         if (this.syncMode === 'manual') return Boolean(this._manualSyncRunning)
         if (this.syncMode === 'wifi' && isOnMobileData()) return false
         return true
+    }
+
+    canGwSyncNow() {
+        if (this.gwSyncMode === 'off' || !this.gatewayUrl) return false
+        if (this.gwSyncMode === 'manual') return Boolean(this._manualSyncRunning)
+        if (this.gwSyncMode === 'wifi' && isOnMobileData()) return false
+        return true
+    }
+
+    canSyncNow() {
+        return this.canP2pSyncNow() || this.canGwSyncNow()
     }
 
     canUploadNow() {
@@ -412,25 +440,31 @@ export class SyncManager {
     }
 
     async _applyNetworkPolicy() {
-        if (this.syncMode === 'off') {
+        const wantP2p = this.canP2pSyncNow()
+        const wantGw = this.canGwSyncNow()
+
+        if (!wantP2p && !wantGw) {
             if (this.node) await this.stop()
-            else this._setStatus('disabled')
-            return
-        }
-        if (this.syncMode === 'manual') {
-            if (!this._manualSyncRunning) {
-                if (this.node) await this.stop()
+            if (!this.isEnabled) {
+                this._setStatus('disabled')
+            } else if ((this.syncMode === 'manual' || this.gwSyncMode === 'manual') && !this._manualSyncRunning) {
                 this._setStatus('manual')
+            } else if ((this.syncMode === 'wifi' || this.gwSyncMode === 'wifi') && isOnMobileData()) {
+                this._setStatus('paused-mobile')
+            } else if (this.gwSyncMode !== 'off' && !this.gatewayUrl) {
+                this._setStatus('error', 'Set Gateway Address in Advanced')
+            } else {
+                this._setStatus('disabled')
             }
             return
         }
-        if (!this.canSyncNow()) {
-            if (this.node) await this.stop()
-            this._setStatus('paused-mobile')
-            return
+
+        const targetTransport = wantP2p ? 'iroh' : 'gateway'
+        if (this.node && this._activeTransport !== targetTransport) {
+            await this.stop()
         }
         if (!this.node) {
-            await this.start()
+            await this.start(targetTransport)
         } else {
             this.broadcastAvailableFiles().catch(() => {})
         }
@@ -440,7 +474,11 @@ export class SyncManager {
         if (this._manualSyncRunning) return false
         this._manualSyncRunning = true
         try {
-            await this.start()
+            const targetTransport = this.canP2pSyncNow() ? 'iroh' : 'gateway'
+            if (this.node && this._activeTransport !== targetTransport) {
+                await this.stop()
+            }
+            await this.start(targetTransport)
             if (peerId) {
                 return await this.syncWithPeer(peerId)
             }
@@ -448,9 +486,11 @@ export class SyncManager {
             return true
         } finally {
             this._manualSyncRunning = false
-            if (this.syncMode === 'manual' && !this.activePairing && this.activeDownloads === 0 && this.activeUploads === 0) {
+            if (!this.canSyncNow() && !this.activePairing && this.activeDownloads === 0 && this.activeUploads === 0) {
                 await this.stop()
-                this._setStatus('manual')
+                if (this.syncMode === 'manual' || this.gwSyncMode === 'manual') {
+                    this._setStatus('manual')
+                }
             }
         }
     }
@@ -476,6 +516,9 @@ export class SyncManager {
         return {
             enabled: this.isEnabled,
             syncMode: this.syncMode,
+            gwSyncMode: this.gwSyncMode,
+            gatewayUrl: this.gatewayUrl,
+            transport: this._activeTransport || '',
             uploadMode: this.uploadMode,
             status: this.status,
             error: this.lastError,
@@ -497,7 +540,22 @@ export class SyncManager {
 
     async setSyncMode(mode) {
         const normalized = (mode === 'manual' || mode === 'wifi' || mode === 'on') ? mode : 'off'
-        this.settings = { ...this.settings, syncMode: normalized, enabled: normalized !== 'off' }
+        this.settings = {
+            ...this.settings,
+            syncMode: normalized,
+            enabled: normalized !== 'off' || this.gwSyncMode !== 'off',
+        }
+        await saveSyncSettings(this.settings)
+        await this._applyNetworkPolicy()
+    }
+
+    async setGwSyncMode(mode) {
+        const normalized = (mode === 'manual' || mode === 'wifi' || mode === 'on') ? mode : 'off'
+        this.settings = {
+            ...this.settings,
+            gwSyncMode: normalized,
+            enabled: this.syncMode !== 'off' || normalized !== 'off',
+        }
         await saveSyncSettings(this.settings)
         await this._applyNetworkPolicy()
     }
@@ -584,10 +642,15 @@ export class SyncManager {
         return next
     }
 
-    async updateConfig({ deviceName, deviceColor, relayUrl, stunServers }) {
+    async updateConfig({ deviceName, deviceColor, relayUrl, gatewayUrl, stunServers }) {
         const relayChanged = relayUrl !== undefined && relayUrl.trim() !== (this.settings.relayUrl || '').trim()
+        const gwChanged = gatewayUrl !== undefined && gatewayUrl.trim() !== (this.settings.gatewayUrl || '').trim()
         if (relayUrl !== undefined) {
             this.settings = { ...this.settings, relayUrl: relayUrl.trim() }
+            await saveSyncSettings(this.settings)
+        }
+        if (gatewayUrl !== undefined) {
+            this.settings = { ...this.settings, gatewayUrl: gatewayUrl.trim() }
             await saveSyncSettings(this.settings)
         }
         if (stunServers !== undefined) {
@@ -613,9 +676,9 @@ export class SyncManager {
             }
         }
 
-        if (relayChanged && this.settings.enabled) {
+        if ((relayChanged && this._activeTransport === 'iroh') || (gwChanged && this.gwSyncMode !== 'off')) {
             await this.stop()
-            await this.start()
+            await this._applyNetworkPolicy()
         }
     }
 
@@ -756,18 +819,84 @@ export class SyncManager {
     // Node Lifecycle
     // -------------------------------------------------------------------------
 
-    async start() {
+    async start(preferredTransport = null) {
         if (this.node) return
         if (this._startPromise) return this._startPromise
-        this._startPromise = this._startImpl().finally(() => {
+        this._startPromise = this._startImpl(preferredTransport).finally(() => {
             this._startPromise = null
         })
         return this._startPromise
     }
 
-    async _startImpl() {
+    async _startImpl(preferredTransport = null) {
         if (this.node) return
         this._setStatus('starting')
+        const transport = preferredTransport
+            || (this.canP2pSyncNow() ? 'iroh' : (this.canGwSyncNow() ? 'gateway' : (this.syncMode !== 'off' ? 'iroh' : 'gateway')))
+
+        if (transport === 'gateway') {
+            try {
+                if (!this.gatewayUrl) {
+                    throw new Error('Gateway address is not configured')
+                }
+                if (!this.endpointId) {
+                    if (this.settings.endpointId) {
+                        this.endpointId = this.settings.endpointId
+                    } else {
+                        const bytes = new Uint8Array(32)
+                        crypto.getRandomValues(bytes)
+                        this.endpointId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+                        this.settings = { ...this.settings, endpointId: this.endpointId }
+                        await saveSyncSettings(this.settings)
+                    }
+                }
+
+                const node = new GatewayNode(this.endpointId, this.gatewayUrl)
+                this.node = node
+                this._activeTransport = 'gateway'
+
+                await this._ensureSelfDeviceRecord()
+
+                node.set_on_incoming_stream((peerId, headerJson, body, responder) => {
+                    this._handleIncomingStream(peerId, headerJson, body, responder).catch(err => {
+                        console.warn('Incoming gateway sync stream error:', err)
+                    })
+                })
+                node.set_on_peer_status((peerId, online) => {
+                    if (online) this.onlinePeers.add(peerId)
+                    else this.onlinePeers.delete(peerId)
+                    this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                })
+
+                await this.ensureLocalBooksIndexed()
+
+                const connected = await node.wait_online(10_000)
+                this.relayUrl = ''
+                await this._ensureSelfDeviceRecord()
+                this._setStatus(connected ? 'online' : 'offline')
+
+                const rawSettings = await getRawReaderSettings()
+                if (rawSettings) {
+                    const existingDs = await getDeviceSettingsRecord(this.endpointId)
+                    if (!existingDs) {
+                        await saveDeviceSettingsRecord({
+                            deviceId: this.endpointId,
+                            settings: extractSyncableReaderSettings(rawSettings),
+                            hlc: { wall: Date.now(), counter: 0, node: this.endpointId },
+                        })
+                    }
+                }
+
+                this._startReconnectLoop()
+                this.syncAllPeers()
+            } catch (err) {
+                console.error('Failed to start gateway sync node:', err)
+                this._activeTransport = ''
+                this._setStatus('error', err?.message || String(err))
+            }
+            return
+        }
+
         try {
             const mod = await loadWasmModule()
             if (!Array.isArray(this.settings.secretKey) || this.settings.secretKey.length !== 32) {
@@ -780,6 +909,7 @@ export class SyncManager {
             const customRelay = this.settings.relayUrl?.trim() || null
             const node = await mod.SyncNode.create(secretBytes, customRelay)
             this.node = node
+            this._activeTransport = 'iroh'
             this.endpointId = node.endpoint_id()
             if (this.settings.endpointId !== this.endpointId) {
                 this.settings = { ...this.settings, endpointId: this.endpointId }
@@ -851,6 +981,7 @@ export class SyncManager {
         if (this.node) {
             const n = this.node
             this.node = null
+            this._activeTransport = ''
             try { await n.close() } catch { /* ignore */ }
         }
         this.relayUrl = ''
@@ -861,6 +992,19 @@ export class SyncManager {
         if (this.reconnectTimer) clearInterval(this.reconnectTimer)
         this.reconnectTimer = setInterval(() => {
             if (!this.node || document.visibilityState !== 'visible') return
+            if (this._activeTransport === 'gateway') {
+                if (!this.node.is_connected?.()) {
+                    this.node.wait_online(8_000).then(ok => {
+                        if (ok) {
+                            this._setStatus('online')
+                            this.syncAllPeers({ onlyOffline: true })
+                        }
+                    }).catch(() => {})
+                } else {
+                    this.syncAllPeers({ onlyOffline: true })
+                }
+                return
+            }
             const r = this.node.relay_url()
             if (r && r !== this.relayUrl) {
                 this.relayUrl = r
@@ -1932,8 +2076,10 @@ export class SyncManager {
             if (gatewaysToTry.length > 0) {
                 await Promise.allSettled(gatewaysToTry.map(p => this.syncWithPeer(p.deviceId)))
             }
-            if (gateways.some(p => this.onlinePeers.has(p.deviceId))) return
+            if (this._activeTransport === 'gateway' || gateways.some(p => this.onlinePeers.has(p.deviceId))) return
         }
+
+        if (this._activeTransport === 'gateway') return
 
         const othersToTry = regularPeers.filter(p => !onlyOffline || !this.onlinePeers.has(p.deviceId))
         if (othersToTry.length > 0) {

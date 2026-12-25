@@ -22,3 +22,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 bytes = "1"
 webrtc = "0.12"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"

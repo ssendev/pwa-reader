@@ -855,7 +855,7 @@ class FoliatePWA {
             let longPressTimer = null
             let longPressFired = false
             btn.addEventListener('pointerdown', e => {
-                if (this.sync?.syncMode !== 'manual' || e.button === 2) return
+                if ((this.sync?.syncMode !== 'manual' && this.sync?.gwSyncMode !== 'manual') || e.button === 2) return
                 longPressFired = false
                 clearTimeout(longPressTimer)
                 longPressTimer = setTimeout(() => {
@@ -877,7 +877,7 @@ class FoliatePWA {
                     longPressFired = false
                     return
                 }
-                if (this.sync?.syncMode === 'manual') {
+                if (this.sync?.syncMode === 'manual' || this.sync?.gwSyncMode === 'manual') {
                     this.showToast('Syncing…')
                     try {
                         await this.sync.runManualSync()
@@ -3822,7 +3822,19 @@ class FoliatePWA {
             const btn = e.target.closest('[data-sync-mode]')
             if (!btn) return
             await this.sync.setSyncMode(btn.dataset.syncMode)
-            if (btn.dataset.syncMode === 'off') {
+            if (!this.sync.isEnabled) {
+                this.stopHostPairingUI()
+                this.stopScannerUI()
+                $('#sync-join-panel').classList.add('hidden')
+            }
+            this.renderSyncDialog()
+        })
+
+        $('#sync-gw-enable-picker')?.addEventListener('click', async e => {
+            const btn = e.target.closest('[data-gw-sync-mode]')
+            if (!btn) return
+            await this.sync.setGwSyncMode(btn.dataset.gwSyncMode)
+            if (!this.sync.isEnabled) {
                 this.stopHostPairingUI()
                 this.stopScannerUI()
                 $('#sync-join-panel').classList.add('hidden')
@@ -3859,6 +3871,13 @@ class FoliatePWA {
             const relayUrl = $('#sync-relay-url').value.trim()
             await this.sync.updateConfig({ relayUrl })
             this.showToast(relayUrl ? 'Custom relay applied' : 'Reset to default relays')
+            this.renderSyncDialog()
+        })
+
+        $('#sync-gateway-save-btn')?.addEventListener('click', async () => {
+            const gatewayUrl = $('#sync-gateway-url').value.trim()
+            await this.sync.updateConfig({ gatewayUrl })
+            this.showToast(gatewayUrl ? 'Gateway address saved' : 'Gateway address cleared')
             this.renderSyncDialog()
         })
 
@@ -3939,7 +3958,7 @@ class FoliatePWA {
         $('#sync-now-all-btn').addEventListener('click', async () => {
             this.showToast('Syncing with paired devices…')
             try {
-                if (this.sync.syncMode === 'manual') {
+                if (this.sync.syncMode === 'manual' || this.sync.gwSyncMode === 'manual') {
                     await this.sync.runManualSync()
                     this.showToast('Sync complete')
                 } else {
@@ -4068,6 +4087,9 @@ class FoliatePWA {
         document.querySelectorAll('#sync-enable-picker [data-sync-mode]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.syncMode === st.syncMode)
         })
+        document.querySelectorAll('#sync-gw-enable-picker [data-gw-sync-mode]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.gwSyncMode === st.gwSyncMode)
+        })
         document.querySelectorAll('#sync-upload-picker [data-upload-mode]').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.uploadMode === st.uploadMode)
         })
@@ -4099,6 +4121,10 @@ class FoliatePWA {
         if (document.activeElement !== relayInput) {
             relayInput.value = this.sync.settings?.relayUrl || ''
         }
+        const gwInput = $('#sync-gateway-url')
+        if (gwInput && document.activeElement !== gwInput) {
+            gwInput.value = this.sync.settings?.gatewayUrl || ''
+        }
         const sharedStunInput = $('#sync-shared-stun-servers')
         if (sharedStunInput && document.activeElement !== sharedStunInput) {
             sharedStunInput.value = this.sync.sharedStunServers || ''
@@ -4107,9 +4133,12 @@ class FoliatePWA {
         if (stunInput && document.activeElement !== stunInput) {
             stunInput.value = this.sync.settings?.stunServers || ''
         }
+        const transportInfo = st.transport === 'gateway'
+            ? (st.gatewayUrl ? `\nGateway: ${st.gatewayUrl}` : '')
+            : (st.relayUrl ? `\nRelay: ${st.relayUrl}` : '')
         $('#sync-endpoint-info').textContent = st.endpointId
-            ? `Endpoint ID: ${st.endpointId}${st.relayUrl ? `\nRelay: ${st.relayUrl}` : ''}`
-            : (st.error ? `Error: ${st.error}` : 'Enable sync to initialize Iroh endpoint.')
+            ? `Endpoint ID: ${st.endpointId}${transportInfo}`
+            : (st.error ? `Error: ${st.error}` : 'Enable P2P Sync or GW Sync to initialize.')
 
         this.renderSyncTransfers()
         await this.renderSyncPeers()
@@ -4259,7 +4288,7 @@ class FoliatePWA {
             syncBtn.addEventListener('click', async () => {
                 syncBtn.disabled = true
                 try {
-                    const ok = this.sync.syncMode === 'manual'
+                    const ok = (this.sync.syncMode === 'manual' || this.sync.gwSyncMode === 'manual')
                         ? await this.sync.runManualSync(peer.deviceId)
                         : await this.sync.syncWithPeer(peer.deviceId)
                     const err = !ok && this.sync.peerErrors?.get(peer.deviceId)

@@ -687,6 +687,15 @@
                 </div>
             </div>
             <div class="setting-row">
+                <label>GW Sync</label>
+                <div class="segmented" id="sync-gw-enable-picker">
+                    <button data-gw-sync-mode="off">Off</button>
+                    <button data-gw-sync-mode="manual">Manual</button>
+                    <button data-gw-sync-mode="wifi">Wi-Fi</button>
+                    <button data-gw-sync-mode="on">On</button>
+                </div>
+            </div>
+            <div class="setting-row">
                 <label>Allow Uploads</label>
                 <div class="segmented" id="sync-upload-picker">
                     <button data-upload-mode="off">Off</button>
@@ -772,6 +781,11 @@
                 <div class="sync-code-row">
                     <input type="url" id="sync-relay-url" class="custom-name-input sync-mono" placeholder="Default (n0 relays)">
                     <button id="sync-relay-save-btn" class="btn-small btn-secondary">Apply</button>
+                </div>
+                <label class="sync-field-label" for="sync-gateway-url">Gateway Address (for Iroh-less GW Sync)</label>
+                <div class="sync-code-row">
+                    <input type="url" id="sync-gateway-url" class="custom-name-input sync-mono" placeholder="wss://gateway.example.com/ws">
+                    <button id="sync-gateway-save-btn" class="btn-small btn-secondary">Apply</button>
                 </div>
                 <label class="sync-field-label" for="sync-shared-stun-servers">Shared STUN Servers (synced across devices, or "none")</label>
                 <div class="sync-code-row">
