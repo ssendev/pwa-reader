@@ -1282,7 +1282,26 @@ impl Gateway {
             }
         }
 
+        let books_matched = msg
+            .get("rootHash")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h == state_hashes.root_hash)
+            || msg
+                .get("hashes")
+                .and_then(|h| h.get("books"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h == state_hashes.hashes.books);
+
         Self::reply(send, &reply_obj, &[]).await;
+
+        if books_matched {
+            let gw = Arc::clone(self);
+            let pid = peer_id.to_string();
+            tokio::spawn(async move {
+                gw.record_peer_converged_books(&pid, None).await;
+                gw.purge_fully_acked_deletions(Some(&pid)).await;
+            });
+        }
 
         if let Some(rfh) = remote_files_hash {
             let gw = Arc::clone(self);
@@ -1326,11 +1345,26 @@ impl Gateway {
         let mut reply_patch = SyncPatch::default();
         let mut need_books = Vec::new();
         let mut need_settings = Vec::new();
+        let mut matched_book_hashes = Vec::new();
+        let mut gw_purged_book_hashes = Vec::new();
 
         {
             let store = self.store.lock().await;
             let state = store.state();
             let sh = Self::compute_hashes_locked(&store);
+            let peer_is_active_gateway = state
+                .devices
+                .get(peer_id)
+                .is_some_and(|d| d.is_active() && d.is_gateway);
+            let mut active_ids: Vec<String> = state
+                .devices
+                .values()
+                .filter(|d| d.is_active())
+                .map(|d| d.device_id.clone())
+                .collect();
+            if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+                active_ids.push(self.endpoint_id.clone());
+            }
 
             if msg.get("devices").is_some() {
                 reply_patch.devices = state.devices.values().map(WireDevice::from).collect();
@@ -1376,6 +1410,9 @@ impl Gateway {
                     let our_h = sh.per_book_hashes.get(ch);
                     let peer_h = peer_book_hashes.get(ch);
                     if our_h == peer_h {
+                        if our_h.is_some() {
+                            matched_book_hashes.push(ch.clone());
+                        }
                         continue;
                     }
                     if peer_h.is_some() {
@@ -1383,6 +1420,12 @@ impl Gateway {
                     }
                     if our_h.is_some() {
                         if let Some(b) = state.books.get(ch) {
+                            if peer_is_active_gateway
+                                && peer_h.is_none()
+                                && can_purge_deleted_book(b, &active_ids)
+                            {
+                                gw_purged_book_hashes.push(ch.clone());
+                            }
                             reply_patch.books.push(WireBookMeta::from(b));
                         }
                         for p in state.positions.values().filter(|p| &p.content_hash == ch) {
@@ -1396,11 +1439,7 @@ impl Gateway {
             }
         }
 
-        let sent_book_hashes: Vec<String> = reply_patch
-            .books
-            .iter()
-            .map(|b| b.content_hash.clone())
-            .collect();
+        let sent_books: Vec<WireBookMeta> = reply_patch.books.clone();
 
         Self::reply(
             send,
@@ -1416,17 +1455,31 @@ impl Gateway {
         )
         .await;
 
-        if !sent_book_hashes.is_empty() {
-            self.record_full_ack_delivered_to_peer(peer_id, &sent_book_hashes)
+        let mut should_purge = false;
+        if !sent_books.is_empty() {
+            self.record_full_ack_delivered_to_peer(peer_id, &sent_books)
                 .await;
+            should_purge = true;
+        }
+        if !matched_book_hashes.is_empty() {
+            self.record_peer_converged_books(peer_id, Some(&matched_book_hashes))
+                .await;
+            should_purge = true;
+        }
+        if !gw_purged_book_hashes.is_empty() {
+            self.record_unreachable_gw_peers_delivered(&gw_purged_book_hashes)
+                .await;
+            should_purge = true;
+        }
+        if should_purge {
             self.purge_fully_acked_deletions(Some(peer_id)).await;
         }
     }
 
     async fn handle_sync_patch(self: &Arc<Self>, peer_id: &str, msg: &Value, send: ReplySink) {
         let patch: SyncPatch = serde_json::from_value(msg.clone()).unwrap_or_default();
-        Self::reply(send, &json!({ "ok": true, "v": PROTOCOL_VERSION }), &[]).await;
-        self.apply_incoming_patch(peer_id, &patch).await;
+        self.apply_incoming_patch_inner(peer_id, &patch, false, Some(send))
+            .await;
     }
 
     async fn handle_get_cover(&self, msg: &Value, send: ReplySink) {
@@ -1762,6 +1815,8 @@ impl Gateway {
             .and_then(|v| v.as_str())
             .is_some_and(|h| h == state_hashes.root_hash)
         {
+            self.record_peer_converged_books(peer_id, None).await;
+            self.purge_fully_acked_deletions(Some(peer_id)).await;
             self.spawn_missing_assets_from_peer(peer_id).await;
             return Ok(());
         }
@@ -1770,6 +1825,12 @@ impl Gateway {
         let peer_hashes: Option<CollectionHashes> = hello_ack
             .get("hashes")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
+        if peer_hashes
+            .as_ref()
+            .is_some_and(|ph| ph.books == state_hashes.hashes.books)
+        {
+            self.record_peer_converged_books(peer_id, None).await;
+        }
 
         let mut req = json!({
             "type": "SYNC_RECONCILE",
@@ -1839,10 +1900,15 @@ impl Gateway {
         }
 
         // 3. Apply incoming patch (defer purge until after step 4 push)
+        let mut rec_patch_book_hashes: HashSet<String> = HashSet::new();
         if let Some(patch_val) = rec_ack.get("patch") {
             if let Ok(patch) = serde_json::from_value::<SyncPatch>(patch_val.clone()) {
+                for b in &patch.books {
+                    rec_patch_book_hashes.insert(b.content_hash.clone());
+                }
                 if !patch.is_empty() {
-                    self.apply_incoming_patch_inner(peer_id, &patch, true).await;
+                    self.apply_incoming_patch_inner(peer_id, &patch, true, None)
+                        .await;
                 }
             }
         }
@@ -1858,12 +1924,32 @@ impl Gateway {
             .unwrap_or_default();
 
         if !need_books.is_empty() || !need_settings.is_empty() {
-            let push_patch = {
+            let (push_patch, gw_purged_hashes) = {
                 let store = self.store.lock().await;
                 let s = store.state();
+                let peer_is_active_gateway = s
+                    .devices
+                    .get(peer_id)
+                    .is_some_and(|d| d.is_active() && d.is_gateway);
+                let mut active_ids: Vec<String> = s
+                    .devices
+                    .values()
+                    .filter(|d| d.is_active())
+                    .map(|d| d.device_id.clone())
+                    .collect();
+                if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+                    active_ids.push(self.endpoint_id.clone());
+                }
                 let mut p = SyncPatch::default();
+                let mut gw_purged = Vec::new();
                 for ch in &need_books {
                     if let Some(b) = s.books.get(ch) {
+                        if peer_is_active_gateway
+                            && !rec_patch_book_hashes.contains(ch)
+                            && can_purge_deleted_book(b, &active_ids)
+                        {
+                            gw_purged.push(ch.clone());
+                        }
                         p.books.push(WireBookMeta::from(b));
                     }
                     for pos in s.positions.values().filter(|pos| &pos.content_hash == ch) {
@@ -1878,25 +1964,24 @@ impl Gateway {
                         p.device_settings.push(ds.clone());
                     }
                 }
-                p
+                (p, gw_purged)
             };
 
             if !push_patch.is_empty() {
-                let sent_book_hashes: Vec<String> = push_patch
-                    .books
-                    .iter()
-                    .map(|b| b.content_hash.clone())
-                    .collect();
                 let mut body = serde_json::to_value(&push_patch)?;
                 body["type"] = json!("SYNC_PATCH");
                 body["v"] = json!(PROTOCOL_VERSION);
                 let _ = self
                     .send_rpc(peer_id, relay_hint, &body.to_string(), &[], MAX_RPC_BODY_BYTES)
                     .await?;
-                if !sent_book_hashes.is_empty() {
-                    self.record_full_ack_delivered_to_peer(peer_id, &sent_book_hashes)
+                if !push_patch.books.is_empty() {
+                    self.record_full_ack_delivered_to_peer(peer_id, &push_patch.books)
                         .await;
                 }
+            }
+            if !gw_purged_hashes.is_empty() {
+                self.record_unreachable_gw_peers_delivered(&gw_purged_hashes)
+                    .await;
             }
         }
 
@@ -1914,7 +1999,7 @@ impl Gateway {
         source_peer_id: &str,
         patch: &SyncPatch,
     ) {
-        self.apply_incoming_patch_inner(source_peer_id, patch, false)
+        self.apply_incoming_patch_inner(source_peer_id, patch, false, None)
             .await;
     }
 
@@ -1923,8 +2008,12 @@ impl Gateway {
         source_peer_id: &str,
         patch: &SyncPatch,
         defer_purge: bool,
+        reply_after_persist: Option<ReplySink>,
     ) {
         if patch.is_empty() {
+            if let Some(send) = reply_after_persist {
+                Self::reply(send, &json!({ "ok": true, "v": PROTOCOL_VERSION }), &[]).await;
+            }
             return;
         }
 
@@ -2067,11 +2156,12 @@ impl Gateway {
                 }
             }
 
-            // 3. Positions
+            // 3. Positions (ignore orphans for purged/non-existent books)
             for remote_pos in &patch.positions {
                 if remote_pos.content_hash.is_empty()
                     || remote_pos.device_id.is_empty()
                     || remote_pos.cfi.is_empty()
+                    || !store.state().books.contains_key(&remote_pos.content_hash)
                 {
                     continue;
                 }
@@ -2085,9 +2175,12 @@ impl Gateway {
                 }
             }
 
-            // 4. Bookmarks
+            // 4. Bookmarks (ignore orphans for purged/non-existent books)
             for remote_bm in &patch.bookmarks {
-                if remote_bm.content_hash.is_empty() || remote_bm.cfi.is_empty() {
+                if remote_bm.content_hash.is_empty()
+                    || remote_bm.cfi.is_empty()
+                    || !store.state().books.contains_key(&remote_bm.content_hash)
+                {
                     continue;
                 }
                 let key = remote_bm.key();
@@ -2177,6 +2270,10 @@ impl Gateway {
                     warn!("Failed to save gateway state: {e}");
                 }
             }
+        }
+
+        if let Some(send) = reply_after_persist {
+            Self::reply(send, &json!({ "ok": true, "v": PROTOCOL_VERSION }), &[]).await;
         }
 
         if self_was_removed {
@@ -2298,8 +2395,23 @@ impl Gateway {
             .is_ok()
     }
 
-    async fn record_full_ack_delivered_to_peer(&self, peer_id: &str, content_hashes: &[String]) {
-        if peer_id.is_empty() || content_hashes.is_empty() {
+    fn is_wire_book_purge_ready(wb: &WireBookMeta, active_ids: &[String]) -> bool {
+        let Some(ds) = normalize_delete_state(wb.delete_state.as_ref()) else {
+            return false;
+        };
+        if ds.proposed_at == 0 || ds.proposed_at <= ds.cancelled_at || active_ids.is_empty() {
+            return false;
+        }
+        active_ids
+            .iter()
+            .all(|id| id == &ds.proposed_by || ds.acked_by.iter().any(|a| a == id))
+            && active_ids
+                .iter()
+                .all(|id| ds.confirmed_by.iter().any(|c| c == id))
+    }
+
+    async fn record_full_ack_delivered_to_peer(&self, peer_id: &str, sent_books: &[WireBookMeta]) {
+        if peer_id.is_empty() || sent_books.is_empty() {
             return;
         }
         let mut store = self.store.lock().await;
@@ -2314,13 +2426,122 @@ impl Gateway {
             active_ids.push(self.endpoint_id.clone());
         }
         let mut dirty = false;
-        for ch in content_hashes {
-            if let Some(book) = store.state_mut().books.get_mut(ch) {
-                if can_purge_deleted_book(book, &active_ids)
+        for wb in sent_books {
+            if !Self::is_wire_book_purge_ready(wb, &active_ids) {
+                continue;
+            }
+            let sent_key = wb
+                .delete_state
+                .as_ref()
+                .map(|ds| (ds.proposed_by.as_str(), ds.proposed_at));
+            if let Some(book) = store.state_mut().books.get_mut(&wb.content_hash) {
+                let cur_key = book
+                    .delete_state
+                    .as_ref()
+                    .map(|ds| (ds.proposed_by.as_str(), ds.proposed_at));
+                if cur_key == sent_key
+                    && can_purge_deleted_book(book, &active_ids)
                     && !book.full_ack_delivered_to.iter().any(|id| id == peer_id)
                 {
                     book.full_ack_delivered_to.push(peer_id.to_string());
                     dirty = true;
+                }
+            }
+        }
+        if dirty {
+            let _ = store.save_state();
+        }
+    }
+
+    async fn record_peer_converged_books(&self, peer_id: &str, content_hashes: Option<&[String]>) {
+        if peer_id.is_empty() {
+            return;
+        }
+        let mut store = self.store.lock().await;
+        let mut active_ids: Vec<String> = store
+            .state()
+            .devices
+            .values()
+            .filter(|d| d.is_active())
+            .map(|d| d.device_id.clone())
+            .collect();
+        if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+            active_ids.push(self.endpoint_id.clone());
+        }
+        let filter: Option<HashSet<&str>> =
+            content_hashes.map(|list| list.iter().map(|s| s.as_str()).collect());
+        let mut dirty = false;
+        for (ch, book) in store.state_mut().books.iter_mut() {
+            if let Some(ref f) = filter {
+                if !f.contains(ch.as_str()) {
+                    continue;
+                }
+            }
+            if can_purge_deleted_book(book, &active_ids)
+                && !book.full_ack_delivered_to.iter().any(|id| id == peer_id)
+            {
+                book.full_ack_delivered_to.push(peer_id.to_string());
+                dirty = true;
+            }
+        }
+        if dirty {
+            let _ = store.save_state();
+        }
+    }
+
+    /// When another active gateway (already in `confirmed_by`) has already purged a book,
+    /// mark unreachable GW-Sync-only peers (empty relay_url and not connected to this gateway via WS)
+    /// as delivered, since the other gateway only purged after delivering to them.
+    async fn record_unreachable_gw_peers_delivered(&self, content_hashes: &[String]) {
+        if content_hashes.is_empty() {
+            return;
+        }
+        let connected_ws: HashSet<String> = self
+            .ws_peers
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, c)| !c.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut store = self.store.lock().await;
+        let mut active_ids: Vec<String> = store
+            .state()
+            .devices
+            .values()
+            .filter(|d| d.is_active())
+            .map(|d| d.device_id.clone())
+            .collect();
+        if !active_ids.iter().any(|id| id == &self.endpoint_id) {
+            active_ids.push(self.endpoint_id.clone());
+        }
+        let unreachable_gw_only_peers: Vec<String> = store
+            .state()
+            .devices
+            .values()
+            .filter(|d| {
+                d.is_active()
+                    && !d.is_gateway
+                    && d.device_id != self.endpoint_id
+                    && d.relay_url.is_empty()
+                    && !connected_ws.contains(&d.device_id)
+            })
+            .map(|d| d.device_id.clone())
+            .collect();
+        if unreachable_gw_only_peers.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        for ch in content_hashes {
+            if let Some(book) = store.state_mut().books.get_mut(ch) {
+                if !can_purge_deleted_book(book, &active_ids) {
+                    continue;
+                }
+                for pid in &unreachable_gw_only_peers {
+                    if !book.full_ack_delivered_to.iter().any(|id| id == pid) {
+                        book.full_ack_delivered_to.push(pid.clone());
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -2401,13 +2622,9 @@ impl Gateway {
                     target_peers.push(src.to_string());
                 }
             }
-            let pushed_hashes: Vec<String> = books_to_push
-                .iter()
-                .map(|b| b.content_hash.clone())
-                .collect();
             for pid in target_peers {
                 if self.push_patch_to_peer_and_wait(&pid, &push_patch).await {
-                    self.record_full_ack_delivered_to_peer(&pid, &pushed_hashes)
+                    self.record_full_ack_delivered_to_peer(&pid, &books_to_push)
                         .await;
                 }
             }

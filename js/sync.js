@@ -1864,6 +1864,14 @@ export class SyncManager {
             seq: this._localSeq,
             ...(deltaPatch ? { deltaPatch } : {}),
         }), null)
+
+        const booksMatched = (msg.rootHash && msg.rootHash === snap.rootHash)
+            || (msg.hashes?.books && msg.hashes.books === snap.hashes.books)
+        if (booksMatched) {
+            this._recordPeerConvergedBooks(peerId)
+                .then(() => this.purgeFullyAckedDeletions({ sourcePeerId: peerId }))
+                .catch(() => {})
+        }
     }
 
     async _handleSyncReconcile(peerId, msg, responder) {
@@ -1915,6 +1923,7 @@ export class SyncManager {
         }
 
         // Compare per-book hashes
+        const matchedBookHashes = []
         if (msg.bookHashes && typeof msg.bookHashes === 'object') {
             const ourBookByHash = new Map(snap.books.filter(b => b.contentHash).map(b => [b.contentHash, b]))
             const posByBook = new Map()
@@ -1937,7 +1946,10 @@ export class SyncManager {
             for (const ch of allHashes) {
                 const ourH = snap.perBookHashes[ch]
                 const peerH = msg.bookHashes[ch]
-                if (ourH === peerH) continue
+                if (ourH === peerH) {
+                    if (ourH) matchedBookHashes.push(ch)
+                    continue
+                }
                 if (peerH) needBooks.push(ch)
                 if (ourH) {
                     const b = ourBookByHash.get(ch)
@@ -1951,6 +1963,8 @@ export class SyncManager {
             if (bmToSend.length) replyPatch.bookmarks = bmToSend
         }
 
+        const sentBooks = Array.isArray(replyPatch.books) ? replyPatch.books : []
+
         await responder.reply(JSON.stringify({
             type: 'SYNC_RECONCILE_ACK',
             v: PROTOCOL_VERSION,
@@ -1960,15 +1974,21 @@ export class SyncManager {
             needSettings,
         }), null)
 
-        if (Array.isArray(replyPatch.books) && replyPatch.books.length > 0) {
-            await this._recordFullAckDeliveredToPeer(peerId, replyPatch.books.map(b => b.contentHash))
+        if (sentBooks.length > 0) {
+            await this._recordFullAckDeliveredToPeer(peerId, sentBooks)
+        }
+        if (matchedBookHashes.length > 0) {
+            await this._recordPeerConvergedBooks(peerId, matchedBookHashes)
+        }
+        if (sentBooks.length > 0 || matchedBookHashes.length > 0) {
             this.purgeFullyAckedDeletions({ sourcePeerId: peerId }).catch(() => {})
         }
     }
 
     async _handleSyncPatch(peerId, msg, responder) {
-        await responder.reply(JSON.stringify({ ok: true, v: PROTOCOL_VERSION }), null)
-        await this._applyIncomingPatch(peerId, msg)
+        await this._applyIncomingPatch(peerId, msg, {
+            onPersisted: () => responder.reply(JSON.stringify({ ok: true, v: PROTOCOL_VERSION }), null),
+        })
     }
 
     async _handleGetCover(msg, responder) {
@@ -2524,6 +2544,8 @@ export class SyncManager {
 
             // Fast path: root hashes match -> DONE in 1 RTT!
             if (helloAck.rootHash && helloAck.rootHash === snap.rootHash) {
+                await this._recordPeerConvergedBooks(peerId)
+                await this.purgeFullyAckedDeletions({ sourcePeerId: peerId })
                 this._markPeerAckedUpTo(peerId, seqAtStart)
                 this._fetchMissingAssetsFromPeer(peerId).catch(() => {})
                 return true
@@ -2531,6 +2553,9 @@ export class SyncManager {
 
             // 2. Targeted SYNC_RECONCILE for only the collections whose hash differs
             const ph = helloAck.hashes || {}
+            if (ph.books && ph.books === snap.hashes.books) {
+                await this._recordPeerConvergedBooks(peerId)
+            }
             const reconcileReq = { type: 'SYNC_RECONCILE', v: PROTOCOL_VERSION }
             if (snap.hashes.devices !== ph.devices) {
                 reconcileReq.devices = snap.devices.map(serializeDeviceForSync)
@@ -2599,7 +2624,7 @@ export class SyncManager {
                 if (pushPatch.books || pushPatch.positions || pushPatch.bookmarks || pushPatch.deviceSettings) {
                     await this.node.send_rpc(peerId, relayHint, JSON.stringify(pushPatch), null)
                     if (pushPatch.books?.length) {
-                        await this._recordFullAckDeliveredToPeer(peerId, pushPatch.books.map(b => b.contentHash))
+                        await this._recordFullAckDeliveredToPeer(peerId, pushPatch.books)
                     }
                 }
             }
@@ -2625,8 +2650,11 @@ export class SyncManager {
     // Universal Incoming Patch Merger (All 7 Entities)
     // -------------------------------------------------------------------------
 
-    async _applyIncomingPatch(peerId, patch, { deferPurge = false } = {}) {
-        if (!patch) return
+    async _applyIncomingPatch(peerId, patch, { deferPurge = false, onPersisted = null } = {}) {
+        if (!patch) {
+            if (onPersisted) await onPersisted()
+            return
+        }
         const postActions = await this._withPatchLock(async () => {
             let libraryChanged = false
             let devicesChanged = false
@@ -2736,9 +2764,11 @@ export class SyncManager {
                 }
             }
 
-            // 3. Positions
+            // 3. Positions (ignore orphans for purged/non-existent books)
             for (const remotePos of Array.isArray(patch.positions) ? patch.positions : []) {
                 if (!remotePos?.contentHash || !remotePos?.deviceId) continue
+                const book = await getBookByContentHash(remotePos.contentHash)
+                if (!book) continue
                 const localPos = await getPosition(remotePos.contentHash, remotePos.deviceId)
                 const { record, changed } = mergePositionRecord(localPos, remotePos)
                 if (changed && record) {
@@ -2780,9 +2810,11 @@ export class SyncManager {
                 }
             }
 
-            // 4. Bookmarks
+            // 4. Bookmarks (ignore orphans for purged/non-existent books)
             for (const remoteBm of Array.isArray(patch.bookmarks) ? patch.bookmarks : []) {
                 if (!remoteBm?.contentHash || !remoteBm?.cfi) continue
+                const book = await getBookByContentHash(remoteBm.contentHash)
+                if (!book) continue
                 const localBm = await getBookmark(remoteBm.contentHash, remoteBm.cfi)
                 const { record, changed } = mergeBookmarkRecord(localBm, remoteBm)
                 if (changed && record) {
@@ -2857,6 +2889,8 @@ export class SyncManager {
                 newlyAddedPeers,
             }
         })
+
+        if (onPersisted) await onPersisted()
 
         const {
             libraryChanged,
@@ -3390,17 +3424,49 @@ export class SyncManager {
         return activeDeviceIds
     }
 
-    async _recordFullAckDeliveredToPeer(peerId, contentHashes) {
-        if (!peerId || !contentHashes?.length) return
+    _isWireBookPurgeReady(wireBook, activeDeviceIds) {
+        const ds = normalizeDeleteState(wireBook?.deleteState)
+        if (!ds) return false
+        return canPurgeDeletedBook({ deleteState: ds, hiddenLocally: true, hasFile: false }, activeDeviceIds)
+    }
+
+    async _recordFullAckDeliveredToPeer(peerId, sentWireBooks) {
+        if (!peerId || !sentWireBooks?.length) return
         const activeDeviceIds = await this._getActiveDeviceIds()
-        for (const ch of contentHashes) {
-            const book = await getBookByContentHash(ch)
+        for (const wb of sentWireBooks) {
+            if (!wb?.contentHash || !this._isWireBookPurgeReady(wb, activeDeviceIds)) continue
+            const sentKey = deleteProposalKey(normalizeDeleteState(wb.deleteState))
+            const book = await getBookByContentHash(wb.contentHash)
             if (!book || !canPurgeDeletedBook(book, activeDeviceIds)) continue
-            const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
-            if (!delivered.has(peerId)) {
+            if (deleteProposalKey(normalizeDeleteState(book.deleteState)) !== sentKey) continue
+            await updateBookProgress(book.id, existing => {
+                if (!canPurgeDeletedBook(existing, activeDeviceIds)) return null
+                if (deleteProposalKey(normalizeDeleteState(existing.deleteState)) !== sentKey) return null
+                const delivered = new Set(Array.isArray(existing.fullAckDeliveredTo) ? existing.fullAckDeliveredTo : [])
+                if (delivered.has(peerId)) return null
                 delivered.add(peerId)
-                await updateBookProgress(book.id, { fullAckDeliveredTo: [...delivered] })
-            }
+                return { fullAckDeliveredTo: [...delivered] }
+            })
+        }
+    }
+
+    async _recordPeerConvergedBooks(peerId, contentHashes = null) {
+        if (!peerId) return
+        const activeDeviceIds = await this._getActiveDeviceIds()
+        const books = contentHashes
+            ? (await Promise.all(contentHashes.map(ch => getBookByContentHash(ch)))).filter(Boolean)
+            : await getAllBookRecords()
+        for (const book of books) {
+            if (!book || !canPurgeDeletedBook(book, activeDeviceIds)) continue
+            const expectedKey = deleteProposalKey(normalizeDeleteState(book.deleteState))
+            await updateBookProgress(book.id, existing => {
+                if (!canPurgeDeletedBook(existing, activeDeviceIds)) return null
+                if (deleteProposalKey(normalizeDeleteState(existing.deleteState)) !== expectedKey) return null
+                const delivered = new Set(Array.isArray(existing.fullAckDeliveredTo) ? existing.fullAckDeliveredTo : [])
+                if (delivered.has(peerId)) return null
+                delivered.add(peerId)
+                return { fullAckDeliveredTo: [...delivered] }
+            })
         }
     }
 
@@ -3415,7 +3481,12 @@ export class SyncManager {
         const activeGateways = activeDevices
             .filter(d => d.isGateway && d.deviceId !== this.endpointId)
             .map(d => d.deviceId)
-        const requiredDeliveryPeers = activeGateways.length > 0 ? activeGateways : otherActivePeers
+        const connectedGwId = this._activeTransport === 'gateway'
+            ? (this.node?.gateway_endpoint_id?.() || '')
+            : ''
+        const requiredDeliveryPeers = connectedGwId && activeGateways.includes(connectedGwId)
+            ? [connectedGwId]
+            : (activeGateways.length > 0 ? activeGateways : otherActivePeers)
 
         const books = await getAllBookRecords()
         const booksToPush = []
@@ -3447,26 +3518,19 @@ export class SyncManager {
         }
 
         if (booksToPush.length > 0 && this.node) {
+            const serialized = booksToPush.map(serializeBookMetaForSync)
             const deliveredPeers = await this._pushPatchToOnlinePeers(
-                { books: booksToPush.map(serializeBookMetaForSync) },
+                { books: serialized },
                 null,
                 { includePeerId: sourcePeerId },
             ).catch(() => [])
             if (deliveredPeers.length > 0) {
+                for (const pid of deliveredPeers) {
+                    await this._recordFullAckDeliveredToPeer(pid, serialized)
+                }
                 for (const book of booksToPush) {
-                    if (!canPurgeDeletedBook(book, activeDeviceIds)) continue
-                    const delivered = new Set(Array.isArray(book.fullAckDeliveredTo) ? book.fullAckDeliveredTo : [])
-                    let changed = false
-                    for (const pid of deliveredPeers) {
-                        if (!delivered.has(pid)) {
-                            delivered.add(pid)
-                            changed = true
-                        }
-                    }
-                    if (changed) {
-                        const saved = await updateBookProgress(book.id, { fullAckDeliveredTo: [...delivered] })
-                        if (saved) updatedBooks.set(book.id, saved)
-                    }
+                    const fresh = await getBook(book.id)
+                    if (fresh) updatedBooks.set(book.id, fresh)
                 }
             }
         }
