@@ -2575,7 +2575,7 @@ export class SyncManager {
                             if (absTotal > 0) cur.total = absTotal
                             this._emitTransfers(false)
                         }
-                        onProgress?.(absReceived, absTotal, transport)
+                        onProgress?.(absReceived, absTotal, transport, peer.name || 'Peer')
                     }
                     let resp = await this._downloadBookViaWebRTC(peer, contentHash, reqOffset, makeProgress('WebRTC'))
                     if (!resp) {

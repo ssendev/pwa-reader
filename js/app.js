@@ -4761,14 +4761,15 @@ class FoliatePWA {
 
         try {
             const bookId = await this.sync.downloadBookFromPeer(book.contentHash, {
-                onProgress: (received, total, transport) => {
+                onProgress: (received, total, transport, peerName) => {
                     if (this.downloadBookTarget?.contentHash !== book.contentHash) return
                     const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
                     progFill.style.width = `${pct}%`
+                    const from = peerName ? ` from ${peerName}` : ''
                     const via = transport ? ` via ${transport}` : ''
                     progText.textContent = total > 0
-                        ? `Downloading${via}… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`
-                        : `Downloading${via}… ${formatBytes(received)}`
+                        ? `Downloading${from}${via}… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`
+                        : `Downloading${from}${via}… ${formatBytes(received)}`
                 },
             })
             this.isDownloadingBook = false
