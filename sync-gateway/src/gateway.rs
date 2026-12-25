@@ -75,6 +75,7 @@ pub struct Gateway {
     custom_relay_url: Option<String>,
     custom_relay: Option<RelayUrl>,
     stun_servers_override: Option<String>,
+    local_gateway_url: Option<String>,
 }
 
 impl Gateway {
@@ -82,6 +83,7 @@ impl Gateway {
         store: Store,
         custom_relay_url: Option<String>,
         stun_servers_override: Option<String>,
+        local_gateway_url: Option<String>,
     ) -> Result<Arc<Self>> {
         let secret_key = store.load_or_create_secret_key()?;
 
@@ -121,6 +123,9 @@ impl Gateway {
             custom_relay_url,
             custom_relay,
             stun_servers_override: stun_servers_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            local_gateway_url: local_gateway_url
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         });
@@ -247,6 +252,24 @@ impl Gateway {
 
         let self_dev = self.ensure_self_device_record().await;
         let relay = self.relay_url();
+        let (gw_url, gw_shared) = if let Some(ref local_gw) = self.local_gateway_url {
+            (local_gw.clone(), false)
+        } else {
+            let shared = self
+                .store
+                .lock()
+                .await
+                .state()
+                .group_config
+                .as_ref()
+                .map(|gc| gc.gateway_url.trim().to_string())
+                .unwrap_or_default();
+            if shared.is_empty() {
+                (String::new(), false)
+            } else {
+                (shared, true)
+            }
+        };
         let code = encode_pairing_code(
             &self.endpoint_id,
             &relay,
@@ -254,6 +277,8 @@ impl Gateway {
             &self_dev.name,
             true,
             self.custom_relay.is_some(),
+            &gw_url,
+            gw_shared,
         );
 
         *self.active_pairing.lock().await = Some(PairingSession { secret, expires_at });

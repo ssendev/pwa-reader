@@ -648,9 +648,9 @@ pub fn can_purge_deleted_book(book: &BookRecord, active_device_ids: &[String]) -
     if active_device_ids.is_empty() {
         return false;
     }
-    active_device_ids.iter().all(|id| {
-        id == &ds.proposed_by || ds.acked_by.iter().any(|a| a == id)
-    })
+    active_device_ids
+        .iter()
+        .all(|id| id == &ds.proposed_by || ds.acked_by.iter().any(|a| a == id))
 }
 
 // -----------------------------------------------------------------------------
@@ -688,8 +688,7 @@ pub fn merge_position_record(
     local: Option<&PositionRecord>,
     remote: &PositionRecord,
 ) -> (PositionRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (remote.clone(), true)
     } else {
@@ -739,8 +738,7 @@ pub fn merge_bookmark_record(
     local: Option<&BookmarkRecord>,
     remote: &BookmarkRecord,
 ) -> (BookmarkRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (remote.clone(), true)
     } else {
@@ -810,8 +808,7 @@ pub fn merge_theme_record(
     local: Option<&ThemeRecord>,
     remote: &ThemeRecord,
 ) -> (ThemeRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (remote.clone(), true)
     } else {
@@ -850,12 +847,8 @@ pub struct FontRecord {
     pub deleted: bool,
 }
 
-pub fn merge_font_record(
-    local: Option<&FontRecord>,
-    remote: &FontRecord,
-) -> (FontRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+pub fn merge_font_record(local: Option<&FontRecord>, remote: &FontRecord) -> (FontRecord, bool) {
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (remote.clone(), true)
     } else {
@@ -890,8 +883,7 @@ pub fn merge_device_settings_record(
     local: Option<&DeviceSettingsRecord>,
     remote: &DeviceSettingsRecord,
 ) -> (DeviceSettingsRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (remote.clone(), true)
     } else {
@@ -922,8 +914,7 @@ pub fn merge_group_config(
     local: Option<&GroupConfigRecord>,
     remote: &GroupConfigRecord,
 ) -> (GroupConfigRecord, bool) {
-    if local.is_none()
-        || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
+    if local.is_none() || hlc_compare(Some(&remote.hlc), local.map(|l| &l.hlc)) == Ordering::Greater
     {
         (
             GroupConfigRecord {
@@ -1115,7 +1106,9 @@ pub struct PairingTicket {
     pub device_name: String,
     pub device_color: String,
     pub is_gateway: bool,
+    #[allow(dead_code)]
     pub gateway_url: String,
+    #[allow(dead_code)]
     pub gateway_shared: bool,
 }
 
@@ -1186,7 +1179,17 @@ pub fn encode_pairing_code(
     device_name: &str,
     is_gateway: bool,
     custom_relay: bool,
+    gateway_url: &str,
+    gateway_shared: bool,
 ) -> String {
+    let gw_trimmed = gateway_url.trim();
+    let (gw, gwl) = if gw_trimmed.is_empty() {
+        (String::new(), String::new())
+    } else if gateway_shared {
+        (gw_trimmed.to_string(), String::new())
+    } else {
+        (String::new(), gw_trimmed.to_string())
+    };
     let payload = PairingPayload {
         v: PROTOCOL_VERSION,
         id: endpoint_id.to_string(),
@@ -1196,8 +1199,8 @@ pub fn encode_pairing_code(
         c: String::new(),
         g: is_gateway,
         cr: custom_relay,
-        gw: String::new(),
-        gwl: String::new(),
+        gw,
+        gwl,
     };
     let json = serde_json::to_vec(&payload).expect("PairingPayload serialization");
     format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
@@ -1275,10 +1278,14 @@ mod tests {
             "Gateway",
             true,
             true,
+            "wss://gw.example/ws",
+            true,
         );
         assert!(code.starts_with(PAIRING_PREFIX));
         let parsed = parse_pairing_code(&code).unwrap();
         assert_eq!(parsed.endpoint_id, "abc");
         assert!(parsed.is_gateway);
+        assert_eq!(parsed.gateway_url, "wss://gw.example/ws");
+        assert!(parsed.gateway_shared);
     }
 }

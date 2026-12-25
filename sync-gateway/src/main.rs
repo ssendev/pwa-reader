@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long, global = true)]
     ws_addr: Option<String>,
 
+    /// Optional public WebSocket URL for this gateway (e.g. wss://gw.example.com/ws), embedded in pairing codes as local override (`gwl`)
+    #[arg(long, global = true)]
+    gateway_url: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -155,7 +159,7 @@ async fn main() -> Result<()> {
             }
 
             let data_dir_display = store.data_dir().display().to_string();
-            let gw = Gateway::start(store, cli.relay_url, cli.stun_servers).await?;
+            let gw = Gateway::start(store, cli.relay_url, cli.stun_servers, cli.gateway_url).await?;
 
             info!("Gateway started (sync protocol v{})", crate::model::PROTOCOL_VERSION);
             info!("  Data dir:    {data_dir_display}");
