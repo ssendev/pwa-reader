@@ -4294,7 +4294,7 @@ class FoliatePWA {
 
             const gwOnlyMode = this.sync.syncMode === 'off' && this.sync.gwSyncMode !== 'off'
             let syncBtn = null
-            if (!gwOnlyMode || peer.isGateway) {
+            if (!gwOnlyMode) {
                 syncBtn = document.createElement('button')
                 syncBtn.className = 'btn-small btn-secondary'
                 syncBtn.textContent = 'Sync'

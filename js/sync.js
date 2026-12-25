@@ -544,10 +544,12 @@ export class SyncManager {
 
     async setSyncMode(mode) {
         const normalized = (mode === 'manual' || mode === 'wifi' || mode === 'on') ? mode : 'off'
+        const nextGwMode = normalized !== 'off' ? 'off' : this.gwSyncMode
         this.settings = {
             ...this.settings,
             syncMode: normalized,
-            enabled: normalized !== 'off' || this.gwSyncMode !== 'off',
+            gwSyncMode: nextGwMode,
+            enabled: normalized !== 'off' || nextGwMode !== 'off',
         }
         await saveSyncSettings(this.settings)
         await this._applyNetworkPolicy()
@@ -555,10 +557,12 @@ export class SyncManager {
 
     async setGwSyncMode(mode) {
         const normalized = (mode === 'manual' || mode === 'wifi' || mode === 'on') ? mode : 'off'
+        const nextP2pMode = normalized !== 'off' ? 'off' : this.syncMode
         this.settings = {
             ...this.settings,
+            syncMode: nextP2pMode,
             gwSyncMode: normalized,
-            enabled: this.syncMode !== 'off' || normalized !== 'off',
+            enabled: nextP2pMode !== 'off' || normalized !== 'off',
         }
         await saveSyncSettings(this.settings)
         await this._applyNetworkPolicy()
