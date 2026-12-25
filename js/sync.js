@@ -400,6 +400,7 @@ export class SyncManager {
 
     canSyncNow() {
         if (this.syncMode === 'off') return false
+        if (this.syncMode === 'manual') return Boolean(this._manualSyncRunning)
         if (this.syncMode === 'wifi' && isOnMobileData()) return false
         return true
     }
@@ -416,6 +417,13 @@ export class SyncManager {
             else this._setStatus('disabled')
             return
         }
+        if (this.syncMode === 'manual') {
+            if (!this._manualSyncRunning) {
+                if (this.node) await this.stop()
+                this._setStatus('manual')
+            }
+            return
+        }
         if (!this.canSyncNow()) {
             if (this.node) await this.stop()
             this._setStatus('paused-mobile')
@@ -425,6 +433,21 @@ export class SyncManager {
             await this.start()
         } else {
             this.broadcastAvailableFiles().catch(() => {})
+        }
+    }
+
+    async runManualSync() {
+        if (this._manualSyncRunning) return
+        this._manualSyncRunning = true
+        try {
+            await this.start()
+            await this.syncAllPeers()
+        } finally {
+            this._manualSyncRunning = false
+            if (this.syncMode === 'manual' && !this.activePairing && this.activeDownloads === 0 && this.activeUploads === 0) {
+                await this.stop()
+                this._setStatus('manual')
+            }
         }
     }
 
@@ -469,7 +492,7 @@ export class SyncManager {
     }
 
     async setSyncMode(mode) {
-        const normalized = (mode === 'wifi' || mode === 'on') ? mode : 'off'
+        const normalized = (mode === 'manual' || mode === 'wifi' || mode === 'on') ? mode : 'off'
         this.settings = { ...this.settings, syncMode: normalized, enabled: normalized !== 'off' }
         await saveSyncSettings(this.settings)
         await this._applyNetworkPolicy()

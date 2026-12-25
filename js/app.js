@@ -851,7 +851,46 @@ class FoliatePWA {
         $('#add-book-btn').addEventListener('click', onAddClick)
         $('#empty-add-btn').addEventListener('click', onAddClick)
 
-        $('#library-sync-btn').addEventListener('click', () => this.openSyncDialog())
+        const syncBtn = $('#library-sync-btn')
+        let syncLongPressTimer = null
+        let syncLongPressFired = false
+        syncBtn.addEventListener('pointerdown', e => {
+            if (this.sync?.syncMode !== 'manual' || e.button === 2) return
+            syncLongPressFired = false
+            clearTimeout(syncLongPressTimer)
+            syncLongPressTimer = setTimeout(() => {
+                syncLongPressFired = true
+                this.openSyncDialog()
+            }, 500)
+        })
+        const cancelSyncLongPress = () => clearTimeout(syncLongPressTimer)
+        syncBtn.addEventListener('pointerup', cancelSyncLongPress)
+        syncBtn.addEventListener('pointercancel', cancelSyncLongPress)
+        syncBtn.addEventListener('pointerleave', cancelSyncLongPress)
+        syncBtn.addEventListener('contextmenu', e => {
+            if (this.sync?.syncMode !== 'manual') return
+            e.preventDefault()
+            clearTimeout(syncLongPressTimer)
+            this.openSyncDialog()
+        })
+        syncBtn.addEventListener('click', async () => {
+            if (syncLongPressFired) {
+                syncLongPressFired = false
+                return
+            }
+            if (this.sync?.syncMode === 'manual') {
+                this.showToast('Syncing…')
+                try {
+                    await this.sync.runManualSync()
+                    this.showToast('Sync complete')
+                } catch (err) {
+                    console.error('Manual sync failed:', err)
+                    this.showToast(`Sync failed: ${err?.message || err}`)
+                }
+                return
+            }
+            this.openSyncDialog()
+        })
         $('#reader-sync-btn').addEventListener('click', () => this.openDrawer('positions'))
         $('#open-sync-btn').addEventListener('click', () => {
             this.closeModals()
@@ -4017,6 +4056,7 @@ class FoliatePWA {
         const badge = $('#sync-status-badge')
         badge.className = 'sync-badge'
         if (!st.enabled) badge.textContent = 'Off'
+        else if (st.status === 'manual') badge.textContent = 'Manual'
         else if (st.status === 'paused-mobile') badge.textContent = 'Paused (Mobile)'
         else if (st.syncing) { badge.textContent = 'Syncing…'; badge.classList.add('online') }
         else if (st.status === 'online') { badge.textContent = 'Online'; badge.classList.add('online') }
