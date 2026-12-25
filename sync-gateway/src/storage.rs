@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
 use iroh::SecretKey;
 use rand::RngCore;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,7 +49,178 @@ pub struct GatewayState {
 
 pub struct Store {
     data_dir: PathBuf,
+    conn: Connection,
     state: GatewayState,
+    saved_rows: HashMap<&'static str, HashMap<String, String>>,
+}
+
+fn init_sqlite_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS books (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS positions (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS themes (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS fonts (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS device_settings (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS peer_cache (
+            peer_id TEXT PRIMARY KEY,
+            available_files TEXT NOT NULL,
+            local_files_hash TEXT NOT NULL,
+            last_remote_seq INTEGER
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+fn load_map_table<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    table: &str,
+) -> Result<HashMap<String, T>> {
+    let mut stmt = conn.prepare(&format!("SELECT id, data FROM {table}"))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (k, raw) = row?;
+        if let Ok(v) = serde_json::from_str::<T>(&raw) {
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+fn load_state_from_sqlite(conn: &Connection) -> Result<Option<GatewayState>> {
+    let has_meta: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))?;
+    if has_meta == 0 {
+        return Ok(None);
+    }
+
+    let mut state = GatewayState {
+        schema_version: STATE_SCHEMA_VERSION,
+        ..Default::default()
+    };
+
+    let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (k, v) = row?;
+        match k.as_str() {
+            "schema_version" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    state.schema_version = n;
+                }
+            }
+            "device_name" => state.device_name = v,
+            "group_config" => {
+                state.group_config = serde_json::from_str(&v).ok();
+            }
+            _ => {}
+        }
+    }
+
+    state.devices = load_map_table(conn, "devices")?;
+    state.books = load_map_table(conn, "books")?;
+    state.positions = load_map_table(conn, "positions")?;
+    state.bookmarks = load_map_table(conn, "bookmarks")?;
+    state.themes = load_map_table(conn, "themes")?;
+    state.fonts = load_map_table(conn, "fonts")?;
+    state.device_settings = load_map_table(conn, "device_settings")?;
+
+    let mut pc_stmt = conn.prepare(
+        "SELECT peer_id, available_files, local_files_hash, last_remote_seq FROM peer_cache",
+    )?;
+    let pc_rows = pc_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    for row in pc_rows {
+        let (pid, files_json, hash, seq_opt) = row?;
+        if let Ok(set) = serde_json::from_str::<HashSet<String>>(&files_json) {
+            state.peer_available_files.insert(pid.clone(), set);
+        }
+        state.peer_local_files_hash.insert(pid.clone(), hash);
+        if let Some(seq) = seq_opt {
+            if seq >= 0 {
+                state.peer_last_remote_seq.insert(pid, seq as u64);
+            }
+        }
+    }
+
+    Ok(Some(state))
+}
+
+fn save_map_table_diff<T: Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    table: &'static str,
+    map: &HashMap<String, T>,
+    saved_rows: &mut HashMap<&'static str, HashMap<String, String>>,
+) -> Result<()> {
+    let prev = saved_rows.entry(table).or_default();
+    let mut to_upsert: Vec<(&String, String)> = Vec::new();
+    for (k, v) in map {
+        let json = serde_json::to_string(v)?;
+        if prev.get(k).map(|s| s.as_str()) != Some(json.as_str()) {
+            to_upsert.push((k, json));
+        }
+    }
+    let to_delete: Vec<String> = prev
+        .keys()
+        .filter(|k| !map.contains_key(*k))
+        .cloned()
+        .collect();
+
+    if !to_upsert.is_empty() {
+        let mut stmt = tx.prepare(&format!(
+            "INSERT OR REPLACE INTO {table} (id, data) VALUES (?1, ?2)"
+        ))?;
+        for (k, json) in to_upsert {
+            stmt.execute(params![k, json])?;
+            prev.insert(k.clone(), json);
+        }
+    }
+    if !to_delete.is_empty() {
+        let mut stmt = tx.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
+        for k in to_delete {
+            stmt.execute(params![k])?;
+            prev.remove(&k);
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -73,8 +245,16 @@ impl Store {
         std::fs::create_dir_all(data_dir.join("covers"))?;
         std::fs::create_dir_all(data_dir.join("fonts"))?;
 
+        let db_path = data_dir.join("state.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("Failed to open SQLite DB {}", db_path.display()))?;
+        init_sqlite_schema(&conn)?;
+
         let state_path = data_dir.join("state.json");
-        let mut state: GatewayState = if state_path.exists() {
+        let mut migrated_from_json = false;
+        let mut state: GatewayState = if let Some(loaded) = load_state_from_sqlite(&conn)? {
+            loaded
+        } else if state_path.exists() {
             let raw = std::fs::read_to_string(&state_path)
                 .with_context(|| format!("Failed to read {}", state_path.display()))?;
             let val: Value = serde_json::from_str(&raw)
@@ -83,6 +263,7 @@ impl Store {
                 .get("schemaVersion")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u32;
+            migrated_from_json = true;
             if ver < STATE_SCHEMA_VERSION {
                 migrate_v1_state(&val)
             } else {
@@ -123,8 +304,17 @@ impl Store {
             }
         }
 
-        let store = Self { data_dir, state };
+        let mut store = Self {
+            data_dir,
+            conn,
+            state,
+            saved_rows: HashMap::new(),
+        };
         store.save_state()?;
+        if migrated_from_json {
+            let bak = store.data_dir.join("state.json.bak");
+            let _ = std::fs::rename(&state_path, &bak);
+        }
         Ok(store)
     }
 
@@ -156,12 +346,87 @@ impl Store {
         Ok(key)
     }
 
-    pub fn save_state(&self) -> Result<()> {
-        let state_path = self.data_dir.join("state.json");
-        let tmp_path = self.data_dir.join("state.json.tmp");
-        let json = serde_json::to_vec_pretty(&self.state)?;
-        std::fs::write(&tmp_path, json)?;
-        std::fs::rename(&tmp_path, &state_path)?;
+    pub fn save_state(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let meta_prev = self.saved_rows.entry("meta").or_default();
+        let mut upsert_meta = |k: &str, v: String| -> Result<()> {
+            if meta_prev.get(k).map(|s| s.as_str()) != Some(v.as_str()) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![k, v],
+                )?;
+                meta_prev.insert(k.to_string(), v);
+            }
+            Ok(())
+        };
+        upsert_meta("schema_version", self.state.schema_version.to_string())?;
+        upsert_meta("device_name", self.state.device_name.clone())?;
+        if let Some(ref gc) = self.state.group_config {
+            upsert_meta("group_config", serde_json::to_string(gc)?)?;
+        } else if meta_prev.remove("group_config").is_some() {
+            tx.execute("DELETE FROM meta WHERE key = 'group_config'", [])?;
+        }
+
+        save_map_table_diff(&tx, "devices", &self.state.devices, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "books", &self.state.books, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "positions", &self.state.positions, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "bookmarks", &self.state.bookmarks, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "themes", &self.state.themes, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "fonts", &self.state.fonts, &mut self.saved_rows)?;
+        save_map_table_diff(&tx, "device_settings", &self.state.device_settings, &mut self.saved_rows)?;
+
+        {
+            let pc_prev = self.saved_rows.entry("peer_cache").or_default();
+            let mut all_pids: HashSet<&String> = HashSet::new();
+            all_pids.extend(self.state.peer_available_files.keys());
+            all_pids.extend(self.state.peer_local_files_hash.keys());
+            all_pids.extend(self.state.peer_last_remote_seq.keys());
+
+            let mut to_upsert: Vec<(&String, String, String, Option<i64>, String)> = Vec::new();
+            for pid in &all_pids {
+                let files_json = self
+                    .state
+                    .peer_available_files
+                    .get(*pid)
+                    .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "[]".to_string()))
+                    .unwrap_or_else(|| "[]".to_string());
+                let hash = self
+                    .state
+                    .peer_local_files_hash
+                    .get(*pid)
+                    .cloned()
+                    .unwrap_or_default();
+                let seq = self.state.peer_last_remote_seq.get(*pid).map(|&s| s as i64);
+                let sig = format!("{hash}|{seq:?}|{files_json}");
+                if pc_prev.get(*pid).map(|s| s.as_str()) != Some(sig.as_str()) {
+                    to_upsert.push((*pid, files_json, hash, seq, sig));
+                }
+            }
+            let to_delete: Vec<String> = pc_prev
+                .keys()
+                .filter(|k| !all_pids.contains(*k))
+                .cloned()
+                .collect();
+
+            if !to_upsert.is_empty() {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO peer_cache (peer_id, available_files, local_files_hash, last_remote_seq) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (pid, files_json, hash, seq, sig) in to_upsert {
+                    stmt.execute(params![pid, files_json, hash, seq])?;
+                    pc_prev.insert(pid.clone(), sig);
+                }
+            }
+            if !to_delete.is_empty() {
+                let mut stmt = tx.prepare("DELETE FROM peer_cache WHERE peer_id = ?1")?;
+                for pid in to_delete {
+                    stmt.execute(params![pid])?;
+                    pc_prev.remove(&pid);
+                }
+            }
+        }
+
+        tx.commit()?;
         Ok(())
     }
 

@@ -24,3 +24,4 @@ bytes = "1"
 webrtc = "0.12"
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
