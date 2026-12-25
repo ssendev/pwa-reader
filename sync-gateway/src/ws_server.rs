@@ -1,9 +1,14 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
+use iroh::{EndpointId, Signature};
+use rand::RngCore;
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -22,6 +27,8 @@ pub const FRAME_RPC_RESP: u8 = 2;
 pub const FRAME_RPC_RESP_START: u8 = 3;
 pub const FRAME_RPC_RESP_CHUNK: u8 = 4;
 pub const FRAME_RPC_RESP_END: u8 = 5;
+pub const FRAME_GW_AUTH: u8 = 6;
+pub const FRAME_GW_AUTH_OK: u8 = 7;
 
 const WS_CHUNK_SIZE: usize = 256 * 1024;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -219,13 +226,19 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
     .await?;
 
     let device_id = device_id_opt.ok_or_else(|| anyhow!("Missing deviceId"))?;
+    let peer_pubkey = EndpointId::from_str(&device_id)
+        .map_err(|_| anyhow!("Invalid Ed25519 deviceId"))?;
+
     let (mut ws_sink, mut ws_recv) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
 
-    // Send GW_HELLO immediately so the client knows our endpointId
+    // Generate 32-byte random challenge and send GW_HELLO
+    let mut challenge = [0u8; 32];
+    rand::rng().fill_bytes(&mut challenge);
     let hello_json = json!({
         "endpointId": gw.endpoint_id(),
         "name": gw.device_name().await,
+        "challenge": BASE64.encode(challenge),
     })
     .to_string();
     let mut hello_frame = Vec::with_capacity(1 + hello_json.len());
@@ -233,9 +246,32 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
     hello_frame.extend_from_slice(hello_json.as_bytes());
     ws_sink.send(Message::Binary(hello_frame.into())).await?;
 
+    // Wait for Ed25519 signature over the challenge before registering peer
+    let auth_msg = tokio::time::timeout(std::time::Duration::from_secs(10), ws_recv.next())
+        .await
+        .map_err(|_| anyhow!("WS auth timed out"))?
+        .ok_or_else(|| anyhow!("WS closed before auth"))??;
+    let auth_data = match auth_msg {
+        Message::Binary(b) => b,
+        _ => bail!("Expected binary auth frame"),
+    };
+    if auth_data.len() != 65 || auth_data[0] != FRAME_GW_AUTH {
+        bail!("Invalid WS auth frame");
+    }
+    let sig_bytes: [u8; 64] = auth_data[1..65].try_into().unwrap();
+    let sig = Signature::from_bytes(&sig_bytes);
+    peer_pubkey
+        .verify(&challenge, &sig)
+        .map_err(|_| anyhow!("Ed25519 signature verification failed"))?;
+
+    // Auth succeeded
+    ws_sink
+        .send(Message::Binary(vec![FRAME_GW_AUTH_OK].into()))
+        .await?;
+
     let conn = Arc::new(WsPeerConn::new(out_tx.clone()));
     gw.register_ws_peer(&device_id, Arc::clone(&conn)).await;
-    debug!("WS peer connected: {device_id}");
+    debug!("WS peer authenticated: {device_id}");
 
     // Writer task
     let writer_handle = tokio::spawn(async move {

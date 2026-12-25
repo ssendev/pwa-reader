@@ -20,6 +20,50 @@ const FRAME_RPC_RESP = 2
 const FRAME_RPC_RESP_START = 3
 const FRAME_RPC_RESP_CHUNK = 4
 const FRAME_RPC_RESP_END = 5
+const FRAME_GW_AUTH = 6
+const FRAME_GW_AUTH_OK = 7
+
+// PKCS#8 DER prefix for a 32-byte raw Ed25519 private key seed (RFC 8410)
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+    0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+])
+
+function base64UrlToBytes(b64url) {
+    const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4)
+    const bin = atob(b64)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+}
+
+function base64ToBytes(b64) {
+    const bin = atob(b64)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+}
+
+export async function importEd25519Key(secretKeyBytes) {
+    if (!(secretKeyBytes instanceof Uint8Array) || secretKeyBytes.byteLength !== 32) {
+        throw new Error('Ed25519 secret key must be 32 bytes')
+    }
+    const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.byteLength + 32)
+    pkcs8.set(ED25519_PKCS8_PREFIX, 0)
+    pkcs8.set(secretKeyBytes, ED25519_PKCS8_PREFIX.byteLength)
+
+    const privateKey = await crypto.subtle.importKey(
+        'pkcs8',
+        pkcs8,
+        { name: 'Ed25519' },
+        true,
+        ['sign'],
+    )
+    const jwk = await crypto.subtle.exportKey('jwk', privateKey)
+    const pubBytes = base64UrlToBytes(jwk.x)
+    const endpointId = Array.from(pubBytes, b => b.toString(16).padStart(2, '0')).join('')
+    return { privateKey, endpointId }
+}
 
 const WS_CHUNK_SIZE = 256 * 1024
 const RPC_TIMEOUT_MS = 120_000
@@ -64,11 +108,13 @@ function encodeSingleFrame(kind, reqId, headerJson, bodyBytes) {
 }
 
 export class GatewayNode {
-    constructor(deviceId, gatewayUrl) {
+    constructor(deviceId, privateKey, gatewayUrl) {
         this._deviceId = deviceId
+        this._privateKey = privateKey
         this._gatewayUrl = (gatewayUrl || '').trim()
         this._gwEndpointId = ''
         this._gwName = ''
+        this._authenticated = false
         this._ws = null
         this._closed = false
         this._nextReqId = 1
@@ -91,7 +137,7 @@ export class GatewayNode {
     }
 
     is_connected() {
-        return Boolean(this._ws && this._ws.readyState === WebSocket.OPEN && this._gwEndpointId)
+        return Boolean(this._ws && this._ws.readyState === WebSocket.OPEN && this._authenticated && this._gwEndpointId)
     }
 
     set_on_incoming_stream(cb) {
@@ -141,17 +187,35 @@ export class GatewayNode {
                 const kind = data[0]
 
                 if (kind === FRAME_GW_HELLO) {
-                    try {
-                        const info = JSON.parse(TEXT_DECODER.decode(data.subarray(1)))
-                        this._gwEndpointId = info.endpointId || ''
-                        this._gwName = info.name || 'Gateway'
-                        if (this._gwEndpointId) {
-                            this._onPeerStatus?.(this._gwEndpointId, true)
+                    ;(async () => {
+                        try {
+                            const info = JSON.parse(TEXT_DECODER.decode(data.subarray(1)))
+                            this._gwEndpointId = info.endpointId || ''
+                            this._gwName = info.name || 'Gateway'
+                            if (!info.challenge) {
+                                throw new Error('Gateway did not send auth challenge')
+                            }
+                            const challengeBytes = base64ToBytes(info.challenge)
+                            const sigBuf = await crypto.subtle.sign('Ed25519', this._privateKey, challengeBytes)
+                            const sig = new Uint8Array(sigBuf)
+                            const authFrame = new Uint8Array(1 + sig.byteLength)
+                            authFrame[0] = FRAME_GW_AUTH
+                            authFrame.set(sig, 1)
+                            ws.send(authFrame)
+                        } catch (err) {
+                            try { ws.close() } catch { /* ignore */ }
+                            done(false, err)
                         }
-                        done(true, this._gatewayUrl)
-                    } catch (err) {
-                        done(false, err)
+                    })()
+                    return
+                }
+
+                if (kind === FRAME_GW_AUTH_OK) {
+                    this._authenticated = true
+                    if (this._gwEndpointId) {
+                        this._onPeerStatus?.(this._gwEndpointId, true)
                     }
+                    done(true, this._gatewayUrl)
                     return
                 }
 
@@ -164,9 +228,11 @@ export class GatewayNode {
 
             ws.onclose = () => {
                 const prevGwId = this._gwEndpointId
+                const wasAuthed = this._authenticated
+                this._authenticated = false
                 if (this._ws === ws) this._ws = null
                 this._failAllPending(new Error('Gateway WebSocket closed'))
-                if (prevGwId) {
+                if (wasAuthed && prevGwId) {
                     this._onPeerStatus?.(prevGwId, false)
                 }
                 done(false, new Error('Gateway WebSocket closed before handshake'))

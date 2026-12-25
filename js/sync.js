@@ -73,7 +73,7 @@ import {
     serializeGroupConfigForSync,
     computeStateHashes,
 } from './sync-model.js'
-import { GatewayNode } from './gw-transport.js'
+import { GatewayNode, importEd25519Key } from './gw-transport.js'
 
 const PAIRING_PREFIX = 'reader-pair:v2:'
 const PAIRING_TTL_MS = 5 * 60 * 1000
@@ -839,19 +839,21 @@ export class SyncManager {
                 if (!this.gatewayUrl) {
                     throw new Error('Gateway address is not configured')
                 }
-                if (!this.endpointId) {
-                    if (this.settings.endpointId) {
-                        this.endpointId = this.settings.endpointId
-                    } else {
-                        const bytes = new Uint8Array(32)
-                        crypto.getRandomValues(bytes)
-                        this.endpointId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-                        this.settings = { ...this.settings, endpointId: this.endpointId }
-                        await saveSyncSettings(this.settings)
-                    }
+                if (!Array.isArray(this.settings.secretKey) || this.settings.secretKey.length !== 32) {
+                    const bytes = new Uint8Array(32)
+                    crypto.getRandomValues(bytes)
+                    this.settings = { ...this.settings, secretKey: Array.from(bytes) }
+                    await saveSyncSettings(this.settings)
+                }
+                const secretBytes = new Uint8Array(this.settings.secretKey)
+                const { privateKey, endpointId } = await importEd25519Key(secretBytes)
+                this.endpointId = endpointId
+                if (this.settings.endpointId !== this.endpointId) {
+                    this.settings = { ...this.settings, endpointId: this.endpointId }
+                    await saveSyncSettings(this.settings)
                 }
 
-                const node = new GatewayNode(this.endpointId, this.gatewayUrl)
+                const node = new GatewayNode(this.endpointId, privateKey, this.gatewayUrl)
                 this.node = node
                 this._activeTransport = 'gateway'
 
