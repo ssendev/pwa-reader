@@ -5,6 +5,7 @@ import {
     saveBook,
     updateBookProgress,
     deleteBook,
+    deleteBookRecordOnly,
     getBookFile,
     saveBookFile,
     deleteBookFile,
@@ -889,6 +890,7 @@ export class SyncManager {
                 this._activeTransport = 'gateway'
 
                 await this._ensureSelfDeviceRecord()
+                await this.ensureLocalBooksIndexed()
 
                 node.set_on_incoming_stream((peerId, headerJson, body, responder) => {
                     this._handleIncomingStream(peerId, headerJson, body, responder).catch(err => {
@@ -900,8 +902,6 @@ export class SyncManager {
                     else this.onlinePeers.delete(peerId)
                     this.callbacks.onStatusChange?.(this.getStatusSnapshot())
                 })
-
-                await this.ensureLocalBooksIndexed()
 
                 const connected = await node.wait_online(10_000)
                 this.relayUrl = ''
@@ -920,6 +920,7 @@ export class SyncManager {
                     }
                 }
 
+                await this._emitPendingDeleteProposals()
                 this._startReconnectLoop()
                 this.syncAllPeers()
             } catch (err) {
@@ -950,6 +951,7 @@ export class SyncManager {
             }
 
             await this._ensureSelfDeviceRecord()
+            await this.ensureLocalBooksIndexed()
 
             node.set_on_incoming_stream((peerId, headerJson, body, responder) => {
                 this._handleIncomingStream(peerId, headerJson, body, responder).catch(err => {
@@ -961,8 +963,6 @@ export class SyncManager {
                 else this.onlinePeers.delete(peerId)
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             })
-
-            await this.ensureLocalBooksIndexed()
 
             // Wait for relay connection (bounded timeout so UI doesn't stall offline)
             const relay = await Promise.race([
@@ -986,6 +986,7 @@ export class SyncManager {
                 }
             }
 
+            await this._emitPendingDeleteProposals()
             this._startReconnectLoop()
             this.syncAllPeers()
         } catch (err) {
@@ -1150,7 +1151,78 @@ export class SyncManager {
                 updatedAny = true
             }
         }
+
+        // Deduplicate any books sharing the same contentHash (e.g. from legacy migration)
+        const refreshed = await getAllBookRecords()
+        const byHash = new Map()
+        for (const b of refreshed) {
+            if (!b.contentHash) continue
+            let list = byHash.get(b.contentHash)
+            if (!list) { list = []; byHash.set(b.contentHash, list) }
+            list.push(b)
+        }
+        for (const [, dups] of byHash) {
+            if (dups.length <= 1) continue
+            dups.sort((a, b) => {
+                const scoreA = (a.hasFile ? 4 : 0) + (a.id === a.contentHash ? 2 : 0) + (!a.hiddenLocally ? 1 : 0)
+                const scoreB = (b.hasFile ? 4 : 0) + (b.id === b.contentHash ? 2 : 0) + (!b.hiddenLocally ? 1 : 0)
+                return scoreB - scoreA
+            })
+            let keeper = dups[0]
+            for (let i = 1; i < dups.length; i++) {
+                const dup = dups[i]
+                const merged = mergeRemoteBookMeta(keeper, serializeBookMetaForSync(dup), {
+                    myDeviceId: this.endpointId,
+                    now,
+                })
+                if (merged.book) keeper = merged.book
+                if (!keeper.hasFile && dup.hasFile) {
+                    const blob = await getBookFile(dup.id)
+                    if (blob) {
+                        await saveBookFile(keeper.id, blob)
+                        keeper.hasFile = true
+                    }
+                }
+                if (!keeper.coverDataUrl && dup.coverDataUrl) {
+                    keeper.coverDataUrl = dup.coverDataUrl
+                    keeper.coverDataHash = dup.coverDataHash ?? dup.coverHash ?? null
+                }
+                await deleteBookFile(dup.id)
+                await deleteBookRecordOnly(dup.id)
+            }
+            await saveBook(keeper)
+            updatedAny = true
+        }
+
         if (updatedAny) this.callbacks.onLibraryChanged?.()
+    }
+
+    async _emitPendingDeleteProposals() {
+        const books = await getAllBookRecords()
+        let foundAny = false
+        for (const b of books) {
+            if (!b?.contentHash || b.hiddenLocally || !isBookGloballyDeleted(b)) continue
+            const ds = normalizeDeleteState(b.deleteState)
+            if (!ds || ds.proposedBy === this.endpointId) continue
+            const key = deleteProposalKey(ds)
+            if (!key || b.dismissedDeleteProposals?.[key] || this._pendingProposals.has(key)) continue
+            const proposer = await getDeviceRecord(ds.proposedBy)
+            this._pendingProposals.set(key, {
+                contentHash: b.contentHash,
+                bookId: b.id,
+                title: b.title,
+                author: b.author,
+                hasFile: Boolean(b.hasFile),
+                deviceId: ds.proposedBy,
+                deviceName: proposer?.name || 'another device',
+                proposedAt: ds.proposedAt,
+                key,
+            })
+            foundAny = true
+        }
+        if (foundAny) {
+            this.callbacks.onDeleteProposals?.(Array.from(this._pendingProposals.values()))
+        }
     }
 
     async prepareNewBookMetadata(file, coverDataUrl) {
@@ -1499,6 +1571,7 @@ export class SyncManager {
             ...this.settings,
             enabled: false,
             syncMode: 'off',
+            gwSyncMode: 'off',
             secretKey: null,
             endpointId: '',
         }
@@ -2710,22 +2783,24 @@ export class SyncManager {
                 ) {
                     continue
                 }
-                const res = mergeRemoteBookMeta(localBook, remoteBook, {
-                    myDeviceId: this.endpointId,
-                    now: Date.now(),
-                })
-                if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
-                    const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
-                    if (!delivered.has(peerId)) {
-                        delivered.add(peerId)
-                        res.book.fullAckDeliveredTo = [...delivered]
-                        res.changed = true
-                    }
-                }
-                if (res.changed && res.book) {
-                    if (localBook) {
-                        // Atomic read-modify-write so concurrent local edits (e.g. hasFile, lastCfi) are preserved
-                        await updateBookProgress(localBook.id, existing => ({
+                let res = null
+                if (localBook) {
+                    // Atomic read-modify-write: re-merge against live `existing` so concurrent local edits are never clobbered
+                    await updateBookProgress(localBook.id, existing => {
+                        res = mergeRemoteBookMeta(existing, remoteBook, {
+                            myDeviceId: this.endpointId,
+                            now: Date.now(),
+                        })
+                        if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
+                            const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
+                            if (!delivered.has(peerId)) {
+                                delivered.add(peerId)
+                                res.book.fullAckDeliveredTo = [...delivered]
+                                res.changed = true
+                            }
+                        }
+                        if (!res.changed || !res.book) return null
+                        return {
                             title: res.book.title,
                             author: res.book.author,
                             fileName: res.book.fileName,
@@ -2736,17 +2811,34 @@ export class SyncManager {
                             completedHlc: res.book.completedHlc,
                             coverHash: res.book.coverHash,
                             coverHlc: res.book.coverHlc,
+                            coverDataHash: res.book.coverDataHash ?? existing.coverDataHash ?? null,
                             deleteState: res.book.deleteState,
                             hiddenLocally: existing.hiddenLocally || res.book.hiddenLocally,
                             fullAckDeliveredTo: res.book.fullAckDeliveredTo ?? existing.fullAckDeliveredTo,
-                        }))
-                    } else {
+                        }
+                    })
+                    if (res?.changed && res?.book) libraryChanged = true
+                } else {
+                    res = mergeRemoteBookMeta(null, remoteBook, {
+                        myDeviceId: this.endpointId,
+                        now: Date.now(),
+                    })
+                    if (res.book && peerId && remoteDs && canPurgeDeletedBook({ ...res.book, deleteState: remoteDs }, activeDeviceIds)) {
+                        const delivered = new Set(Array.isArray(res.book.fullAckDeliveredTo) ? res.book.fullAckDeliveredTo : [])
+                        if (!delivered.has(peerId)) {
+                            delivered.add(peerId)
+                            res.book.fullAckDeliveredTo = [...delivered]
+                            res.changed = true
+                        }
+                    }
+                    if (res.changed && res.book) {
                         await saveBook(res.book)
                         // Reconcile any positions that arrived out-of-order before book metadata
                         touchedPositionBooks.add(res.book.contentHash)
+                        libraryChanged = true
                     }
-                    libraryChanged = true
                 }
+                if (!res) continue
                 if (res.ackAdded && res.book?.contentHash) {
                     ackedBookHashes.push(res.book.contentHash)
                 }
@@ -3001,17 +3093,22 @@ export class SyncManager {
         if (!book) return
         const fetchedHash = header.coverHash || book.coverHash || null
         const fetchedHlc = header.coverHlc || null
-        const patch = {
-            coverDataUrl: dataUrl,
-            coverDataHash: fetchedHash,
-        }
-        if (fetchedHlc && hlcCompare(fetchedHlc, book.coverHlc) > 0) {
-            patch.coverHash = fetchedHash
-            patch.coverHlc = fetchedHlc
-        } else if (!book.coverHash && fetchedHash) {
-            patch.coverHash = fetchedHash
-        }
-        await updateBookProgress(book.id, patch)
+        await updateBookProgress(book.id, existing => {
+            const hlcCmp = fetchedHlc ? hlcCompare(fetchedHlc, existing.coverHlc) : 0
+            // Ignore stale cover response if the cover was explicitly cleared or replaced with a newer HLC
+            if (fetchedHlc && hlcCmp < 0 && existing.coverHash !== fetchedHash) return null
+            const patch = {
+                coverDataUrl: dataUrl,
+                coverDataHash: fetchedHash,
+            }
+            if (fetchedHlc && hlcCmp > 0) {
+                patch.coverHash = fetchedHash
+                patch.coverHlc = fetchedHlc
+            } else if (!existing.coverHash && fetchedHash && (!fetchedHlc || hlcCmp >= 0)) {
+                patch.coverHash = fetchedHash
+            }
+            return patch
+        })
         this.callbacks.onLibraryChanged?.()
     }
 

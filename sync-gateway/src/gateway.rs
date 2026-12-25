@@ -814,12 +814,17 @@ impl Gateway {
                     if let Ok(mut resp_val) = serde_json::from_str::<Value>(&resp_str) {
                         let ok = resp_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                         if ok {
+                            let mut paired_wire: Option<WireDevice> = None;
                             if let Some(dev_val) = msg.get("device") {
                                 if let Ok(mut wire_dev) = serde_json::from_value::<WireDevice>(dev_val.clone()) {
                                     wire_dev.device_id = peer_id.to_string();
+                                    let now = now_ms();
                                     let mut store = self.store.lock().await;
                                     let existing = store.state().devices.get(peer_id).cloned();
-                                    let (merged, _) = merge_device_record(existing.as_ref(), &wire_dev);
+                                    let (mut merged, _) = merge_device_record(existing.as_ref(), &wire_dev);
+                                    merged.added_at = merged.added_at.max(now).max(merged.removed_at + 1);
+                                    merged.last_seen_at = now;
+                                    paired_wire = Some(WireDevice::from(&merged));
                                     store.state_mut().devices.insert(peer_id.to_string(), merged);
                                     let _ = store.save_state();
                                 }
@@ -828,9 +833,19 @@ impl Gateway {
                             if let Some(map) = resp_val.as_object_mut() {
                                 map.insert("gateway".to_string(), json!(WireDevice::from(&self_dev)));
                             }
-                        }
-                        Self::reply(send, &resp_val, &[]).await;
-                        if !ok {
+                            Self::reply(send, &resp_val, &[]).await;
+                            if let Some(pw) = paired_wire {
+                                self.forward_patch_to_other_peers(
+                                    peer_id,
+                                    &SyncPatch {
+                                        devices: vec![pw],
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                            }
+                        } else {
+                            Self::reply(send, &resp_val, &[]).await;
                             self.disconnect_peer(peer_id).await;
                         }
                     } else {
@@ -2304,6 +2319,40 @@ impl Gateway {
             self.broadcast_available_files().await;
         }
 
+        covers_to_fetch.sort();
+        covers_to_fetch.dedup();
+        fonts_to_fetch.sort();
+        fonts_to_fetch.dedup();
+
+        // Prefetch small cover/font assets before forwarding metadata to other peers so
+        // their immediate GET_COVER/GET_FONT requests succeed on the first try.
+        if !forward_patch.is_empty()
+            && !source_peer_id.is_empty()
+            && (!covers_to_fetch.is_empty() || !fonts_to_fetch.is_empty())
+        {
+            let mut handles = Vec::with_capacity(covers_to_fetch.len() + fonts_to_fetch.len());
+            for content_hash in covers_to_fetch.drain(..) {
+                let gw = Arc::clone(self);
+                let pid = source_peer_id.to_string();
+                handles.push(tokio::spawn(async move {
+                    gw.fetch_cover_from_peer(&pid, &content_hash).await;
+                }));
+            }
+            for blob_hash in fonts_to_fetch.drain(..) {
+                let gw = Arc::clone(self);
+                let pid = source_peer_id.to_string();
+                handles.push(tokio::spawn(async move {
+                    gw.fetch_font_from_peer(&pid, &blob_hash).await;
+                }));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
+        }
+
         if !forward_patch.is_empty() {
             self.forward_patch_to_other_peers(source_peer_id, &forward_patch)
                 .await;
@@ -2338,8 +2387,6 @@ impl Gateway {
             });
         }
 
-        fonts_to_fetch.sort();
-        fonts_to_fetch.dedup();
         for blob_hash in fonts_to_fetch {
             let gw = Arc::clone(self);
             let pid = source_peer_id.to_string();
@@ -2812,19 +2859,28 @@ impl Gateway {
         let mut forwarded_book: Option<WireBookMeta> = None;
         {
             let mut store = self.store.lock().await;
+            let fetched_hash = header
+                .get("coverHash")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let fetched_hlc = header
+                .get("coverHlc")
+                .and_then(|v| serde_json::from_value::<Hlc>(v.clone()).ok());
+            let is_stale_cover = store.state().books.get(content_hash).is_none_or(|book| {
+                fetched_hlc
+                    .as_ref()
+                    .is_some_and(|h| hlc_compare(Some(h), Some(&book.cover_hlc)) == Ordering::Less)
+                    && book.cover_hash != fetched_hash
+            });
+            if is_stale_cover {
+                return;
+            }
             if let Err(e) = store.write_cover_file(content_hash, &bytes) {
                 warn!("Failed to write cover for {content_hash}: {e}");
                 return;
             }
             if let Some(book) = store.state_mut().books.get_mut(content_hash) {
-                let fetched_hash = header
-                    .get("coverHash")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let fetched_hlc = header
-                    .get("coverHlc")
-                    .and_then(|v| serde_json::from_value::<Hlc>(v.clone()).ok());
                 book.cover_file_hash = fetched_hash.clone().or_else(|| book.cover_hash.clone());
                 book.cover_mime_type = header
                     .get("mimeType")
@@ -2832,9 +2888,13 @@ impl Gateway {
                     .map(|s| s.to_string());
                 let mut meta_changed = false;
                 if let Some(hlc) = fetched_hlc {
-                    if hlc_compare(Some(&hlc), Some(&book.cover_hlc)) == Ordering::Greater {
+                    let ord = hlc_compare(Some(&hlc), Some(&book.cover_hlc));
+                    if ord == Ordering::Greater {
                         book.cover_hash = fetched_hash.or_else(|| book.cover_hash.clone());
                         book.cover_hlc = hlc;
+                        meta_changed = true;
+                    } else if ord == Ordering::Equal && book.cover_hash.is_none() && fetched_hash.is_some() {
+                        book.cover_hash = fetched_hash;
                         meta_changed = true;
                     }
                 } else if book.cover_hash.is_none() && fetched_hash.is_some() {

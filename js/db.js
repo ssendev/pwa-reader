@@ -403,6 +403,11 @@ export async function updateBookProgress(id, updates) {
     })
 }
 
+export async function deleteBookRecordOnly(id) {
+    if (!id) return
+    return withStore('books', 'readwrite', store => store.delete(id))
+}
+
 export async function deleteBook(id) {
     const db = await openDB()
     const existing = await getBook(id)

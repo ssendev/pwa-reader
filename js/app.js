@@ -2485,17 +2485,29 @@ class FoliatePWA {
                         fullAckDeliveredTo: [],
                     }
                     : {}
+                const nextTitle = existing.title || title
+                const nextAuthor = existing.author || author
+                const nextFileName = file.name || existing.fileName
+                const metaChanged = nextTitle !== existing.title
+                    || nextAuthor !== existing.author
+                    || nextFileName !== existing.fileName
+                const deviceId = this.sync?.deviceId || 'local'
+                const nextCoverHash = existing.coverHash || meta.coverHash
+                const nextCoverHlc = existing.coverHash
+                    ? existing.coverHlc
+                    : (meta.coverHash ? hlcTick(existing.coverHlc, deviceId, now) : existing.coverHlc)
                 await updateBookProgress(id, {
-                    title: existing.title || title,
-                    author: existing.author || author,
+                    title: nextTitle,
+                    author: nextAuthor,
+                    ...(metaChanged ? { metaHlc: hlcTick(existing.metaHlc, deviceId, now) } : {}),
                     coverDataUrl: existing.coverDataUrl || coverDataUrl,
-                    coverHash: existing.coverHash || meta.coverHash,
+                    coverHash: nextCoverHash,
                     coverDataHash: existing.coverDataUrl
                         ? (existing.coverDataHash ?? existing.coverHash ?? null)
                         : meta.coverHash,
-                    coverHlc: existing.coverHash ? existing.coverHlc : meta.coverHlc,
+                    coverHlc: nextCoverHlc,
                     importVersion: IMPORT_VERSION,
-                    fileName: file.name,
+                    fileName: nextFileName,
                     fileSize: meta.fileSize,
                     mimeType: meta.mimeType,
                     hasFile: true,
