@@ -159,6 +159,16 @@ impl Gateway {
         self.store.lock().await.device_name().to_string()
     }
 
+    pub async fn is_active_peer(&self, peer_id: &str) -> bool {
+        self.store
+            .lock()
+            .await
+            .state()
+            .devices
+            .get(peer_id)
+            .is_some_and(|d| d.is_active())
+    }
+
     pub async fn register_ws_peer(&self, peer_id: &str, conn: Arc<WsPeerConn>) {
         self.ws_peers
             .lock()

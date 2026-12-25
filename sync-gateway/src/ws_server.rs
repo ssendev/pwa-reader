@@ -31,7 +31,17 @@ pub const FRAME_GW_AUTH: u8 = 6;
 pub const FRAME_GW_AUTH_OK: u8 = 7;
 
 const WS_CHUNK_SIZE: usize = 256 * 1024;
+const MAX_UNPAIRED_WS_CONNS: usize = 4;
+const UNPAIRED_WS_TTL_SECS: u64 = 5 * 60;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static UNPAIRED_WS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct UnpairedSlotGuard;
+impl Drop for UnpairedSlotGuard {
+    fn drop(&mut self) {
+        UNPAIRED_WS_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct PendingRpc {
     tx: oneshot::Sender<Result<(String, Vec<u8>)>>,
@@ -264,6 +274,19 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
         .verify(&challenge, &sig)
         .map_err(|_| anyhow!("Ed25519 signature verification failed"))?;
 
+    // Enforce cap on concurrent unpaired WebSocket connections to prevent connection floods
+    let is_paired = gw.is_active_peer(&device_id).await;
+    let _unpaired_guard = if !is_paired {
+        let prev = UNPAIRED_WS_COUNT.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_UNPAIRED_WS_CONNS {
+            UNPAIRED_WS_COUNT.fetch_sub(1, Ordering::Relaxed);
+            bail!("Too many unpaired WebSocket connections");
+        }
+        Some(UnpairedSlotGuard)
+    } else {
+        None
+    };
+
     // Auth succeeded
     ws_sink
         .send(Message::Binary(vec![FRAME_GW_AUTH_OK].into()))
@@ -283,8 +306,38 @@ async fn handle_ws_connection(gw: Arc<Gateway>, stream: TcpStream) -> Result<()>
         let _ = ws_sink.close().await;
     });
 
+    // If unpaired, auto-close after UNPAIRED_WS_TTL_SECS unless paired by then
+    let mut unpaired_deadline = if !is_paired {
+        Some(Box::pin(tokio::time::sleep(std::time::Duration::from_secs(
+            UNPAIRED_WS_TTL_SECS,
+        ))))
+    } else {
+        None
+    };
+
     // Reader loop
-    while let Some(msg_res) = ws_recv.next().await {
+    loop {
+        let msg_res = if let Some(ref mut deadline) = unpaired_deadline {
+            tokio::select! {
+                _ = deadline.as_mut() => {
+                    if !gw.is_active_peer(&device_id).await {
+                        debug!("Closing idle unpaired WS peer: {device_id}");
+                        break;
+                    }
+                    unpaired_deadline = None;
+                    continue;
+                }
+                next_msg = ws_recv.next() => match next_msg {
+                    Some(m) => m,
+                    None => break,
+                }
+            }
+        } else {
+            match ws_recv.next().await {
+                Some(m) => m,
+                None => break,
+            }
+        };
         let msg = match msg_res {
             Ok(m) => m,
             Err(_) => break,
