@@ -103,13 +103,14 @@ export function mergeDeviceRecord(local, remote) {
     if (nextAdded !== (local.addedAt || 0)) { next.addedAt = nextAdded; changed = true }
     if (nextRemoved !== (local.removedAt || 0)) { next.removedAt = nextRemoved; changed = true }
 
-    const nextGateway = Boolean(local.isGateway || remote.isGateway)
-    if (nextGateway !== Boolean(local.isGateway)) { next.isGateway = nextGateway; changed = true }
-
     if (remote.profileHlc && hlcCompare(remote.profileHlc, local.profileHlc) > 0) {
         next.name = remote.name || local.name || 'Paired Device'
         next.color = remote.color ?? local.color ?? ''
+        next.isGateway = Boolean(remote.isGateway)
         next.profileHlc = remote.profileHlc
+        changed = true
+    } else if (hlcCompare(remote.profileHlc, local.profileHlc) === 0 && remote.isGateway && !local.isGateway) {
+        next.isGateway = true
         changed = true
     } else if (!local.name && remote.name) {
         next.name = remote.name

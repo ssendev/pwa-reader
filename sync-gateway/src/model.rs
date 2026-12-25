@@ -228,18 +228,17 @@ pub fn merge_device_record(
         changed = true;
     }
 
-    let next_gw = local.is_gateway || remote.is_gateway;
-    if next_gw != local.is_gateway {
-        next.is_gateway = next_gw;
-        changed = true;
-    }
-
-    if hlc_compare(Some(&remote.profile_hlc), Some(&local.profile_hlc)) == Ordering::Greater {
+    let hlc_ord = hlc_compare(Some(&remote.profile_hlc), Some(&local.profile_hlc));
+    if hlc_ord == Ordering::Greater {
         if !remote.name.is_empty() {
             next.name = remote.name.clone();
         }
         next.color = remote.color.clone();
+        next.is_gateway = remote.is_gateway;
         next.profile_hlc = remote.profile_hlc.clone();
+        changed = true;
+    } else if hlc_ord == Ordering::Equal && remote.is_gateway && !local.is_gateway {
+        next.is_gateway = true;
         changed = true;
     } else if local.name.is_empty() && !remote.name.is_empty() {
         next.name = remote.name.clone();
