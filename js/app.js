@@ -5164,7 +5164,9 @@ class FoliatePWA {
         const localHeading = $('#rejoin-local-heading')
         const localList = $('#rejoin-local-list')
 
-        title.textContent = isStaleRejoin ? 'Sync History Compacted' : 'Reconcile Library'
+        title.textContent = isStaleRejoin
+            ? (fromGen && fromGen < toGen ? 'Sync History Compacted' : 'Rejoining Sync Group')
+            : 'Reconcile Library'
         const parts = []
         if (remoteOnlyBooks.length) {
             parts.push(`${remoteOnlyBooks.length} book${remoteOnlyBooks.length === 1 ? '' : 's'} in the sync group not on this device`)
@@ -5173,7 +5175,9 @@ class FoliatePWA {
             parts.push(`${localOnlyBooks.length} book${localOnlyBooks.length === 1 ? '' : 's'} on this device not in the sync group`)
         }
         summary.textContent = isStaleRejoin
-            ? `This device is on generation ${fromGen || 1}, while the sync group is on generation ${toGen}. Found ${parts.join(' and ')}.`
+            ? (fromGen && fromGen < toGen
+                ? `This device is on generation ${fromGen}, while the sync group is on generation ${toGen}. Found ${parts.join(' and ')}.`
+                : `Rejoining your previous sync group (generation ${toGen}). Found ${parts.join(' and ')}.`)
             : `Joining an existing sync group. Found ${parts.join(' and ')}.`
 
         remoteList.innerHTML = ''

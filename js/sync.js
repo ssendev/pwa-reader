@@ -3692,7 +3692,7 @@ export class SyncManager {
                         genId: this.settings?.lastGroupGenId || '',
                     }
                     const isStaleRejoin = Boolean(
-                        prevGid && prevGid === remoteGc.groupId && genCompare(prevGen, remoteGc) < 0,
+                        prevGid && prevGid === remoteGc.groupId && genCompare(prevGen, remoteGc) <= 0,
                     )
                     this._justJoinedGroup = false
                     await this._catchUpOrReconcileFromPeer(peerId, relayHint, remoteGc, { isStaleRejoin })
@@ -3816,6 +3816,22 @@ export class SyncManager {
                                 pushRecords.push(stripSeq(rec))
                             }
                         }
+                    }
+                }
+            }
+
+            // Drop any orphan auxiliary keys (e.g. offline reading position) for books whose meta was just compacted away
+            const compactedBooks = new Set()
+            for (const k of localCompactedDeletes) {
+                const p = parseSyncKey(k)
+                if (p?.kind === 'book' && p.field === 'meta') compactedBooks.add(p.contentHash)
+            }
+            if (compactedBooks.size > 0) {
+                for (let i = pushRecords.length - 1; i >= 0; i--) {
+                    const ch = bookContentHashFromKey(pushRecords[i].key)
+                    if (ch && compactedBooks.has(ch)) {
+                        localCompactedDeletes.push(pushRecords[i].key)
+                        pushRecords.splice(i, 1)
                     }
                 }
             }
@@ -4002,8 +4018,8 @@ export class SyncManager {
             const metaRec = localSyncMap.get(Keys.bookMeta(b.contentHash))
             const wasPreviouslySynced = Boolean(
                 isStaleRejoin && (
-                    (b.syncedGroupId === remoteGc.groupId && (b.syncedGen || 0) < remoteGc.gen)
-                    || (metaRec && (metaRec.seq || 0) <= lastSyncedSeq)
+                    (b.syncedGroupId === remoteGc.groupId && (b.syncedGen || 0) <= remoteGc.gen)
+                    || (metaRec && lastSyncedSeq > 0 && (metaRec.seq || 0) <= lastSyncedSeq)
                 ),
             )
             localOnlyBooks.push({
@@ -4080,12 +4096,19 @@ export class SyncManager {
 
             // 1. Capture genuine offline edits before replacing syncRecords
             const prevSyncRecords = await getAllSyncRecords()
+            const peerCompactedFloor = computeCompactedFloor(remoteGc, peerId)
             const stashedRecords = []
             for (const r of prevSyncRecords) {
-                const isOfflineEdit = isStaleRejoin
-                    ? (r.seq || 0) > lastSyncedSeq
-                    : true
-                if (!isOfflineEdit) continue
+                if (isStaleRejoin) {
+                    if (isHlcAtOrBelowFloor(r.hlc, peerCompactedFloor)) continue
+                    if (lastSyncedSeq > 0) {
+                        if ((r.seq || 0) <= lastSyncedSeq) continue
+                    } else {
+                        // After removeSelf(), only keep records authored by this device's new/local identity
+                        const node = r.hlc?.node || ''
+                        if (node !== myId && node !== 'local') continue
+                    }
+                }
                 const p = parseSyncKey(r.key)
                 if (!p) continue
                 if (p.kind === 'position' || p.kind === 'bookmark') {

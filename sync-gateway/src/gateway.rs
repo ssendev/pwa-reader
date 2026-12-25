@@ -1798,6 +1798,28 @@ impl Gateway {
                     }
                 }
             }
+            // Drop any orphan auxiliary keys for books whose meta was just compacted away
+            let compacted_books: HashSet<String> = del_local
+                .iter()
+                .filter_map(|k| match parse_sync_key(k) {
+                    Some(ParsedKey::Book {
+                        content_hash,
+                        field: "meta",
+                    }) => Some(content_hash.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !compacted_books.is_empty() {
+                push.retain(|rec| {
+                    if let Some(ch) = crate::model::book_content_hash_from_key(&rec.key) {
+                        if compacted_books.contains(ch) {
+                            del_local.push(rec.key.clone());
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
             (want, push, del_local)
         };
 
