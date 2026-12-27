@@ -1030,7 +1030,7 @@ export function isPurgeableTombstone(rec) {
     if (!rec?.key || !rec?.value) return false
     const p = parseSyncKey(rec.key)
     if (!p) return false
-    if (p.kind === 'bookmark' || p.kind === 'theme' || p.kind === 'font') {
+    if (p.kind === 'bookmark' || p.kind === 'position' || p.kind === 'theme' || p.kind === 'font') {
         return Boolean(rec.value.deleted)
     }
     if (p.kind === 'book' && p.field === 'delete') {
@@ -1208,6 +1208,7 @@ export function normalizePositionValue(p) {
         chapter: p?.chapter || '',
         locationLabel: p?.locationLabel || '',
         readAt: Number(p?.readAt) || 0,
+        ...(p?.deleted ? { deleted: true } : {}),
     }
 }
 

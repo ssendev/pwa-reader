@@ -937,12 +937,16 @@ export class SyncManager {
                     break
                 case 'position':
                     touchedPositionBooks.add(parsed.contentHash)
-                    await savePosition({
-                        contentHash: parsed.contentHash,
-                        deviceId: parsed.deviceId,
-                        ...normalizePositionValue(rec.value),
-                        hlc: rec.hlc,
-                    })
+                    if (rec.value?.deleted) {
+                        await deletePosition(parsed.contentHash, parsed.deviceId)
+                    } else {
+                        await savePosition({
+                            contentHash: parsed.contentHash,
+                            deviceId: parsed.deviceId,
+                            ...normalizePositionValue(rec.value),
+                            hlc: rec.hlc,
+                        })
+                    }
                     effects.libraryChanged = true
                     break
                 case 'bookmark':
@@ -2017,6 +2021,15 @@ export class SyncManager {
     // -------------------------------------------------------------------------
     // Synced Themes, Fonts, Group Config & Per-Device Settings API
     // -------------------------------------------------------------------------
+
+    async deleteDevicePositionForBook(contentHash, deviceId) {
+        if (!contentHash || !deviceId) return
+        await deletePosition(contentHash, deviceId)
+        await this._putLocalRecords([{
+            key: Keys.position(contentHash, deviceId),
+            value: normalizePositionValue({ deleted: true }),
+        }], { push: Boolean(this.node), entityKey: Keys.position(contentHash, deviceId) })
+    }
 
     async saveAndSyncTheme(themeObj) {
         if (!themeObj?.id) return null

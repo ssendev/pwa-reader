@@ -4951,7 +4951,12 @@ class FoliatePWA {
                 card.innerHTML = `
                     <div class="position-card-top">
                         <span class="device-name-row"><span class="device-color-dot"></span><span class="device-label"></span></span>
-                        <span class="position-delta-badge"></span>
+                        <div class="position-card-actions">
+                            <span class="position-delta-badge"></span>
+                            <button class="icon-btn position-del-btn" aria-label="Remove device position for this book" title="Remove for this book">
+                                <svg class="icon" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                            </button>
+                        </div>
                     </div>
                     <div class="position-card-sub"></div>
                 `
@@ -4965,6 +4970,13 @@ class FoliatePWA {
                     else if (diff < -1e-7) badge.classList.add('behind')
                 }
                 card.querySelector('.position-card-sub').textContent = sub
+                card.querySelector('.position-del-btn').addEventListener('click', async e => {
+                    e.stopPropagation()
+                    const devName = resolveDevName(st.deviceId)
+                    if (!await this.showConfirm(`Remove ${devName} from this book's synced devices? It will reappear if ${devName} saves a new position.`, { danger: true, okLabel: 'Remove' })) return
+                    await this.sync.deleteDevicePositionForBook(book.contentHash, st.deviceId)
+                    await this.renderPositions(book)
+                })
                 card.addEventListener('click', async () => {
                     await this.restoreToPosition(book.id, st)
                     this.closeModals()

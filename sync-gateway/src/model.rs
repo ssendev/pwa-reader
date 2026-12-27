@@ -1341,7 +1341,12 @@ pub fn is_hlc_at_or_below_floor(hlc: &Hlc, floor_map: &HlcMap) -> bool {
 
 pub fn is_purgeable_tombstone(rec: &SyncRecord) -> bool {
     match parse_sync_key(&rec.key) {
-        Some(ParsedKey::Bookmark { .. } | ParsedKey::Theme { .. } | ParsedKey::Font { .. }) => {
+        Some(
+            ParsedKey::Bookmark { .. }
+            | ParsedKey::Position { .. }
+            | ParsedKey::Theme { .. }
+            | ParsedKey::Font { .. },
+        ) => {
             rec.value
                 .get("deleted")
                 .and_then(|b| b.as_bool())
