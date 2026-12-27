@@ -33,10 +33,16 @@ import {
     bookContentHashFromKey,
     findBooksReadyForPurgeStep1,
     computeCompactionDeletes,
+    detectFontMime,
+    decodeDataUrlToBytes,
+    isFontBundleBytes,
+    packFontBundle,
+    unpackFontBundle,
+    packLegacyCssWithDataUrls,
 } from '../js/sync-model.js'
 
-test('PROTOCOL_VERSION is 17 and NUM_BUCKETS is 64', () => {
-    assert.equal(PROTOCOL_VERSION, 17)
+test('PROTOCOL_VERSION is 18 and NUM_BUCKETS is 64', () => {
+    assert.equal(PROTOCOL_VERSION, 18)
     assert.equal(NUM_BUCKETS, 64)
 })
 
@@ -669,4 +675,58 @@ test('compact gcState encoding uses min-base deltas, round-trips losslessly, and
     const compactBytes = JSON.stringify(encodedBig).length
     assert.ok(compactBytes * 12 < verboseBytes, `Expected >12x reduction, got ${verboseBytes} -> ${compactBytes}`)
     assert.deepEqual(normalizeGcState(encodedBig), converged)
+})
+
+test('binary font MIME detection, data URL decoding, and ERFB v1 bundle round-trip', () => {
+    assert.equal(detectFontMime(new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0])), 'font/woff2')
+    assert.equal(detectFontMime(new Uint8Array([0x77, 0x4f, 0x46, 0x46, 0])), 'font/woff')
+    assert.equal(detectFontMime(new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 0])), 'font/otf')
+    assert.equal(detectFontMime(new Uint8Array([0x00, 0x01, 0x00, 0x00, 0])), 'font/ttf')
+    assert.equal(detectFontMime(new Uint8Array([0xde, 0xad, 0xbe, 0xef])), 'application/octet-stream')
+
+    const woff2A = new Uint8Array(2048)
+    woff2A.set([0x77, 0x4f, 0x46, 0x32], 0)
+    for (let i = 4; i < woff2A.length; i++) woff2A[i] = (i * 31) & 0xff
+
+    const woff2B = new Uint8Array(1024)
+    woff2B.set([0x4f, 0x54, 0x54, 0x4f], 0)
+    for (let i = 4; i < woff2B.length; i++) woff2B[i] = (i * 17 + 7) & 0xff
+
+    const b64A = Buffer.from(woff2A).toString('base64')
+    const b64B = Buffer.from(woff2B).toString('base64')
+
+    const decodedA = decodeDataUrlToBytes(`data:font/woff2;base64,${b64A}`)
+    assert.equal(decodedA.mimeType, 'font/woff2')
+    assert.deepEqual(decodedA.bytes, woff2A)
+
+    const legacyCss = [
+        `@font-face { font-family: 'TestFont'; font-weight: 400; src: url(data:font/woff2;base64,${b64A}) format('woff2'); }`,
+        `@font-face { font-family: 'TestFont'; font-weight: 400; font-style: normal; src: url("data:font/woff2;base64,${b64A}") format('woff2'); }`,
+        `@font-face { font-family: 'TestFont'; font-weight: 700; src: url('data:application/octet-stream;base64,${b64B}') format('opentype'); }`,
+    ].join('\n')
+
+    const packed = packLegacyCssWithDataUrls(legacyCss)
+    assert.equal(packed.assetCount, 2, 'identical data URLs should be deduplicated')
+    assert.equal(isFontBundleBytes(packed.bytes), true)
+    assert.ok(
+        packed.bytes.byteLength < legacyCss.length * 0.6,
+        `Expected ERFB bundle (${packed.bytes.byteLength}B) to be much smaller than legacy Base64 CSS (${legacyCss.length}B)`,
+    )
+
+    const unpacked = unpackFontBundle(packed.bytes)
+    assert.ok(unpacked)
+    assert.equal(unpacked.assets.length, 2)
+    assert.equal(unpacked.assets[0].mimeType, 'font/woff2')
+    assert.deepEqual(unpacked.assets[0].bytes, woff2A)
+    assert.equal(unpacked.assets[1].mimeType, 'font/otf')
+    assert.deepEqual(unpacked.assets[1].bytes, woff2B)
+    assert.ok(unpacked.css.includes('url("__ERFB_0__")'))
+    assert.ok(unpacked.css.includes('url("__ERFB_1__")'))
+    assert.ok(!unpacked.css.includes('data:'))
+
+    // Direct pack/unpack sanity
+    const direct = packFontBundle('@font-face { src: url("__ERFB_0__"); }', [{ bytes: woff2A, mimeType: 'font/woff2' }])
+    const directUnpacked = unpackFontBundle(direct)
+    assert.equal(directUnpacked.css, '@font-face { src: url("__ERFB_0__"); }')
+    assert.deepEqual(directUnpacked.assets[0].bytes, woff2A)
 })

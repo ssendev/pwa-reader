@@ -33,6 +33,7 @@ import {
     getFontRecord,
     saveFontRecord,
     deleteFontRecord,
+    getFontBlobRecord,
     getFontBlob,
     hasFontBlob,
     saveFontBlob,
@@ -111,6 +112,11 @@ import {
     normalizeGroupConfigValue,
     extractSyncableReaderSettings,
     reconcileBookActivePosition,
+    FONT_BUNDLE_MIME,
+    detectFontMime,
+    decodeDataUrlToBytes,
+    isFontBundleBytes,
+    packLegacyCssWithDataUrls,
 } from './sync-model.js'
 import { GatewayNode, importEd25519Key } from './gw-transport.js'
 
@@ -252,34 +258,25 @@ function normalizeRelayUrl(url) {
     return String(url || '').trim().replace(/\/+$/, '')
 }
 
-function bytesToDataUrl(bytes, mimeType) {
-    return new Promise((resolve, reject) => {
-        const blob = new Blob([bytes], { type: mimeType || 'image/jpeg' })
-        const reader = new FileReader()
-        reader.onload = () => resolve(reader.result)
-        reader.onerror = () => reject(reader.error)
-        reader.readAsDataURL(blob)
-    })
-}
-
-async function dataUrlToBytes(dataUrl) {
-    const res = await fetch(dataUrl)
-    const buf = await res.arrayBuffer()
-    return { bytes: new Uint8Array(buf), mimeType: res.headers.get('content-type') || 'image/jpeg' }
-}
-
 /**
- * Compress a cover data URL into a lightweight thumbnail (~20-60 KB) and return
- * both raw bytes, a dataUrl matching those exact bytes, and their SHA-256 hash.
+ * Compress a cover Blob or legacy data URL into a lightweight binary WebP/JPEG
+ * thumbnail (~20-60 KB) and return `{ blob, bytes, mimeType, hash }` (SHA-256
+ * of raw bytes, zero Base64 overhead).
  */
-export async function compressCoverForSync(coverDataUrl) {
-    if (!coverDataUrl || !coverDataUrl.startsWith('data:image/')) return null
+export async function compressCoverForSync(coverBlobOrDataUrl) {
+    if (!coverBlobOrDataUrl) return null
+    const isBlob = coverBlobOrDataUrl instanceof Blob
+    const isDataUrl = typeof coverBlobOrDataUrl === 'string' && coverBlobOrDataUrl.startsWith('data:image/')
+    if (!isBlob && !isDataUrl) return null
+
+    let objectUrl = null
     try {
+        const src = isBlob ? (objectUrl = URL.createObjectURL(coverBlobOrDataUrl)) : coverBlobOrDataUrl
         const img = new Image()
         await new Promise((resolve, reject) => {
             img.onload = resolve
             img.onerror = reject
-            img.src = coverDataUrl
+            img.src = src
         })
         const maxH = 480
         const scale = img.naturalHeight > maxH ? maxH / img.naturalHeight : 1
@@ -301,16 +298,27 @@ export async function compressCoverForSync(coverDataUrl) {
         const bytes = new Uint8Array(await blob.arrayBuffer())
         const hash = await sha256Hex(bytes)
         const mimeType = blob.type || 'image/jpeg'
-        const dataUrl = await bytesToDataUrl(bytes, mimeType)
-        return { bytes, mimeType, hash, dataUrl }
+        return { blob, bytes, mimeType, hash }
     } catch {
         try {
-            const { bytes, mimeType } = await dataUrlToBytes(coverDataUrl)
-            const hash = await sha256Hex(bytes)
-            return { bytes, mimeType, hash, dataUrl: coverDataUrl }
+            if (isBlob) {
+                const bytes = new Uint8Array(await coverBlobOrDataUrl.arrayBuffer())
+                if (!bytes.byteLength) return null
+                const mimeType = coverBlobOrDataUrl.type || 'image/jpeg'
+                const hash = await sha256Hex(bytes)
+                return { blob: coverBlobOrDataUrl, bytes, mimeType, hash }
+            }
+            const decoded = decodeDataUrlToBytes(coverBlobOrDataUrl)
+            if (!decoded || !decoded.bytes.byteLength) return null
+            const mimeType = decoded.mimeType || 'image/jpeg'
+            const blob = new Blob([decoded.bytes], { type: mimeType })
+            const hash = await sha256Hex(decoded.bytes)
+            return { blob, bytes: decoded.bytes, mimeType, hash }
         } catch {
             return null
         }
+    } finally {
+        if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
 }
 
@@ -403,7 +411,7 @@ export class SyncManager {
         if (dirty) await saveSyncSettings(this.settings)
 
         this._loadPeerCaches()
-        await this.migrateLegacyFontsIfNeeded()
+        await this.migrateLegacyCoversAndFontsIfNeeded()
 
         const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
         conn?.addEventListener?.('change', () => {
@@ -425,33 +433,151 @@ export class SyncManager {
         await this._applyNetworkPolicy()
     }
 
-    async migrateLegacyFontsIfNeeded() {
-        const raw = await getRawReaderSettings()
-        if (!raw || raw._fontsMigrated) return
-        const legacyFonts = Array.isArray(raw.customFonts) ? raw.customFonts : []
-        const now = Date.now()
-        for (const f of legacyFonts) {
-            if (!f?.id) continue
-            const payload = f.dataUrl || f.css
-            if (!payload) continue
-            const kind = f.dataUrl ? 'file' : 'css'
-            const bytes = TEXT_ENCODER.encode(payload)
-            const blobHash = await sha256Hex(bytes)
-            await saveFontBlob(blobHash, payload)
-            const existing = await getFontRecord(f.id)
-            if (!existing) {
-                await saveFontRecord({
-                    id: f.id,
-                    name: f.name || 'Custom Font',
-                    kind,
-                    blobHash,
-                    blobSize: bytes.byteLength,
-                    hlc: { wall: now, counter: 0, node: this.endpointId || 'local' },
-                    deleted: false,
-                })
+    async migrateLegacyCoversAndFontsIfNeeded() {
+        await this.migrateLegacyFontsIfNeeded()
+        await this._migrateLegacyCoversIfNeeded()
+    }
+
+    async _encodeLegacyFontPayloadToBinary(kind, payload) {
+        if (typeof payload !== 'string' || !payload) return null
+        if (kind === 'css') {
+            const { bytes } = packLegacyCssWithDataUrls(payload)
+            return {
+                bytes,
+                blob: new Blob([bytes], { type: FONT_BUNDLE_MIME }),
+                mimeType: FONT_BUNDLE_MIME,
             }
         }
-        await saveSettings({ ...raw, _fontsMigrated: true })
+        const decoded = decodeDataUrlToBytes(payload)
+        if (!decoded || !decoded.bytes.byteLength) return null
+        const mimeType = (decoded.mimeType && decoded.mimeType !== 'application/octet-stream')
+            ? decoded.mimeType
+            : detectFontMime(decoded.bytes)
+        return {
+            bytes: decoded.bytes,
+            blob: new Blob([decoded.bytes], { type: mimeType }),
+            mimeType,
+        }
+    }
+
+    async migrateLegacyFontsIfNeeded() {
+        const raw = await getRawReaderSettings()
+        const now = Date.now()
+        let fontsChanged = false
+
+        // 1. Migrate legacy inline settings.customFonts (v3 -> v4) directly to binary fontBlobs
+        if (raw && !raw._fontsMigrated) {
+            const legacyFonts = Array.isArray(raw.customFonts) ? raw.customFonts : []
+            for (const f of legacyFonts) {
+                if (!f?.id) continue
+                const payload = f.dataUrl || f.css
+                if (!payload) continue
+                const kind = f.dataUrl ? 'file' : 'css'
+                const encoded = await this._encodeLegacyFontPayloadToBinary(kind, payload)
+                if (!encoded) continue
+                const blobHash = await sha256Hex(encoded.bytes)
+                await saveFontBlob(blobHash, encoded.blob, encoded.mimeType)
+                const existing = await getFontRecord(f.id)
+                if (!existing) {
+                    await saveFontRecord({
+                        id: f.id,
+                        name: f.name || 'Custom Font',
+                        kind,
+                        blobHash,
+                        blobSize: encoded.bytes.byteLength,
+                        hlc: { wall: now, counter: 0, node: this.endpointId || 'local' },
+                        deleted: false,
+                    })
+                    fontsChanged = true
+                }
+            }
+            await saveSettings({ ...raw, _fontsMigrated: true })
+        }
+
+        // 2. Migrate any existing Base64 string records in `fontBlobs` -> binary Blobs / ERFB bundles
+        const allFonts = await getAllFontRecords()
+        const syncEntries = []
+        for (const f of allFonts) {
+            if (!f?.id || f.deleted || !f.blobHash) continue
+            const rec = await getFontBlobRecord(f.blobHash)
+            if (!rec || rec.blob instanceof Blob || typeof rec.payload !== 'string') continue
+            const encoded = await this._encodeLegacyFontPayloadToBinary(f.kind, rec.payload)
+            if (!encoded) continue
+            const newHash = await sha256Hex(encoded.bytes)
+            await saveFontBlob(newHash, encoded.blob, encoded.mimeType)
+            if (newHash !== f.blobHash || f.blobSize !== encoded.bytes.byteLength) {
+                const updatedVal = normalizeFontValue({
+                    ...f,
+                    blobHash: newHash,
+                    blobSize: encoded.bytes.byteLength,
+                })
+                syncEntries.push({ key: Keys.font(f.id), value: updatedVal })
+                fontsChanged = true
+            }
+        }
+        if (syncEntries.length > 0) {
+            await this._putLocalRecords(syncEntries, { push: false })
+        }
+
+        // 3. Strip legacy `customFontDataUrl` / `customFontCSS` from `settings['reader']` & set `customFontId`
+        const latestRaw = await getRawReaderSettings()
+        if (latestRaw && (latestRaw.customFontDataUrl || latestRaw.customFontCSS)) {
+            const activeFonts = (await getAllFontRecords()).filter(f => !f.deleted)
+            const matched = activeFonts.find(f => f.name === latestRaw.customFontName)
+            const nextRaw = { ...latestRaw }
+            if (matched && !nextRaw.customFontId) {
+                nextRaw.customFontId = matched.id
+            }
+            delete nextRaw.customFontDataUrl
+            delete nextRaw.customFontCSS
+            await saveSettings(nextRaw)
+            fontsChanged = true
+        }
+
+        if (fontsChanged) {
+            await this._gcLocalBlobs()
+            this.callbacks.onThemesOrFontsChanged?.()
+        }
+    }
+
+    async _migrateLegacyCoversIfNeeded() {
+        const books = await getAllBookRecords()
+        let changed = false
+        const now = Date.now()
+        for (const b of books) {
+            const legacySrc = (typeof b.coverDataUrl === 'string' && b.coverDataUrl.startsWith('data:image/'))
+                ? b.coverDataUrl
+                : (b.coverBlob instanceof Blob && b.coverBlob.size > 0 ? b.coverBlob : null)
+            if (!legacySrc && !('coverDataUrl' in b) && !('coverDataHash' in b) && !('coverBlob' in b)) continue
+
+            let coverHash = b.coverHash || null
+            if (legacySrc && (!coverHash || !(await hasCoverBlob(coverHash)))) {
+                const compressed = await compressCoverForSync(legacySrc)
+                if (compressed) {
+                    if (!coverHash) coverHash = compressed.hash
+                    await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
+                    if (coverHash !== compressed.hash) {
+                        await saveCoverBlob(coverHash, compressed.blob, compressed.mimeType)
+                    }
+                }
+            }
+            const next = { ...b }
+            if (coverHash && !next.coverHash) {
+                next.coverHash = coverHash
+                if (!next.coverHlc?.wall && !next.coverHlc?.node) {
+                    next.coverHlc = { wall: b.addedAt || now, counter: 0, node: this.endpointId || 'local' }
+                }
+            }
+            delete next.coverDataUrl
+            delete next.coverDataHash
+            delete next.coverBlob
+            await saveBook(next)
+            changed = true
+        }
+        if (changed) {
+            await this._gcLocalBlobs()
+            this.callbacks.onLibraryChanged?.()
+        }
     }
 
     get deviceId() {
@@ -1066,22 +1192,6 @@ export class SyncManager {
                 deleteState = normalizeDeleteState({ proposedBy, proposedAt, cancelledAt, ackedBy })
             }
 
-            // Populate coverDataUrl from content-addressed coverBlobs if available
-            let coverDataUrl = existing?.coverDataUrl || null
-            let coverDataHash = existing?.coverDataHash ?? null
-            if (coverHash) {
-                if (coverDataHash !== coverHash || !coverDataUrl) {
-                    const blob = await getCoverBlob(coverHash)
-                    if (blob?.dataUrl) {
-                        coverDataUrl = blob.dataUrl
-                        coverDataHash = coverHash
-                    }
-                }
-            } else if (coverRec && !coverHash) {
-                coverDataUrl = null
-                coverDataHash = null
-            }
-
             const base = existing
                 ? {
                     ...existing,
@@ -1099,8 +1209,6 @@ export class SyncManager {
                     } : {}),
                     coverHash,
                     coverHlc: coverRec?.hlc || existing.coverHlc || { wall: 0, counter: 0, node: '' },
-                    coverDataUrl,
-                    coverDataHash,
                     deleteState,
                 }
                 : {
@@ -1118,8 +1226,6 @@ export class SyncManager {
                     completedHlc: compRec?.hlc || { wall: 0, counter: 0, node: '' },
                     coverHash,
                     coverHlc: coverRec?.hlc || { wall: 0, counter: 0, node: '' },
-                    coverDataUrl,
-                    coverDataHash,
                     hasFile: false,
                     hiddenLocally: false,
                     deleteState,
@@ -1182,7 +1288,7 @@ export class SyncManager {
             if (isNew) touchedPositionBooks.add(contentHash)
             effects.libraryChanged = true
 
-            if (sourcePeerId && !base.hiddenLocally && coverHash && (!base.coverDataUrl || base.coverDataHash !== coverHash)) {
+            if (sourcePeerId && !base.hiddenLocally && coverHash && !(await hasCoverBlob(coverHash))) {
                 effects.coverHashesToFetch.push(coverHash)
             }
         }
@@ -1357,13 +1463,14 @@ export class SyncManager {
                     )
                 }
                 let coverHash = b.coverHash || null
-                if (b.coverDataUrl && (!coverHash || !(await hasCoverBlob(coverHash)))) {
-                    const compressed = await compressCoverForSync(b.coverDataUrl)
+                const legacyCover = b.coverDataUrl || b.coverBlob || null
+                if (legacyCover && (!coverHash || !(await hasCoverBlob(coverHash)))) {
+                    const compressed = await compressCoverForSync(legacyCover)
                     if (compressed) {
                         if (!coverHash) coverHash = compressed.hash
-                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                        await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
                         if (coverHash !== compressed.hash) {
-                            await saveCoverBlob(coverHash, compressed.dataUrl, compressed.mimeType)
+                            await saveCoverBlob(coverHash, compressed.blob, compressed.mimeType)
                         }
                     }
                 }
@@ -1714,8 +1821,7 @@ export class SyncManager {
             ])
             const liveCovers = new Set()
             for (const b of books) {
-                if (b?.coverHash) liveCovers.add(b.coverHash)
-                if (b?.coverDataHash) liveCovers.add(b.coverDataHash)
+                if (b && !b.hiddenLocally && b.coverHash) liveCovers.add(b.coverHash)
             }
             for (const ch of coverHashes) {
                 if (!liveCovers.has(ch)) await deleteCoverBlob(ch)
@@ -2052,11 +2158,16 @@ export class SyncManager {
         }], { push: true, entityKey: `theme:${themeId}` })
     }
 
-    async saveAndSyncFont({ id, name, kind, payload }) {
-        if (!payload) return null
-        const bytes = TEXT_ENCODER.encode(payload)
-        const blobHash = await sha256Hex(bytes)
-        await saveFontBlob(blobHash, payload)
+    async saveAndSyncFont({ id, name, kind, bytes, blob, mimeType }) {
+        const rawBytes = bytes instanceof Uint8Array
+            ? bytes
+            : (blob instanceof Blob ? new Uint8Array(await blob.arrayBuffer()) : null)
+        if (!rawBytes || rawBytes.byteLength === 0) return null
+        const resolvedMime = mimeType
+            || (kind === 'css' ? FONT_BUNDLE_MIME : detectFontMime(rawBytes))
+        const fontBlob = blob instanceof Blob ? blob : new Blob([rawBytes], { type: resolvedMime })
+        const blobHash = await sha256Hex(rawBytes)
+        await saveFontBlob(blobHash, fontBlob, resolvedMime)
 
         const all = await getAllFontRecords()
         const fontId = id || Date.now().toString(36)
@@ -2075,7 +2186,7 @@ export class SyncManager {
                 name: name || 'Custom Font',
                 kind: kind === 'css' ? 'css' : 'file',
                 blobHash,
-                blobSize: bytes.byteLength,
+                blobSize: rawBytes.byteLength,
                 deleted: false,
             }),
         })
@@ -2370,25 +2481,25 @@ export class SyncManager {
 
             const contentHash = updates.contentHash || book.contentHash || book.id
 
-            if (book.coverDataUrl && !book.coverHash) {
-                const compressed = await compressCoverForSync(book.coverDataUrl)
+            const legacyCover = book.coverDataUrl || book.coverBlob || null
+            if (legacyCover && !book.coverHash) {
+                const compressed = await compressCoverForSync(legacyCover)
                 if (compressed) {
-                    await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                    await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
                     updates.coverHash = compressed.hash
-                    updates.coverDataHash = compressed.hash
-                    updates.coverDataUrl = compressed.dataUrl
                     updates.coverHlc = (book.coverHlc?.wall || book.coverHlc?.node)
                         ? book.coverHlc
                         : { wall: book.addedAt || now, counter: 0, node: this.endpointId || 'local' }
                     dirty = true
                 }
-            } else if (book.coverDataUrl && book.coverHash && !(await hasCoverBlob(book.coverHash))) {
-                const compressed = await compressCoverForSync(book.coverDataUrl)
+            } else if (legacyCover && book.coverHash && !(await hasCoverBlob(book.coverHash))) {
+                const compressed = await compressCoverForSync(legacyCover)
                 if (compressed) {
-                    await saveCoverBlob(book.coverHash, compressed.dataUrl, compressed.mimeType)
+                    await saveCoverBlob(book.coverHash, compressed.blob, compressed.mimeType)
                     if (compressed.hash !== book.coverHash) {
-                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                        await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
                     }
+                    dirty = true
                 }
             }
 
@@ -2480,9 +2591,9 @@ export class SyncManager {
                         keeper.hasFile = true
                     }
                 }
-                if (!keeper.coverDataUrl && dup.coverDataUrl) {
-                    keeper.coverDataUrl = dup.coverDataUrl
-                    keeper.coverDataHash = dup.coverDataHash ?? dup.coverHash ?? null
+                if (!keeper.coverHash && dup.coverHash) {
+                    keeper.coverHash = dup.coverHash
+                    keeper.coverHlc = dup.coverHlc
                 }
                 await deleteBookFile(dup.id)
                 await deleteBookRecordOnly(dup.id)
@@ -2522,20 +2633,18 @@ export class SyncManager {
         }
     }
 
-    async prepareNewBookMetadata(file, coverDataUrl) {
+    async prepareNewBookMetadata(file, coverBlobOrDataUrl) {
         const buf = await file.arrayBuffer()
         const contentHash = await sha256Hex(buf)
         let coverHash = null
-        let normalizedCoverDataUrl = coverDataUrl || null
         let coverHlc = { wall: 0, counter: 0, node: '' }
         const now = Date.now()
-        if (coverDataUrl) {
-            const compressed = await compressCoverForSync(coverDataUrl)
+        if (coverBlobOrDataUrl) {
+            const compressed = await compressCoverForSync(coverBlobOrDataUrl)
             if (compressed) {
                 coverHash = compressed.hash
-                normalizedCoverDataUrl = compressed.dataUrl
                 coverHlc = { wall: now, counter: 0, node: this.endpointId || 'local' }
-                await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
             }
         }
         return {
@@ -2543,7 +2652,6 @@ export class SyncManager {
             fileSize: file.size,
             mimeType: file.type || '',
             coverHash,
-            coverDataUrl: normalizedCoverDataUrl,
             coverHlc,
             metaHlc: { wall: now, counter: 0, node: this.endpointId || 'local' },
             completedHlc: { wall: 0, counter: 0, node: '' },
@@ -3359,29 +3467,31 @@ export class SyncManager {
         }
 
         if (kind === 'cover') {
-            const blob = await getCoverBlob(hash)
-            if (!blob?.dataUrl) {
+            const rec = await getCoverBlob(hash)
+            if (!rec?.blob) {
                 await responder.reply(JSON.stringify({ ok: false, error: 'Cover not found' }), null)
                 return
             }
-            const { bytes, mimeType } = await dataUrlToBytes(blob.dataUrl)
+            const bytes = new Uint8Array(await rec.blob.arrayBuffer())
             await responder.reply(JSON.stringify({
                 ok: true,
                 v: PROTOCOL_VERSION,
                 kind: 'cover',
                 hash,
-                mimeType: blob.mimeType || mimeType || 'image/webp',
+                mimeType: rec.mimeType || rec.blob.type || 'image/webp',
             }), bytes)
             return
         }
 
         if (kind === 'font') {
-            const payload = await getFontBlob(hash)
-            if (!payload) {
+            const rec = await getFontBlob(hash)
+            if (!rec || (!rec.blob && !rec.legacyPayload)) {
                 await responder.reply(JSON.stringify({ ok: false, error: 'Font blob not found' }), null)
                 return
             }
-            const bytes = TEXT_ENCODER.encode(payload)
+            const bytes = rec.blob
+                ? new Uint8Array(await rec.blob.arrayBuffer())
+                : TEXT_ENCODER.encode(rec.legacyPayload)
             await responder.reply(JSON.stringify({
                 ok: true,
                 v: PROTOCOL_VERSION,
@@ -4386,11 +4496,12 @@ export class SyncManager {
                     })
                 }
                 let coverHash = book.coverHash || null
-                if (book.coverDataUrl && (!coverHash || !(await hasCoverBlob(coverHash)))) {
-                    const compressed = await compressCoverForSync(book.coverDataUrl)
+                const legacyCover = book.coverDataUrl || book.coverBlob || null
+                if (legacyCover && (!coverHash || !(await hasCoverBlob(coverHash)))) {
+                    const compressed = await compressCoverForSync(legacyCover)
                     if (compressed) {
                         coverHash = compressed.hash
-                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                        await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
                     }
                 }
                 if (coverHash) {
@@ -4541,17 +4652,8 @@ export class SyncManager {
         const missingCovers = new Set()
         for (const b of books) {
             if (!b?.contentHash || b.hiddenLocally || !b.coverHash) continue
-            if (!b.coverDataUrl || b.coverDataHash !== b.coverHash) {
-                const cached = await getCoverBlob(b.coverHash)
-                if (cached?.dataUrl) {
-                    await updateBookProgress(b.id, {
-                        coverDataUrl: cached.dataUrl,
-                        coverDataHash: b.coverHash,
-                    })
-                    this.callbacks.onLibraryChanged?.()
-                } else {
-                    missingCovers.add(b.coverHash)
-                }
+            if (!(await hasCoverBlob(b.coverHash))) {
+                missingCovers.add(b.coverHash)
             }
         }
         for (const coverHash of missingCovers) {
@@ -4588,18 +4690,8 @@ export class SyncManager {
             return
         }
         const mimeType = header.mimeType || 'image/webp'
-        const dataUrl = await bytesToDataUrl(resp.body, mimeType)
-        await saveCoverBlob(coverHash, dataUrl, mimeType)
-
-        const books = await getAllBookRecords()
-        let updated = false
-        for (const b of books) {
-            if (b.coverHash === coverHash && b.coverDataHash !== coverHash) {
-                await updateBookProgress(b.id, { coverDataUrl: dataUrl, coverDataHash: coverHash })
-                updated = true
-            }
-        }
-        if (updated) this.callbacks.onLibraryChanged?.()
+        await saveCoverBlob(coverHash, new Blob([resp.body], { type: mimeType }), mimeType)
+        this.callbacks.onLibraryChanged?.()
     }
 
     async _fetchFontBlobFromPeer(peerId, blobHash) {
@@ -4620,8 +4712,8 @@ export class SyncManager {
             console.warn(`Font blob hash mismatch for ${blobHash} (got ${actualHash})`)
             return
         }
-        const payload = TEXT_DECODER.decode(resp.body)
-        await saveFontBlob(blobHash, payload)
+        const mimeType = isFontBundleBytes(resp.body) ? FONT_BUNDLE_MIME : detectFontMime(resp.body)
+        await saveFontBlob(blobHash, new Blob([resp.body], { type: mimeType }), mimeType)
         this.callbacks.onThemesOrFontsChanged?.()
     }
 
@@ -4760,12 +4852,13 @@ export class SyncManager {
                     value: { completed: Boolean(book.completed) },
                 })
             }
-            if (book.coverHash && book.coverDataUrl && !(await hasCoverBlob(book.coverHash))) {
-                const compressed = await compressCoverForSync(book.coverDataUrl)
+            const legacyCover = book.coverDataUrl || book.coverBlob || null
+            if (book.coverHash && legacyCover && !(await hasCoverBlob(book.coverHash))) {
+                const compressed = await compressCoverForSync(legacyCover)
                 if (compressed) {
-                    await saveCoverBlob(book.coverHash, compressed.dataUrl, compressed.mimeType)
+                    await saveCoverBlob(book.coverHash, compressed.blob, compressed.mimeType)
                     if (compressed.hash !== book.coverHash) {
-                        await saveCoverBlob(compressed.hash, compressed.dataUrl, compressed.mimeType)
+                        await saveCoverBlob(compressed.hash, compressed.blob, compressed.mimeType)
                     }
                 }
             }
@@ -5026,8 +5119,6 @@ export class SyncManager {
                 await deleteBookFile(book.id)
                 await updateBookProgress(book.id, {
                     hasFile: false,
-                    coverDataUrl: null,
-                    coverDataHash: null,
                     hiddenLocally: true,
                     dismissedDeleteProposals: dismissed,
                 })
@@ -5046,6 +5137,7 @@ export class SyncManager {
         }
         this.callbacks.onLibraryChanged?.()
         this.broadcastAvailableFiles().catch(() => {})
+        this._gcLocalBlobs().catch(() => {})
     }
 
     async proposeDeleteOnAllDevices(book) {
@@ -5060,8 +5152,6 @@ export class SyncManager {
         await deleteBookFile(book.id)
         await updateBookProgress(book.id, {
             hasFile: false,
-            coverDataUrl: null,
-            coverDataHash: null,
             hiddenLocally: true,
             dismissedDeleteProposals: { ...(book.dismissedDeleteProposals || {}), [pKey]: now },
         })
@@ -5076,6 +5166,7 @@ export class SyncManager {
             },
         ], { push: true, entityKey: `book:${ch}` })
         this.broadcastAvailableFiles().catch(() => {})
+        this._gcLocalBlobs().catch(() => {})
     }
 
     async removeBookLocally(book) {

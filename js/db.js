@@ -1,5 +1,12 @@
+import {
+    decodeDataUrlToBytes,
+    detectFontMime,
+    FONT_BUNDLE_MIME,
+    isFontBundleBytes,
+} from './sync-model.js'
+
 const DB_NAME = 'foliate-pwa-db'
-const DB_VERSION = 4
+const DB_VERSION = 5
 
 export const DEFAULT_SETTINGS = {
     theme: 'system', // system | light | sepia | dark | warm-dark | amoled | custom:<id> | custom-draft
@@ -13,11 +20,10 @@ export const DEFAULT_SETTINGS = {
     letterSpacing: 0,
     paragraphSpacing: 0.5,
     fontFamily: 'serif', // serif | sans | mono | custom
+    customFontId: '',
     customFontName: '',
-    customFontDataUrl: null,
-    customFontCSS: null,
     lastSystemFont: '',
-    customFonts: [], // hydrated from `fonts` + `fontBlobs` stores
+    customFonts: [], // lightweight metadata hydrated from `fonts` + `fontBlobs` keys
     flow: 'paginated', // paginated | scrolled
     maxColumns: 2, // 1 | 2
     maxWidth: 720, // px
@@ -331,6 +337,64 @@ function openDB() {
                         })
                     }
                 }
+            // v4 -> v5 migration: binary coverBlobs, strip duplicated inline covers on hashed books, drop legacy syncPeers
+            if (oldVersion >= 3 && oldVersion < 5) {
+                if (db.objectStoreNames.contains('syncPeers')) {
+                    db.deleteObjectStore('syncPeers')
+                }
+                const coverBlobsStore = tx.objectStore('coverBlobs')
+                coverBlobsStore.openCursor().onsuccess = e => {
+                    const cursor = e.target.result
+                    if (!cursor) return
+                    const rec = cursor.value
+                    if (rec?.dataUrl && !rec.blob) {
+                        const decoded = decodeDataUrlToBytes(rec.dataUrl)
+                        if (decoded && decoded.bytes.byteLength > 0) {
+                            const mimeType = rec.mimeType || decoded.mimeType || 'image/webp'
+                            cursor.update({
+                                coverHash: rec.coverHash,
+                                blob: new Blob([decoded.bytes], { type: mimeType }),
+                                mimeType,
+                            })
+                        }
+                    }
+                    cursor.continue()
+                }
+                booksStore.openCursor().onsuccess = e => {
+                    const cursor = e.target.result
+                    if (!cursor) return
+                    const b = cursor.value
+                    cursor.continue()
+                    if (!b?.coverHash) return
+                    if (!('coverDataUrl' in b) && !('coverDataHash' in b) && !('coverBlob' in b)) return
+                    const coverHash = b.coverHash
+                    const rawDataUrl = b.coverDataUrl
+                    const rawBlob = b.coverBlob
+                    const cleaned = { ...b }
+                    delete cleaned.coverDataUrl
+                    delete cleaned.coverDataHash
+                    delete cleaned.coverBlob
+                    coverBlobsStore.get(coverHash).onsuccess = ge => {
+                        const existingCover = ge.target.result
+                        if (!existingCover) {
+                            if (rawBlob instanceof Blob && rawBlob.size > 0) {
+                                const mimeType = rawBlob.type || 'image/webp'
+                                coverBlobsStore.put({ coverHash, blob: rawBlob, mimeType })
+                            } else if (typeof rawDataUrl === 'string' && rawDataUrl.startsWith('data:image/')) {
+                                const decoded = decodeDataUrlToBytes(rawDataUrl)
+                                if (decoded && decoded.bytes.byteLength > 0) {
+                                    const mimeType = decoded.mimeType || 'image/webp'
+                                    coverBlobsStore.put({
+                                        coverHash,
+                                        blob: new Blob([decoded.bytes], { type: mimeType }),
+                                        mimeType,
+                                    })
+                                }
+                            }
+                        }
+                        booksStore.put(cleaned)
+                    }
+                }
             }
         }
         req.onsuccess = () => resolve(req.result)
@@ -391,6 +455,11 @@ export async function getBookByContentHash(contentHash) {
 export async function saveBook(book) {
     const clean = { ...book }
     if ('fileBlob' in clean) delete clean.fileBlob
+    if (clean.coverHash) {
+        delete clean.coverDataUrl
+        delete clean.coverDataHash
+        delete clean.coverBlob
+    }
     return withStore('books', 'readwrite', store => store.put(clean))
 }
 
@@ -407,6 +476,11 @@ export async function updateBookProgress(id, updates) {
             if (!patch) return resolve(existing)
             const updated = { ...existing, ...patch }
             if ('fileBlob' in updated) delete updated.fileBlob
+            if (updated.coverHash) {
+                delete updated.coverDataUrl
+                delete updated.coverDataHash
+                delete updated.coverBlob
+            }
             const putReq = store.put(updated)
             putReq.onsuccess = () => resolve(updated)
             putReq.onerror = () => reject(putReq.error)
@@ -645,21 +719,56 @@ export async function getAllFontBlobHashes() {
     return withStore('fontBlobs', 'readonly', store => store.getAllKeys())
 }
 
+export async function getFontBlobRecord(blobHash) {
+    if (!blobHash) return null
+    return withStore('fontBlobs', 'readonly', store => store.get(blobHash))
+}
+
 export async function getFontBlob(blobHash) {
     if (!blobHash) return null
     const rec = await withStore('fontBlobs', 'readonly', store => store.get(blobHash))
-    return rec?.payload ?? null
+    if (!rec) return null
+    if (rec.blob instanceof Blob && rec.blob.size > 0) {
+        return {
+            blobHash: rec.blobHash,
+            blob: rec.blob,
+            mimeType: rec.mimeType || rec.blob.type || 'application/octet-stream',
+        }
+    }
+    if (typeof rec.payload === 'string' && rec.payload.length > 0) {
+        return {
+            blobHash: rec.blobHash,
+            blob: null,
+            mimeType: '',
+            legacyPayload: rec.payload,
+        }
+    }
+    return null
 }
 
 export async function hasFontBlob(blobHash) {
     if (!blobHash) return false
     const rec = await withStore('fontBlobs', 'readonly', store => store.get(blobHash))
-    return Boolean(rec?.payload)
+    return Boolean((rec?.blob instanceof Blob && rec.blob.size > 0) || rec?.payload)
 }
 
-export async function saveFontBlob(blobHash, payload) {
-    if (!blobHash || !payload) return
-    return withStore('fontBlobs', 'readwrite', store => store.put({ blobHash, payload }))
+export async function saveFontBlob(blobHash, blobOrBytes, mimeType = '') {
+    if (!blobHash || !blobOrBytes) return
+    let blob
+    let resolvedMime = mimeType
+    if (blobOrBytes instanceof Blob) {
+        resolvedMime = resolvedMime || blobOrBytes.type || 'application/octet-stream'
+        blob = blobOrBytes.type === resolvedMime ? blobOrBytes : new Blob([blobOrBytes], { type: resolvedMime })
+    } else if (blobOrBytes instanceof Uint8Array || blobOrBytes instanceof ArrayBuffer) {
+        const bytes = blobOrBytes instanceof Uint8Array ? blobOrBytes : new Uint8Array(blobOrBytes)
+        if (!resolvedMime) {
+            resolvedMime = isFontBundleBytes(bytes) ? FONT_BUNDLE_MIME : detectFontMime(bytes)
+        }
+        blob = new Blob([bytes], { type: resolvedMime })
+    } else {
+        return
+    }
+    return withStore('fontBlobs', 'readwrite', store => store.put({ blobHash, blob, mimeType: resolvedMime }))
 }
 
 export async function deleteFontBlob(blobHash) {
@@ -667,21 +776,21 @@ export async function deleteFontBlob(blobHash) {
     return withStore('fontBlobs', 'readwrite', store => store.delete(blobHash))
 }
 
-export async function getHydratedCustomFonts() {
-    const fonts = await getActiveFonts()
-    const hydrated = []
-    for (const f of fonts) {
-        const payload = f.blobHash ? await getFontBlob(f.blobHash) : null
-        if (!payload) continue
-        hydrated.push({
+export async function getAvailableCustomFonts() {
+    const [fonts, blobHashes] = await Promise.all([
+        getActiveFonts(),
+        getAllFontBlobHashes(),
+    ])
+    const hashSet = new Set(blobHashes)
+    return fonts
+        .filter(f => f?.blobHash && hashSet.has(f.blobHash))
+        .map(f => ({
             id: f.id,
             name: f.name,
-            dataUrl: f.kind === 'file' ? payload : null,
-            css: f.kind === 'css' ? payload : null,
+            kind: f.kind === 'css' ? 'css' : 'file',
             blobHash: f.blobHash,
-        })
-    }
-    return hydrated
+            blobSize: Number(f.blobSize) || 0,
+        }))
 }
 
 // -----------------------------------------------------------------------------
@@ -717,7 +826,7 @@ export async function getSettings() {
     raw.customThemes = themes.map(({ id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, menuActive, accent, accentMenu, ok, okText, error, errorText, syncConnected, syncOnline, syncOffline }) => ({
         id, name, bg, fg, pageMuted, menuBg, menuFg, menuMuted, menuActive, accent, accentMenu, ok, okText, error, errorText, syncConnected, syncOnline, syncOffline,
     }))
-    const fonts = await getHydratedCustomFonts()
+    const fonts = await getAvailableCustomFonts()
     if (fonts.length > 0 || !Array.isArray(record?.value?.customFonts) || record.value.customFonts.length === 0) {
         raw.customFonts = fonts
     }
@@ -726,8 +835,10 @@ export async function getSettings() {
 
 export async function saveSettings(settings) {
     const toStore = { ...settings }
-    // Keep customThemes in `themes` store and customFonts in `fonts`+`fontBlobs` (once migrated)
+    // Keep customThemes in `themes` store and customFonts/binaries in `fonts`+`fontBlobs`
     delete toStore.customThemes
+    delete toStore.customFontDataUrl
+    delete toStore.customFontCSS
     if (toStore._fontsMigrated) {
         delete toStore.customFonts
     }
@@ -899,18 +1010,55 @@ export async function getAllCoverBlobHashes() {
 
 export async function getCoverBlob(coverHash) {
     if (!coverHash) return null
-    return withStore('coverBlobs', 'readonly', store => store.get(coverHash))
+    const rec = await withStore('coverBlobs', 'readonly', store => store.get(coverHash))
+    if (!rec) return null
+    if (rec.blob instanceof Blob && rec.blob.size > 0) {
+        return {
+            coverHash: rec.coverHash,
+            blob: rec.blob,
+            mimeType: rec.mimeType || rec.blob.type || 'image/webp',
+        }
+    }
+    if (typeof rec.dataUrl === 'string' && rec.dataUrl.startsWith('data:')) {
+        const decoded = decodeDataUrlToBytes(rec.dataUrl)
+        if (decoded && decoded.bytes.byteLength > 0) {
+            const mimeType = rec.mimeType || decoded.mimeType || 'image/webp'
+            return {
+                coverHash: rec.coverHash,
+                blob: new Blob([decoded.bytes], { type: mimeType }),
+                mimeType,
+            }
+        }
+    }
+    return null
 }
 
 export async function hasCoverBlob(coverHash) {
     if (!coverHash) return false
     const rec = await withStore('coverBlobs', 'readonly', store => store.get(coverHash))
-    return Boolean(rec?.dataUrl)
+    return Boolean((rec?.blob instanceof Blob && rec.blob.size > 0) || rec?.dataUrl)
 }
 
-export async function saveCoverBlob(coverHash, dataUrl, mimeType = 'image/webp') {
-    if (!coverHash || !dataUrl) return
-    return withStore('coverBlobs', 'readwrite', store => store.put({ coverHash, dataUrl, mimeType }))
+export async function saveCoverBlob(coverHash, blobOrBytes, mimeType = 'image/webp') {
+    if (!coverHash || !blobOrBytes) return
+    let blob
+    let resolvedMime = mimeType
+    if (blobOrBytes instanceof Blob) {
+        resolvedMime = resolvedMime || blobOrBytes.type || 'image/webp'
+        blob = blobOrBytes.type === resolvedMime ? blobOrBytes : new Blob([blobOrBytes], { type: resolvedMime })
+    } else if (blobOrBytes instanceof Uint8Array || blobOrBytes instanceof ArrayBuffer) {
+        const bytes = blobOrBytes instanceof Uint8Array ? blobOrBytes : new Uint8Array(blobOrBytes)
+        resolvedMime = resolvedMime || 'image/webp'
+        blob = new Blob([bytes], { type: resolvedMime })
+    } else if (typeof blobOrBytes === 'string' && blobOrBytes.startsWith('data:')) {
+        const decoded = decodeDataUrlToBytes(blobOrBytes)
+        if (!decoded || decoded.bytes.byteLength === 0) return
+        resolvedMime = resolvedMime || decoded.mimeType || 'image/webp'
+        blob = new Blob([decoded.bytes], { type: resolvedMime })
+    } else {
+        return
+    }
+    return withStore('coverBlobs', 'readwrite', store => store.put({ coverHash, blob, mimeType: resolvedMime }))
 }
 
 export async function deleteCoverBlob(coverHash) {

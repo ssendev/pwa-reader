@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const NUM_BUCKETS: usize = 64;
 pub const PAIRING_PREFIX: &str = "reader-pair:v2:";
 

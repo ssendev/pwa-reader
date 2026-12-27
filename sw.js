@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v424'
+const CACHE_NAME = 'foliate-pwa-v425'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 const DB_NAME = 'foliate-pwa-db'
 const CSP_HEADER = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss: ws:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"
@@ -61,7 +61,7 @@ self.addEventListener('activate', event => {
     )
 })
 
-function readBookFromDB(bookId) {
+function readRecordFromDB(storeName, key) {
     return new Promise(resolve => {
         let req
         try {
@@ -72,13 +72,13 @@ function readBookFromDB(bookId) {
         req.onerror = () => resolve(null)
         req.onsuccess = () => {
             const db = req.result
-            if (!db.objectStoreNames.contains('books')) {
+            if (!db.objectStoreNames.contains(storeName)) {
                 db.close()
                 return resolve(null)
             }
             try {
-                const tx = db.transaction('books', 'readonly')
-                const getReq = tx.objectStore('books').get(bookId)
+                const tx = db.transaction(storeName, 'readonly')
+                const getReq = tx.objectStore(storeName).get(key)
                 getReq.onsuccess = () => {
                     db.close()
                     resolve(getReq.result || null)
@@ -94,6 +94,8 @@ function readBookFromDB(bookId) {
         }
     })
 }
+
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 
 function dataUrlToResponse(dataUrl) {
     const commaIdx = dataUrl.indexOf(',')
@@ -117,26 +119,120 @@ function dataUrlToResponse(dataUrl) {
     return new Response(bytes, {
         headers: {
             'Content-Type': mimeType,
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Cache-Control': IMMUTABLE_CACHE_CONTROL,
         },
     })
 }
 
-async function serveBookCover(bookId) {
-    const book = await readBookFromDB(bookId)
-    let response = null
+function coverRecordToResponse(rec) {
+    if (!rec) return null
+    if (rec.blob && rec.blob.size > 0) {
+        return new Response(rec.blob, {
+            headers: {
+                'Content-Type': rec.mimeType || rec.blob.type || 'image/webp',
+                'Cache-Control': IMMUTABLE_CACHE_CONTROL,
+            },
+        })
+    }
+    if (rec.dataUrl?.startsWith('data:image/')) {
+        return dataUrlToResponse(rec.dataUrl)
+    }
+    return null
+}
+
+async function serveBookCover(key) {
+    const direct = coverRecordToResponse(await readRecordFromDB('coverBlobs', key))
+    if (direct) return direct
+
+    const book = await readRecordFromDB('books', key)
+    if (book?.coverHash && book.coverHash !== key) {
+        const byHash = coverRecordToResponse(await readRecordFromDB('coverBlobs', book.coverHash))
+        if (byHash) return byHash
+    }
     if (book?.coverDataUrl?.startsWith('data:image/')) {
-        response = dataUrlToResponse(book.coverDataUrl)
-    } else if (book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/')) {
-        response = new Response(book.coverBlob, {
+        const res = dataUrlToResponse(book.coverDataUrl)
+        if (res) return res
+    }
+    if (book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/')) {
+        return new Response(book.coverBlob, {
             headers: {
                 'Content-Type': book.coverBlob.type,
-                'Cache-Control': 'public, max-age=31536000, immutable',
+                'Cache-Control': IMMUTABLE_CACHE_CONTROL,
             },
         })
     }
 
-    return response || new Response(null, { status: 404 })
+    return new Response(null, { status: 404 })
+}
+
+function extractErfbAsset(bytes, targetIdx) {
+    if (!bytes || bytes.length < 12) return null
+    if (bytes[0] !== 0x45 || bytes[1] !== 0x52 || bytes[2] !== 0x46 || bytes[3] !== 0x42 || bytes[4] !== 1) {
+        return null
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const assetCount = view.getUint16(6, false)
+    if (targetIdx < 0 || targetIdx >= assetCount) return null
+    const cssLen = view.getUint32(8, false)
+    let pos = 12 + cssLen
+    if (pos > bytes.byteLength) return null
+    const decoder = new TextDecoder()
+    for (let i = 0; i <= targetIdx; i++) {
+        if (pos + 2 > bytes.byteLength) return null
+        const mimeLen = view.getUint16(pos, false)
+        pos += 2
+        if (pos + mimeLen + 4 > bytes.byteLength) return null
+        const mimeStart = pos
+        pos += mimeLen
+        const dataLen = view.getUint32(pos, false)
+        pos += 4
+        if (pos + dataLen > bytes.byteLength) return null
+        if (i === targetIdx) {
+            const mimeType = decoder.decode(bytes.subarray(mimeStart, mimeStart + mimeLen))
+            return {
+                mimeType: mimeType || 'font/woff2',
+                bytes: bytes.subarray(pos, pos + dataLen),
+            }
+        }
+        pos += dataLen
+    }
+    return null
+}
+
+async function serveFontAsset(blobHash, assetIdx) {
+    const rec = await readRecordFromDB('fontBlobs', blobHash)
+    if (!rec) return new Response(null, { status: 404 })
+
+    if (assetIdx === null) {
+        if (rec.blob && rec.blob.size > 0) {
+            return new Response(rec.blob, {
+                headers: {
+                    'Content-Type': rec.mimeType || rec.blob.type || 'application/octet-stream',
+                    'Cache-Control': IMMUTABLE_CACHE_CONTROL,
+                },
+            })
+        }
+        if (typeof rec.payload === 'string' && rec.payload.startsWith('data:')) {
+            const res = dataUrlToResponse(rec.payload)
+            if (res) return res
+        }
+        return new Response(null, { status: 404 })
+    }
+
+    if (!rec.blob || rec.blob.size === 0) return new Response(null, { status: 404 })
+    try {
+        const bytes = new Uint8Array(await rec.blob.arrayBuffer())
+        const asset = extractErfbAsset(bytes, assetIdx)
+        if (!asset) return new Response(null, { status: 404 })
+        return new Response(asset.bytes, {
+            headers: {
+                'Content-Type': asset.mimeType,
+                'Cache-Control': IMMUTABLE_CACHE_CONTROL,
+            },
+        })
+    } catch {
+        return new Response(null, { status: 404 })
+    }
 }
 
 function withSecurityHeaders(request, response) {
@@ -169,10 +265,18 @@ self.addEventListener('fetch', event => {
         return
     }
 
+    const fontMatch = url.pathname.match(/\/fonts\/([^/]+)(?:\/(\d+))?$/)
+    if (fontMatch) {
+        const blobHash = decodeURIComponent(fontMatch[1])
+        const assetIdx = fontMatch[2] !== undefined ? Number(fontMatch[2]) : null
+        event.respondWith(serveFontAsset(blobHash, assetIdx))
+        return
+    }
+
     const coverMatch = url.pathname.match(/\/covers\/([^/]+)$/)
     if (coverMatch) {
-        const bookId = decodeURIComponent(coverMatch[1])
-        event.respondWith(serveBookCover(bookId))
+        const key = decodeURIComponent(coverMatch[1])
+        event.respondWith(serveBookCover(key))
         return
     }
 

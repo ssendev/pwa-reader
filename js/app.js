@@ -22,6 +22,10 @@ import {
     getSettings,
     saveSettings,
     getAllPeers,
+    getAllCoverBlobHashes,
+    getCoverBlob,
+    saveCoverBlob,
+    getFontBlob,
 } from './db.js'
 import {
     buildLocalNavigationUpdate,
@@ -29,6 +33,10 @@ import {
     normalizeDeleteState,
     hlcTick,
     pushPositionHistory,
+    FONT_BUNDLE_MIME,
+    detectFontMime,
+    packFontBundle,
+    unpackFontBundle,
 } from './sync-model.js'
 import {
     SyncManager,
@@ -350,15 +358,6 @@ const FONT_FAMILIES = {
     mono: '"JetBrains Mono", "Roboto Mono", ui-monospace, monospace',
 }
 
-function blobToDataURL(blob) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(reader.result)
-        reader.onerror = () => reject(reader.error)
-        reader.readAsDataURL(blob)
-    })
-}
-
 async function extractCoverBlob(book) {
     try {
         const cover = await book.getCover?.()
@@ -503,28 +502,31 @@ const FALLBACK_SYSTEM_FONTS = [
     'Courier New',
 ]
 
-function getFontSpec(settings) {
+function getFontSpec(settings, activeFont = null) {
     let fontFace = ''
+    let swFontFace = ''
     let font = FONT_FAMILIES[settings.fontFamily] || FONT_FAMILIES.serif
     if (settings.fontFamily === 'custom') {
-        if (settings.customFontCSS && settings.customFontName?.trim()) {
+        if (activeFont?.kind === 'css' && activeFont.readerFontFace && settings.customFontName?.trim()) {
             const safeName = settings.customFontName.trim().replace(/["\\]/g, '')
-            fontFace = settings.customFontCSS
+            fontFace = activeFont.readerFontFace
+            swFontFace = activeFont.swFontFace || activeFont.readerFontFace
             font = `"${safeName}", serif`
-        } else if (settings.customFontDataUrl) {
-            fontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${settings.customFontDataUrl}"); }`
+        } else if (activeFont?.kind === 'file' && activeFont.readerFontFace) {
+            fontFace = activeFont.readerFontFace
+            swFontFace = activeFont.swFontFace || activeFont.readerFontFace
             font = '"ReaderCustomFont", serif'
         } else if (settings.customFontName?.trim()) {
             const safeName = settings.customFontName.trim().replace(/["\\]/g, '')
             font = `"${safeName}", serif`
         }
     }
-    return { fontFace, font }
+    return { fontFace, swFontFace, font }
 }
 
-function getReaderCSS(settings) {
+function getReaderCSS(settings, activeFont = null) {
     const t = getThemeColors(settings)
-    const { fontFace, font } = getFontSpec(settings)
+    const { fontFace, font } = getFontSpec(settings, activeFont)
     const darkImgCSS = t.scheme === 'dark'
         ? (settings.darkImages === 'invert-dim'
             ? 'img, svg, canvas { filter: invert(1) hue-rotate(180deg) brightness(0.75) !important; } svg img, svg svg { filter: none !important; }'
@@ -583,7 +585,10 @@ class FoliatePWA {
     currentBookmarks = []
     view = null
     tocView = null
-    coverObjectUrls = []
+    availableCoverHashes = new Set()
+    coverHashesLoaded = false
+    coverObjectUrlMap = new Map()
+    _activeFontCache = { blobHash: null, kind: null, readerFontFace: '', swFontFace: '', objectUrls: [] }
     toolbarsVisible = true
     contextBook = null
     lastDrawerTab = 'toc'
@@ -612,6 +617,7 @@ class FoliatePWA {
 
     async init() {
         this.settings = await getSettings()
+        await this.resolveActiveCustomFont()
         this.applyThemeUI()
         document.fonts?.ready?.then(() => this.updateAppBarLayout())
         this.storagePersisted = await this.checkStoragePersisted()
@@ -1366,9 +1372,8 @@ class FoliatePWA {
             if (val === 'serif' || val === 'sans' || val === 'mono') {
                 this.updateSettings({
                     fontFamily: val,
+                    customFontId: '',
                     customFontName: '',
-                    customFontDataUrl: null,
-                    customFontCSS: null,
                 })
             } else if (val.startsWith('saved:')) {
                 const id = val.slice(6)
@@ -1376,16 +1381,14 @@ class FoliatePWA {
                 if (!found) return
                 this.updateSettings({
                     fontFamily: 'custom',
+                    customFontId: found.id,
                     customFontName: found.name,
-                    customFontDataUrl: found.dataUrl || null,
-                    customFontCSS: found.css || null,
                 })
             } else if (val.startsWith('sys:')) {
                 this.updateSettings({
                     fontFamily: 'custom',
+                    customFontId: '',
                     customFontName: val.slice(4),
-                    customFontDataUrl: null,
-                    customFontCSS: null,
                 })
             }
         })
@@ -1447,10 +1450,9 @@ class FoliatePWA {
             if (!e.target.value) return
             this.updateSettings({
                 fontFamily: 'custom',
+                customFontId: '',
                 customFontName: e.target.value,
                 lastSystemFont: e.target.value,
-                customFontDataUrl: null,
-                customFontCSS: null,
             })
         })
 
@@ -1467,9 +1469,8 @@ class FoliatePWA {
             this.updateSettings({
                 customFonts: nextList,
                 fontFamily: 'serif',
+                customFontId: '',
                 customFontName: '',
-                customFontDataUrl: null,
-                customFontCSS: null,
             })
             this.showToast(`Deleted "${target.name}"`)
         })
@@ -1481,17 +1482,26 @@ class FoliatePWA {
             fontFileInput.value = ''
             if (!file) return
             try {
-                const dataUrl = await blobToDataURL(file)
+                const bytes = new Uint8Array(await file.arrayBuffer())
+                const mimeType = (file.type && file.type !== 'application/octet-stream')
+                    ? file.type
+                    : detectFontMime(bytes)
+                const blob = new Blob([bytes], { type: mimeType })
                 const name = file.name.replace(/\.[^.]+$/, '')
                 const existing = (this.settings.customFonts || []).filter(f => f.name !== name)
                 const id = Date.now().toString(36)
-                const entry = { id, name, dataUrl, css: null }
-                await this.sync?.saveAndSyncFont({ id, name, kind: 'file', payload: dataUrl })
+                const saved = await this.sync?.saveAndSyncFont({ id, name, kind: 'file', bytes, blob, mimeType })
+                const entry = {
+                    id: saved?.id || id,
+                    name,
+                    kind: 'file',
+                    blobHash: saved?.blobHash || '',
+                    blobSize: bytes.byteLength,
+                }
                 await this.updateSettings({
                     fontFamily: 'custom',
+                    customFontId: entry.id,
                     customFontName: name,
-                    customFontDataUrl: dataUrl,
-                    customFontCSS: null,
                     customFonts: [...existing, entry],
                 })
                 this.showToast(`Saved font "${name}"`)
@@ -1864,7 +1874,7 @@ class FoliatePWA {
         darkModeQuery.addEventListener('change', () => {
             if (this.settings?.theme === 'system') {
                 this.applyThemeUI()
-                this.view?.renderer?.setStyles?.(getReaderCSS(this.settings))
+                this.view?.renderer?.setStyles?.(this.getActiveReaderCSS())
             }
         })
     }
@@ -2026,6 +2036,94 @@ class FoliatePWA {
         this.updateDrawerHeaderClamp()
     }
 
+    _clearActiveFontCache() {
+        for (const url of this._activeFontCache.objectUrls) {
+            URL.revokeObjectURL(url)
+        }
+        this._activeFontCache = {
+            blobHash: null,
+            kind: null,
+            readerFontFace: '',
+            swFontFace: '',
+            objectUrls: [],
+        }
+    }
+
+    async resolveActiveCustomFont() {
+        if (!this.settings || this.settings.fontFamily !== 'custom') {
+            this._clearActiveFontCache()
+            return
+        }
+        const savedFonts = this.settings.customFonts || []
+        let entry = this.settings.customFontId
+            ? savedFonts.find(f => f.id === this.settings.customFontId)
+            : null
+        if (!entry && (this.settings.customFontDataUrl || this.settings.customFontCSS) && this.settings.customFontName) {
+            entry = savedFonts.find(f => f.name === this.settings.customFontName) || null
+        }
+        if (!entry?.blobHash) {
+            this._clearActiveFontCache()
+            return
+        }
+        if (this._activeFontCache.blobHash === entry.blobHash && this._activeFontCache.readerFontFace) {
+            return
+        }
+
+        this._clearActiveFontCache()
+        const rec = await getFontBlob(entry.blobHash)
+        if (!rec) return
+
+        const objectUrls = []
+        let readerFontFace = ''
+        let swFontFace = ''
+
+        if (entry.kind === 'file') {
+            if (rec.blob) {
+                const objUrl = URL.createObjectURL(rec.blob)
+                objectUrls.push(objUrl)
+                readerFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${objUrl}"); }`
+                swFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("./fonts/${encodeURIComponent(entry.blobHash)}"); }`
+            } else if (rec.legacyPayload) {
+                readerFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${rec.legacyPayload}"); }`
+                swFontFace = readerFontFace
+            }
+        } else if (entry.kind === 'css') {
+            if (rec.blob) {
+                const bytes = new Uint8Array(await rec.blob.arrayBuffer())
+                const bundle = unpackFontBundle(bytes)
+                if (bundle) {
+                    let readerCss = bundle.css
+                    let swCss = bundle.css
+                    for (let i = 0; i < bundle.assets.length; i++) {
+                        const a = bundle.assets[i]
+                        const objUrl = URL.createObjectURL(new Blob([a.bytes], { type: a.mimeType }))
+                        objectUrls.push(objUrl)
+                        const placeholder = `__ERFB_${i}__`
+                        readerCss = readerCss.split(placeholder).join(objUrl)
+                        swCss = swCss.split(placeholder).join(`./fonts/${encodeURIComponent(entry.blobHash)}/${i}`)
+                    }
+                    readerFontFace = readerCss
+                    swFontFace = swCss
+                }
+            } else if (rec.legacyPayload) {
+                readerFontFace = rec.legacyPayload
+                swFontFace = rec.legacyPayload
+            }
+        }
+
+        this._activeFontCache = {
+            blobHash: entry.blobHash,
+            kind: entry.kind,
+            readerFontFace,
+            swFontFace,
+            objectUrls,
+        }
+    }
+
+    getActiveReaderCSS() {
+        return getReaderCSS(this.settings, this._activeFontCache)
+    }
+
     updateBootCache(patch) {
         try {
             const prev = JSON.parse(localStorage.getItem('foliate-ui-boot') || '{}') || {}
@@ -2077,7 +2175,7 @@ class FoliatePWA {
             root.style.removeProperty('--sync-online')
             root.style.removeProperty('--sync-offline')
         }
-        const { fontFace, font } = getFontSpec(this.settings)
+        const { fontFace, swFontFace, font } = getFontSpec(this.settings, this._activeFontCache)
         root.style.setProperty('--reader-font', font)
         let fontStyleEl = document.getElementById('custom-font-style')
         if (!fontStyleEl) {
@@ -2088,8 +2186,8 @@ class FoliatePWA {
         fontStyleEl.textContent = fontFace
         if ('caches' in window) {
             caches.open('foliate-custom-font').then(cache => {
-                if (fontFace) {
-                    return cache.put('./custom-font.css', new Response(fontFace, {
+                if (swFontFace) {
+                    return cache.put('./custom-font.css', new Response(swFontFace, {
                         headers: { 'Content-Type': 'text/css; charset=utf-8' },
                     }))
                 }
@@ -2244,9 +2342,11 @@ class FoliatePWA {
         for (const f of savedFonts) {
             const opt = document.createElement('option')
             opt.value = `saved:${f.id}`
-            opt.textContent = `${f.name} (${f.css ? 'Google' : 'File'})`
-            if (this.settings.fontFamily === 'custom' && f.name === this.settings.customFontName
-                && (this.settings.customFontDataUrl || this.settings.customFontCSS)) {
+            opt.textContent = `${f.name} (${f.kind === 'css' ? 'Google' : 'File'})`
+            if (this.settings.fontFamily === 'custom' && (
+                (this.settings.customFontId && f.id === this.settings.customFontId)
+                || (!this.settings.customFontId && (this.settings.customFontDataUrl || this.settings.customFontCSS) && f.name === this.settings.customFontName)
+            )) {
                 activeSavedId = f.id
             }
             fontSelect.append(opt)
@@ -2373,25 +2473,49 @@ class FoliatePWA {
             const cssFamilyMatch = css.match(/font-family\s*:\s*['"]([^'"]+)['"]/)
             const finalName = cssFamilyMatch ? cssFamilyMatch[1] : parsedName
 
-            // Download every font file URL and inline it as a data URL so Google is never contacted again
+            // Download every font file URL and pack raw binary assets into an ERFB bundle (zero Base64)
             const urls = [...new Set([...css.matchAll(/url\((https:\/\/[^)]+)\)/g)].map(m => m[1]))]
             if (!urls.length) throw new Error('No font files found')
+            const assets = []
             for (const url of urls) {
                 const fontRes = await fetch(url)
                 if (!fontRes.ok) continue
-                const dataUrl = await blobToDataURL(await fontRes.blob())
-                css = css.split(url).join(dataUrl)
+                const bytes = new Uint8Array(await fontRes.arrayBuffer())
+                if (!bytes.byteLength) continue
+                const rawMime = fontRes.headers.get('content-type')?.split(';')[0]?.trim() || ''
+                const mimeType = (rawMime && rawMime !== 'application/octet-stream')
+                    ? rawMime
+                    : detectFontMime(bytes)
+                const idx = assets.length
+                assets.push({ bytes, mimeType })
+                css = css.split(url).join(`__ERFB_${idx}__`)
             }
+            if (!assets.length) throw new Error('Could not download font files')
+
+            const bundleBytes = packFontBundle(css, assets)
+            const bundleBlob = new Blob([bundleBytes], { type: FONT_BUNDLE_MIME })
 
             const existing = (this.settings.customFonts || []).filter(f => f.name !== finalName)
             const id = Date.now().toString(36)
-            const entry = { id, name: finalName, dataUrl: null, css }
-            await this.sync?.saveAndSyncFont({ id, name: finalName, kind: 'css', payload: css })
+            const saved = await this.sync?.saveAndSyncFont({
+                id,
+                name: finalName,
+                kind: 'css',
+                bytes: bundleBytes,
+                blob: bundleBlob,
+                mimeType: FONT_BUNDLE_MIME,
+            })
+            const entry = {
+                id: saved?.id || id,
+                name: finalName,
+                kind: 'css',
+                blobHash: saved?.blobHash || '',
+                blobSize: bundleBytes.byteLength,
+            }
             await this.updateSettings({
                 fontFamily: 'custom',
+                customFontId: entry.id,
                 customFontName: finalName,
-                customFontDataUrl: null,
-                customFontCSS: css,
                 customFonts: [...existing, entry],
             })
             $('#custom-font-name').value = finalName
@@ -2448,6 +2572,7 @@ class FoliatePWA {
         this.settings = { ...this.settings, ...patch }
         await saveSettings(this.settings)
         this.sync?.notifyLocalReaderSettingsChanged(this.settings)
+        await this.resolveActiveCustomFont()
         this.applyThemeUI()
         const marginChanged = patch.marginTop !== undefined || patch.marginBottom !== undefined
             || patch.marginLeft !== undefined || patch.marginRight !== undefined
@@ -2457,7 +2582,7 @@ class FoliatePWA {
             $('#reader-footer')?.classList.remove('hover-show', 'revealed')
         }
         if (this.view?.renderer) {
-            this.view.renderer.setStyles?.(getReaderCSS(this.settings))
+            this.view.renderer.setStyles?.(this.getActiveReaderCSS())
             if (patch.flow !== undefined || marginChanged
                 || patch.maxWidth !== undefined || patch.maxHeight !== undefined
                 || patch.maxColumns !== undefined || patch.animated !== undefined) {
@@ -2473,16 +2598,20 @@ class FoliatePWA {
             const book = await makeBook(file)
             const title = formatLanguageMap(book.metadata?.title) || file.name.replace(/\.[^.]+$/, '')
             const author = formatContributor(book.metadata?.author) || ''
-            let coverDataUrl = null
+            let coverBlob = null
             try {
-                const coverBlob = await extractCoverBlob(book)
-                if (coverBlob && coverBlob.size > 0) {
-                    coverDataUrl = await blobToDataURL(coverBlob)
+                const extracted = await extractCoverBlob(book)
+                if (extracted && extracted.size > 0) {
+                    coverBlob = extracted
                 }
             } catch { /* ignore missing cover */ }
             book.destroy?.()
 
-            const meta = await this.sync.prepareNewBookMetadata(file, coverDataUrl)
+            const meta = await this.sync.prepareNewBookMetadata(file, coverBlob)
+            if (meta.coverHash) {
+                this.availableCoverHashes.add(meta.coverHash)
+                await this.ensureCoverObjectUrl(meta.coverHash)
+            }
             const existing = await getBookByContentHash(meta.contentHash)
             const now = Date.now()
             let id
@@ -2514,11 +2643,7 @@ class FoliatePWA {
                     title: nextTitle,
                     author: nextAuthor,
                     ...(metaChanged ? { metaHlc: hlcTick(existing.metaHlc, deviceId, now) } : {}),
-                    coverDataUrl: existing.coverDataUrl || meta.coverDataUrl || coverDataUrl,
                     coverHash: nextCoverHash,
-                    coverDataHash: existing.coverDataUrl
-                        ? (existing.coverDataHash ?? existing.coverHash ?? null)
-                        : meta.coverHash,
                     coverHlc: nextCoverHlc,
                     importVersion: IMPORT_VERSION,
                     fileName: nextFileName,
@@ -2539,9 +2664,7 @@ class FoliatePWA {
                     contentHash: meta.contentHash,
                     title,
                     author,
-                    coverDataUrl: meta.coverDataUrl || coverDataUrl,
                     coverHash: meta.coverHash,
-                    coverDataHash: meta.coverHash,
                     coverHlc: meta.coverHlc,
                     importVersion: IMPORT_VERSION,
                     fileName: file.name,
@@ -2579,18 +2702,56 @@ class FoliatePWA {
         }
     }
 
-    getBookCoverSrc(book) {
-        const hasDataUrl = book?.coverDataUrl?.startsWith('data:image/')
-        const hasBlob = Boolean(book?.coverBlob && book.coverBlob.size > 0 && book.coverBlob.type?.startsWith('image/'))
-        if (!hasDataUrl && !hasBlob) return null
-        if (navigator.serviceWorker?.controller && book.id) {
-            const ver = book.coverHash || book.coverHlc?.wall || '1'
-            return `./covers/${encodeURIComponent(book.id)}?v=${encodeURIComponent(ver)}`
+    async refreshAvailableCovers(books = null) {
+        const hashes = await getAllCoverBlobHashes()
+        this.availableCoverHashes = new Set(hashes)
+        this.coverHashesLoaded = true
+
+        for (const [hash, url] of this.coverObjectUrlMap) {
+            if (!this.availableCoverHashes.has(hash)) {
+                URL.revokeObjectURL(url)
+                this.coverObjectUrlMap.delete(hash)
+            }
         }
-        if (hasDataUrl) return book.coverDataUrl
-        const url = URL.createObjectURL(book.coverBlob)
-        this.coverObjectUrls.push(url)
-        return url
+
+        if (!navigator.serviceWorker?.controller && Array.isArray(books)) {
+            for (const b of books) {
+                if (!b?.coverHash || !this.availableCoverHashes.has(b.coverHash)) continue
+                if (this.coverObjectUrlMap.has(b.coverHash)) continue
+                const rec = await getCoverBlob(b.coverHash)
+                if (rec?.blob) {
+                    this.coverObjectUrlMap.set(b.coverHash, URL.createObjectURL(rec.blob))
+                }
+            }
+        }
+    }
+
+    async ensureCoverObjectUrl(coverHash) {
+        if (!coverHash) return
+        if (!this.coverHashesLoaded) {
+            await this.refreshAvailableCovers()
+        }
+        if (navigator.serviceWorker?.controller) return
+        if (this.coverObjectUrlMap.has(coverHash)) return
+        const rec = await getCoverBlob(coverHash)
+        if (rec?.blob) {
+            this.availableCoverHashes.add(coverHash)
+            this.coverObjectUrlMap.set(coverHash, URL.createObjectURL(rec.blob))
+        }
+    }
+
+    getBookCoverSrc(book) {
+        if (book?.coverHash) {
+            if (this.coverHashesLoaded && !this.availableCoverHashes.has(book.coverHash)) {
+                return null
+            }
+            if (navigator.serviceWorker?.controller) {
+                return `./covers/${encodeURIComponent(book.coverHash)}`
+            }
+            return this.coverObjectUrlMap.get(book.coverHash) || null
+        }
+        if (book?.coverDataUrl?.startsWith('data:image/')) return book.coverDataUrl
+        return null
     }
 
     createBookCard(book) {
@@ -2800,10 +2961,10 @@ class FoliatePWA {
         const grid = $('#book-grid')
         const empty = $('#empty-state')
 
+        await this.refreshAvailableCovers(books)
+
         if (!books.length) {
             grid.innerHTML = ''
-            this.coverObjectUrls.forEach(url => URL.revokeObjectURL(url))
-            this.coverObjectUrls = []
             empty.classList.remove('hidden')
             return
         }
@@ -3023,7 +3184,7 @@ class FoliatePWA {
         })
 
         this.applyRendererLayout()
-        view.renderer.setStyles?.(getReaderCSS(this.settings))
+        view.renderer.setStyles?.(this.getActiveReaderCSS())
 
         // Restore last reading position or start at beginning
         const initLocation = record.lastTopLineCfi || record.lastCfi
@@ -3066,28 +3227,31 @@ class FoliatePWA {
         requestAnimationFrame(() => this.updateAppBarLayout())
 
         const drawerCover = $('#drawer-cover')
+        await this.ensureCoverObjectUrl(record.coverHash)
         const coverSrc = this.getBookCoverSrc(record)
         if (!coverSrc && (record.importVersion || 0) < IMPORT_VERSION) {
             extractCoverBlob(book).then(async blob => {
-                const dataUrl = blob ? await blobToDataURL(blob) : null
-                if (!dataUrl) {
+                if (!blob || blob.size === 0) {
                     await updateBookProgress(id, { importVersion: IMPORT_VERSION })
                     return
                 }
-                const compressed = await compressCoverForSync(dataUrl)
+                const compressed = await compressCoverForSync(blob)
                 const coverHash = compressed?.hash || null
-                const coverData = compressed?.dataUrl || dataUrl
+                if (coverHash && compressed?.blob) {
+                    await saveCoverBlob(coverHash, compressed.blob, compressed.mimeType)
+                    this.availableCoverHashes.add(coverHash)
+                    await this.ensureCoverObjectUrl(coverHash)
+                }
                 const coverHlc = hlcTick(record.coverHlc, this.sync?.deviceId || 'local', Date.now())
                 const updated = await updateBookProgress(id, {
-                    coverDataUrl: coverData,
                     coverHash,
-                    coverDataHash: coverHash,
                     coverHlc,
                     importVersion: IMPORT_VERSION,
                 })
                 if (coverHash) this.sync?.notifyBookMetaChanged(id)
                 if (this.currentBookId === id) {
-                    drawerCover.src = this.getBookCoverSrc(updated || { ...record, coverDataUrl: coverData, coverHash, coverHlc })
+                    const nextSrc = this.getBookCoverSrc(updated || { ...record, coverHash, coverHlc })
+                    if (nextSrc) drawerCover.src = nextSrc
                 }
             }).catch(() => {})
         }
@@ -4706,10 +4870,13 @@ class FoliatePWA {
             ...this.settings,
             customThemes: fresh.customThemes,
             customFonts: fresh.customFonts,
+            ...(fresh.customFontId && !this.settings.customFontId ? { customFontId: fresh.customFontId } : {}),
         }
+        const prevBlobHash = this._activeFontCache.blobHash
+        await this.resolveActiveCustomFont()
         this.applyThemeUI()
-        if (this.view?.renderer && this.settings.theme?.startsWith('custom:')) {
-            this.view.renderer.setStyles?.(getReaderCSS(this.settings))
+        if (this.view?.renderer && (this.settings.theme?.startsWith('custom:') || this._activeFontCache.blobHash !== prevBlobHash)) {
+            this.view.renderer.setStyles?.(this.getActiveReaderCSS())
         }
     }
 
@@ -4724,6 +4891,14 @@ class FoliatePWA {
                 this.updateBookmarkButton()
                 this.renderPositions(book)
                 this.refreshDevicePositionHighlights(book)
+                if (book.coverHash) {
+                    await this.refreshAvailableCovers([book])
+                    const drawerCover = $('#drawer-cover')
+                    const nextSrc = this.getBookCoverSrc(book)
+                    if (drawerCover && nextSrc && !drawerCover.getAttribute('src')) {
+                        drawerCover.src = nextSrc
+                    }
+                }
             }
         }
     }
@@ -5153,6 +5328,7 @@ class FoliatePWA {
         $('#download-book-size').textContent = book.fileSize ? `Size: ${formatBytes(book.fileSize)}` : ''
 
         const coverImg = $('#download-book-cover')
+        await this.ensureCoverObjectUrl(book.coverHash)
         const coverSrc = this.getBookCoverSrc(book)
         if (coverSrc) {
             coverImg.src = coverSrc

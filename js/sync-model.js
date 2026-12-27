@@ -5,11 +5,12 @@
  * recovery snapshots. Zero DOM dependencies so it is unit-testable.
  */
 
-export const PROTOCOL_VERSION = 17
+export const PROTOCOL_VERSION = 18
 export const NUM_BUCKETS = 64
 export const MAX_POSITION_HISTORY = 100
 
 const TEXT_ENCODER = new TextEncoder()
+const TEXT_DECODER = new TextDecoder()
 
 export async function sha256Hex(bufferOrBytes) {
     const bytes = typeof bufferOrBytes === 'string'
@@ -1391,4 +1392,162 @@ export function reconcileBookActivePosition(book, allPositionsForBook, {
         displacedPosition: null,
         appliedFrom: null,
     }
+}
+
+// -----------------------------------------------------------------------------
+// Binary Font Bundle (`ERFB` v1) & Binary Media Helpers (Protocol v18)
+// -----------------------------------------------------------------------------
+
+export const FONT_BUNDLE_MIME = 'application/x-erfb'
+const ERFB_MAGIC = [0x45, 0x52, 0x46, 0x42] // "ERFB"
+const ERFB_VERSION = 1
+
+export function detectFontMime(bytes) {
+    if (!bytes || bytes.length < 4) return 'application/octet-stream'
+    const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3]
+    if (b0 === 0x77 && b1 === 0x4f && b2 === 0x46 && b3 === 0x32) return 'font/woff2' // wOF2
+    if (b0 === 0x77 && b1 === 0x4f && b2 === 0x46 && b3 === 0x46) return 'font/woff'  // wOFF
+    if (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) return 'font/otf'   // OTTO
+    if ((b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00)
+        || (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) // true
+        || (b0 === 0x74 && b1 === 0x74 && b2 === 0x63 && b3 === 0x66)) { // ttcf
+        return 'font/ttf'
+    }
+    return 'application/octet-stream'
+}
+
+export function decodeDataUrlToBytes(dataUrl) {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null
+    const commaIdx = dataUrl.indexOf(',')
+    if (commaIdx === -1) return null
+    const header = dataUrl.slice(5, commaIdx)
+    const isBase64 = header.endsWith(';base64')
+    const rawMime = (isBase64 ? header.slice(0, -7) : header).split(';')[0].trim()
+    const mimeType = rawMime || 'application/octet-stream'
+    const data = dataUrl.slice(commaIdx + 1)
+    try {
+        let bytes
+        if (isBase64) {
+            const binary = atob(data)
+            bytes = new Uint8Array(binary.length)
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        } else {
+            bytes = TEXT_ENCODER.encode(decodeURIComponent(data))
+        }
+        return { bytes, mimeType }
+    } catch {
+        return null
+    }
+}
+
+export function isFontBundleBytes(bytes) {
+    if (!bytes || bytes.length < 12) return false
+    return bytes[0] === ERFB_MAGIC[0]
+        && bytes[1] === ERFB_MAGIC[1]
+        && bytes[2] === ERFB_MAGIC[2]
+        && bytes[3] === ERFB_MAGIC[3]
+        && bytes[4] === ERFB_VERSION
+}
+
+/**
+ * Pack a CSS font-face stylesheet and its raw binary font assets into an
+ * `ERFB` v1 binary bundle (zero Base64 overhead).
+ * Layout:
+ *   [0..4]   "ERFB"
+ *   [4]      version = 1
+ *   [5]      reserved = 0
+ *   [6..8]   uint16 BE assetCount
+ *   [8..12]  uint32 BE cssLen
+ *   [12..]   UTF-8 CSS with `__ERFB_<idx>__` URL placeholders
+ *   repeat assetCount:
+ *     uint16 BE mimeLen, UTF-8 mime, uint32 BE dataLen, raw asset bytes
+ */
+export function packFontBundle(cssText, assets = []) {
+    const cssBytes = TEXT_ENCODER.encode(String(cssText || ''))
+    const encodedAssets = assets.map(a => {
+        const raw = a.bytes instanceof Uint8Array ? a.bytes : new Uint8Array(a.bytes)
+        const mime = a.mimeType || detectFontMime(raw)
+        const mimeBytes = TEXT_ENCODER.encode(mime)
+        return { mimeBytes, raw }
+    })
+    let totalLen = 12 + cssBytes.byteLength
+    for (const a of encodedAssets) {
+        totalLen += 2 + a.mimeBytes.byteLength + 4 + a.raw.byteLength
+    }
+    const out = new Uint8Array(totalLen)
+    const view = new DataView(out.buffer)
+    out.set(ERFB_MAGIC, 0)
+    out[4] = ERFB_VERSION
+    out[5] = 0
+    view.setUint16(6, encodedAssets.length, false)
+    view.setUint32(8, cssBytes.byteLength, false)
+    let pos = 12
+    out.set(cssBytes, pos)
+    pos += cssBytes.byteLength
+    for (const a of encodedAssets) {
+        view.setUint16(pos, a.mimeBytes.byteLength, false)
+        pos += 2
+        out.set(a.mimeBytes, pos)
+        pos += a.mimeBytes.byteLength
+        view.setUint32(pos, a.raw.byteLength, false)
+        pos += 4
+        out.set(a.raw, pos)
+        pos += a.raw.byteLength
+    }
+    return out
+}
+
+export function unpackFontBundle(bufferOrBytes) {
+    const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : new Uint8Array(bufferOrBytes)
+    if (!isFontBundleBytes(bytes)) return null
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const assetCount = view.getUint16(6, false)
+    const cssLen = view.getUint32(8, false)
+    let pos = 12
+    if (pos + cssLen > bytes.byteLength) return null
+    const css = TEXT_DECODER.decode(bytes.subarray(pos, pos + cssLen))
+    pos += cssLen
+    const assets = []
+    for (let i = 0; i < assetCount; i++) {
+        if (pos + 2 > bytes.byteLength) return null
+        const mimeLen = view.getUint16(pos, false)
+        pos += 2
+        if (pos + mimeLen + 4 > bytes.byteLength) return null
+        const mimeType = TEXT_DECODER.decode(bytes.subarray(pos, pos + mimeLen))
+        pos += mimeLen
+        const dataLen = view.getUint32(pos, false)
+        pos += 4
+        if (pos + dataLen > bytes.byteLength) return null
+        const assetBytes = bytes.subarray(pos, pos + dataLen)
+        pos += dataLen
+        assets.push({ mimeType, bytes: assetBytes })
+    }
+    return { css, assets }
+}
+
+/**
+ * Convert legacy CSS containing inline `url(data:...)` font assets into a
+ * zero-Base64 `ERFB` v1 binary bundle.
+ */
+export function packLegacyCssWithDataUrls(cssText) {
+    const assets = []
+    const seen = new Map()
+    const rewritten = String(cssText || '').replace(
+        /url\(\s*(['"]?)(data:[^)'"]+)\1\s*\)/g,
+        (match, _quote, dataUrl) => {
+            let idx = seen.get(dataUrl)
+            if (idx === undefined) {
+                const decoded = decodeDataUrlToBytes(dataUrl)
+                if (!decoded || decoded.bytes.byteLength === 0) return match
+                const mimeType = (decoded.mimeType && decoded.mimeType !== 'application/octet-stream')
+                    ? decoded.mimeType
+                    : detectFontMime(decoded.bytes)
+                idx = assets.length
+                assets.push({ bytes: decoded.bytes, mimeType })
+                seen.set(dataUrl, idx)
+            }
+            return `url("__ERFB_${idx}__")`
+        },
+    )
+    return { bytes: packFontBundle(rewritten, assets), assetCount: assets.length }
 }
