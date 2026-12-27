@@ -275,6 +275,7 @@ pub fn compute_local_files_hash(hashes: &[String]) -> String {
     short_hash(&unique.join("\n"))
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct SyncStateHashes {
     pub root_hash: String,
@@ -282,6 +283,7 @@ pub struct SyncStateHashes {
     pub buckets: Vec<HashMap<String, String>>,
 }
 
+#[cfg(test)]
 pub fn compute_sync_state_hashes<'a>(
     records: impl Iterator<Item = &'a SyncRecord>,
 ) -> SyncStateHashes {
@@ -1497,47 +1499,6 @@ pub fn find_books_ready_for_purge_step1<'a>(
         }
     }
     ready
-}
-
-pub fn compute_compaction_deletes<'a>(
-    records: impl Iterator<Item = &'a SyncRecord>,
-    gc_floor: &HlcMap,
-) -> Vec<String> {
-    let all: Vec<&'a SyncRecord> = records.collect();
-    let mut purged_books: HashMap<&str, &'a SyncRecord> = HashMap::new();
-    for r in &all {
-        if let Some(ParsedKey::Book {
-            content_hash,
-            field: "delete",
-        }) = parse_sync_key(&r.key)
-        {
-            if r.value
-                .get("purged")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false)
-            {
-                purged_books.insert(content_hash, *r);
-            }
-        }
-    }
-
-    let mut to_delete = Vec::new();
-    for r in all {
-        if let Some(ch) = book_content_hash_from_key(&r.key) {
-            if let Some(del_rec) = purged_books.get(ch) {
-                if is_book_auxiliary_key(&r.key, ch)
-                    && hlc_compare(Some(&r.hlc), Some(&del_rec.hlc)) != Ordering::Greater
-                {
-                    to_delete.push(r.key.clone());
-                    continue;
-                }
-            }
-        }
-        if is_purgeable_tombstone(r) && is_hlc_at_or_below_floor(&r.hlc, gc_floor) {
-            to_delete.push(r.key.clone());
-        }
-    }
-    to_delete
 }
 
 // -----------------------------------------------------------------------------

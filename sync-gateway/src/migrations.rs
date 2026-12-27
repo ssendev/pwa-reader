@@ -13,12 +13,13 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::model::{
-    Hlc, SyncRecord, key_book_completed, key_book_cover, key_book_delack, key_book_delete,
-    key_book_meta, key_bookmark, key_dev_member, key_dev_profile, key_dev_relay, key_font,
-    key_group_config, key_position, key_settings, key_theme, merge_sync_record, now_ms,
+    Hlc, SyncRecord, bucket_for_key, hash_sync_record, key_book_completed, key_book_cover,
+    key_book_delack, key_book_delete, key_book_meta, key_bookmark, key_dev_member, key_dev_profile,
+    key_dev_relay, key_font, key_group_config, key_position, key_settings, key_theme,
+    merge_sync_record, now_ms,
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 const LEGACY_V2_TABLES: &[&str] = &[
     "devices",
@@ -42,6 +43,8 @@ pub fn init_current_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS sync_records (
             key TEXT PRIMARY KEY,
             seq INTEGER NOT NULL,
+            bucket INTEGER NOT NULL DEFAULT 0,
+            rec_hash TEXT NOT NULL DEFAULT '',
             hlc TEXT NOT NULL,
             value TEXT NOT NULL
         );
@@ -87,6 +90,7 @@ pub fn run_migrations(conn: &Connection, data_dir: &Path) -> Result<()> {
         .unwrap_or(0);
 
     if schema_ver == CURRENT_SCHEMA_VERSION {
+        ensure_v5_covering_index(conn)?;
         return Ok(());
     }
     if schema_ver > CURRENT_SCHEMA_VERSION {
@@ -96,6 +100,7 @@ pub fn run_migrations(conn: &Connection, data_dir: &Path) -> Result<()> {
     }
 
     if schema_ver == 0 {
+        ensure_v5_covering_index(conn)?;
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![CURRENT_SCHEMA_VERSION.to_string()],
@@ -112,6 +117,10 @@ pub fn run_migrations(conn: &Connection, data_dir: &Path) -> Result<()> {
         migrate_v3_to_v4(conn)?;
         cur = 4;
     }
+    if cur < 5 {
+        migrate_v4_to_v5(conn)?;
+        cur = 5;
+    }
 
     debug_assert_eq!(cur, CURRENT_SCHEMA_VERSION);
     conn.execute(
@@ -119,6 +128,26 @@ pub fn run_migrations(conn: &Connection, data_dir: &Path) -> Result<()> {
         params![CURRENT_SCHEMA_VERSION.to_string()],
     )?;
     Ok(())
+}
+
+fn ensure_v5_covering_index(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sync_records_bucket_key_hash ON sync_records(bucket, key, rec_hash)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -476,20 +505,40 @@ fn migrate_v2_to_v3(conn: &Connection, data_dir: &Path) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let mut next_seq: u64 = 0;
     {
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO sync_records (key, seq, hlc, value) VALUES (?1, ?2, ?3, ?4)",
-        )?;
+        let has_bucket = column_exists(&tx, "sync_records", "bucket")?;
+        let mut stmt = if has_bucket {
+            tx.prepare(
+                "INSERT OR REPLACE INTO sync_records (key, seq, bucket, rec_hash, hlc, value) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+        } else {
+            tx.prepare(
+                "INSERT OR REPLACE INTO sync_records (key, seq, hlc, value) VALUES (?1, ?2, ?3, ?4)",
+            )?
+        };
         let mut keys: Vec<String> = recs.keys().cloned().collect();
         keys.sort();
         for k in keys {
             if let Some(rec) = recs.remove(&k) {
                 next_seq += 1;
-                stmt.execute(params![
-                    rec.key,
-                    next_seq as i64,
-                    serde_json::to_string(&rec.hlc)?,
-                    serde_json::to_string(&rec.value)?,
-                ])?;
+                if has_bucket {
+                    let b = bucket_for_key(&rec.key) as i64;
+                    let rh = hash_sync_record(&rec);
+                    stmt.execute(params![
+                        rec.key,
+                        next_seq as i64,
+                        b,
+                        rh,
+                        serde_json::to_string(&rec.hlc)?,
+                        serde_json::to_string(&rec.value)?,
+                    ])?;
+                } else {
+                    stmt.execute(params![
+                        rec.key,
+                        next_seq as i64,
+                        serde_json::to_string(&rec.hlc)?,
+                        serde_json::to_string(&rec.value)?,
+                    ])?;
+                }
             }
         }
     }
@@ -535,5 +584,70 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
     if dropped_any || removed_meta > 0 {
         let _ = conn.execute("VACUUM", []);
     }
+    Ok(())
+}
+
+/// v4 -> v5: Add `bucket` and `rec_hash` columns + covering index on `sync_records`
+/// so Merkle bucket hashing runs via index-only scans with O(1) RAM footprint.
+fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
+    if !column_exists(conn, "sync_records", "bucket")? {
+        conn.execute(
+            "ALTER TABLE sync_records ADD COLUMN bucket INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "sync_records", "rec_hash")? {
+        conn.execute(
+            "ALTER TABLE sync_records ADD COLUMN rec_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    // Backfill bucket and rec_hash for any existing rows where rec_hash is empty
+    let updates: Vec<(String, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT key, hlc, value FROM sync_records WHERE rec_hash = ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, hlc_json, val_json) = row?;
+            if let (Ok(hlc), Ok(value)) = (
+                serde_json::from_str::<Hlc>(&hlc_json),
+                serde_json::from_str::<Value>(&val_json),
+            ) {
+                let b = bucket_for_key(&key) as i64;
+                let rec = SyncRecord {
+                    key: key.clone(),
+                    hlc,
+                    value,
+                };
+                let rh = hash_sync_record(&rec);
+                out.push((key, b, rh));
+            }
+        }
+        out
+    };
+
+    if !updates.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE sync_records SET bucket = ?1, rec_hash = ?2 WHERE key = ?3",
+            )?;
+            for (key, b, rh) in updates {
+                stmt.execute(params![b, rh, key])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    ensure_v5_covering_index(conn)?;
     Ok(())
 }

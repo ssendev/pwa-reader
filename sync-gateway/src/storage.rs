@@ -5,19 +5,19 @@ use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
 use iroh::SecretKey;
 use rand::RngCore;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrations::{CURRENT_SCHEMA_VERSION, run_migrations};
 use crate::model::{
-    GcState, Hlc, HlcMap, ParsedKey, SyncRecord, SyncStateHashes, advance_gc_floor,
-    book_content_hash_from_key, compute_compacted_floor, compute_compaction_deletes,
-    compute_sync_state_hashes, decode_gc_state_value, derive_initial_group_id, encode_gc_state,
-    find_books_ready_for_purge_step1, hlc_is_zero, hlc_max, hlc_tick_monotonic,
-    is_blocked_by_purged_book, is_hlc_at_or_below_floor, is_purgeable_tombstone,
-    key_book_cover, key_book_delack, key_book_delete, key_book_meta, key_dev_member,
-    key_dev_profile, key_dev_relay, key_group_config, merge_sync_record, normalize_gc_state,
-    now_ms, parse_sync_key, prune_retired_seen_rows, record_self_local_write,
+    GcState, Hlc, HlcMap, NUM_BUCKETS, ParsedKey, SyncRecord, advance_gc_floor,
+    book_content_hash_from_key, bucket_for_key, compute_compacted_floor, decode_gc_state_value,
+    derive_initial_group_id, encode_gc_state, find_books_ready_for_purge_step1, hash_sync_record,
+    hlc_compare, hlc_is_zero, hlc_max, hlc_tick_monotonic, is_blocked_by_purged_book,
+    is_book_auxiliary_key, is_hlc_at_or_below_floor, is_purgeable_tombstone, key_book_cover,
+    key_book_delack, key_book_delete, key_book_meta, key_dev_member, key_dev_profile,
+    key_dev_relay, key_group_config, merge_sync_record, normalize_gc_state, now_ms, parse_sync_key,
+    prune_retired_seen_rows, record_self_local_write, short_hash,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
@@ -38,6 +38,12 @@ pub struct PeerMeta {
     pub last_remote_seq: Option<u64>,
 }
 
+/// SQLite-backed gateway store with O(1) RAM footprint.
+///
+/// Only lightweight daemon metadata and the 64 cached 16-char Merkle bucket
+/// hashes (~1 KB) live in memory; all `sync_records`, `local_books`,
+/// `peer_meta`, and `cover_blobs` queries execute directly against SQLite
+/// indexes without loading full tables into RAM.
 pub struct Store {
     data_dir: PathBuf,
     conn: Connection,
@@ -45,10 +51,26 @@ pub struct Store {
     next_seq: u64,
     gc_state: GcState,
     last_local_hlc: Hlc,
-    records: HashMap<String, (u64, SyncRecord)>,
-    local_books: HashMap<String, LocalBookState>,
-    peer_meta: HashMap<String, PeerMeta>,
-    cover_mimes: HashMap<String, String>,
+    bucket_hashes: [String; NUM_BUCKETS],
+    root_hash: String,
+}
+
+fn prefix_upper_bound(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.last_mut() {
+        if *last < 0xFF {
+            *last += 1;
+            return String::from_utf8(bytes).unwrap_or_else(|_| format!("{prefix}\u{10FFFF}"));
+        }
+        bytes.pop();
+    }
+    format!("{prefix}\u{10FFFF}")
+}
+
+fn parse_record_row(key: String, hlc_json: &str, val_json: &str) -> Option<SyncRecord> {
+    let hlc = serde_json::from_str::<Hlc>(hlc_json).ok()?;
+    let value = serde_json::from_str::<Value>(val_json).ok()?;
+    Some(SyncRecord { key, hlc, value })
 }
 
 impl Store {
@@ -108,6 +130,15 @@ impl Store {
             }
         }
 
+        let max_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_records", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        if max_seq > 0 && (max_seq as u64) > next_seq {
+            next_seq = max_seq as u64;
+        }
+
         if let Some(name) = device_name_override {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -132,128 +163,122 @@ impl Store {
             next_seq,
             gc_state,
             last_local_hlc,
-            records: HashMap::new(),
-            local_books: HashMap::new(),
-            peer_meta: HashMap::new(),
-            cover_mimes: HashMap::new(),
+            bucket_hashes: std::array::from_fn(|_| String::new()),
+            root_hash: String::new(),
         };
 
-        store.load_tables()?;
+        store.recompute_all_bucket_hashes()?;
 
         // Reconcile local_books.has_file with actual files on disk
-        let book_hashes: Vec<String> = store.all_book_hashes();
+        let book_hashes = store.all_book_hashes();
         for ch in book_hashes {
             let exists = store.data_dir.join("books").join(&ch).is_file();
-            let entry = store.local_books.entry(ch.clone()).or_default();
-            if entry.has_file != exists {
-                entry.has_file = exists;
+            let mut lb = store.local_book(&ch);
+            if lb.has_file != exists {
+                lb.has_file = exists;
+                store.save_local_book(&ch, &lb)?;
             }
-            store.persist_local_book(&ch)?;
         }
 
         store.persist_meta()?;
         Ok(store)
     }
 
-    fn load_tables(&mut self) -> Result<()> {
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT key, seq, hlc, value FROM sync_records")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (key, seq_i, hlc_json, val_json) = row?;
-                let seq = seq_i.max(0) as u64;
-                if seq > self.next_seq {
-                    self.next_seq = seq;
+    /// Compute all 64 bucket hashes and `root_hash` using a single index-only
+    /// scan over `(bucket, key, rec_hash)` (zero JSON parsing, O(max_bucket) temp memory).
+    fn recompute_all_bucket_hashes(&mut self) -> Result<()> {
+        for bh in &mut self.bucket_hashes {
+            bh.clear();
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT bucket, key, rec_hash FROM sync_records ORDER BY bucket ASC, key ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut cur_bucket: Option<usize> = None;
+        let mut lines: Vec<String> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let b_raw: i64 = row.get(0)?;
+            let b = (b_raw as usize).min(NUM_BUCKETS - 1);
+            let key: String = row.get(1)?;
+            let rh: String = row.get(2)?;
+            if cur_bucket != Some(b) {
+                if let Some(prev_b) = cur_bucket {
+                    if !lines.is_empty() {
+                        self.bucket_hashes[prev_b] = short_hash(&lines.join("\n"));
+                        lines.clear();
+                    }
                 }
-                if let (Ok(hlc), Ok(value)) = (
-                    serde_json::from_str::<Hlc>(&hlc_json),
-                    serde_json::from_str::<Value>(&val_json),
-                ) {
-                    self.records
-                        .insert(key.clone(), (seq, SyncRecord { key, hlc, value }));
-                }
+                cur_bucket = Some(b);
+            }
+            lines.push(format!("{key}={rh}"));
+        }
+        if let Some(prev_b) = cur_bucket {
+            if !lines.is_empty() {
+                self.bucket_hashes[prev_b] = short_hash(&lines.join("\n"));
             }
         }
-
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT content_hash, has_file, hidden_locally, dismissed_proposals FROM local_books",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (ch, has_file, hidden, dismissed_json) = row?;
-                let dismissed: HashMap<String, u64> =
-                    serde_json::from_str(&dismissed_json).unwrap_or_default();
-                self.local_books.insert(
-                    ch,
-                    LocalBookState {
-                        has_file: has_file != 0,
-                        hidden_locally: hidden != 0,
-                        dismissed_proposals: dismissed,
-                    },
-                );
-            }
-        }
-
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT peer_id, last_seen_at, relay_hint, available_files, local_files_hash, last_remote_seq FROM peer_meta",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                ))
-            })?;
-            for row in rows {
-                let (pid, last_seen, relay_hint, files_json, files_hash, seq_opt) = row?;
-                let available_files: HashSet<String> =
-                    serde_json::from_str(&files_json).unwrap_or_default();
-                self.peer_meta.insert(
-                    pid,
-                    PeerMeta {
-                        last_seen_at: last_seen.max(0) as u64,
-                        relay_hint,
-                        available_files,
-                        local_files_hash: files_hash,
-                        last_remote_seq: seq_opt.filter(|&s| s >= 0).map(|s| s as u64),
-                    },
-                );
-            }
-        }
-
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT cover_hash, mime_type FROM cover_blobs")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (h, m) = row?;
-                self.cover_mimes.insert(h, m);
-            }
-        }
-
+        self.root_hash = short_hash(&self.bucket_hashes.join("|"));
         Ok(())
+    }
+
+    /// Incrementally refresh only the dirty buckets via covering-index queries.
+    fn refresh_buckets(&mut self, dirty: &HashSet<usize>) -> Result<()> {
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT key, rec_hash FROM sync_records WHERE bucket = ?1 ORDER BY key ASC",
+        )?;
+        for &b in dirty {
+            if b >= NUM_BUCKETS {
+                continue;
+            }
+            let mut rows = stmt.query(params![b as i64])?;
+            let mut lines: Vec<String> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let rh: String = row.get(1)?;
+                lines.push(format!("{key}={rh}"));
+            }
+            self.bucket_hashes[b] = if lines.is_empty() {
+                String::new()
+            } else {
+                short_hash(&lines.join("\n"))
+            };
+        }
+        self.root_hash = short_hash(&self.bucket_hashes.join("|"));
+        Ok(())
+    }
+
+    pub fn root_hash(&self) -> &str {
+        &self.root_hash
+    }
+
+    pub fn bucket_hashes(&self) -> &[String; NUM_BUCKETS] {
+        &self.bucket_hashes
+    }
+
+    /// Fetch `(key -> rec_hash)` for a single Merkle bucket via covering-index scan.
+    pub fn bucket_entries(&self, bucket: usize) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if bucket >= NUM_BUCKETS {
+            return map;
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT key, rec_hash FROM sync_records WHERE bucket = ?1")
+        else {
+            return map;
+        };
+        let Ok(mut rows) = stmt.query(params![bucket as i64]) else {
+            return map;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(k), Ok(h)) = (row.get::<_, String>(0), row.get::<_, String>(1)) {
+                map.insert(k, h);
+            }
+        }
+        map
     }
 
     fn persist_meta(&self) -> Result<()> {
@@ -284,10 +309,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn persist_local_book(&self, content_hash: &str) -> Result<()> {
-        let Some(lb) = self.local_books.get(content_hash) else {
-            return Ok(());
-        };
+    pub fn save_local_book(&self, content_hash: &str, lb: &LocalBookState) -> Result<()> {
         let dismissed_json = serde_json::to_string(&lb.dismissed_proposals)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO local_books (content_hash, has_file, hidden_locally, dismissed_proposals) VALUES (?1, ?2, ?3, ?4)",
@@ -301,10 +323,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn persist_peer_meta(&self, peer_id: &str) -> Result<()> {
-        let Some(pm) = self.peer_meta.get(peer_id) else {
-            return Ok(());
-        };
+    pub fn update_local_book<F: FnOnce(&mut LocalBookState)>(
+        &self,
+        content_hash: &str,
+        f: F,
+    ) -> Result<LocalBookState> {
+        let mut lb = self.local_book(content_hash);
+        f(&mut lb);
+        self.save_local_book(content_hash, &lb)?;
+        Ok(lb)
+    }
+
+    pub fn save_peer_meta(&self, peer_id: &str, pm: &PeerMeta) -> Result<()> {
         let files_json = serde_json::to_string(&pm.available_files)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO peer_meta (peer_id, last_seen_at, relay_hint, available_files, local_files_hash, last_remote_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -320,9 +350,18 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_peer_meta<F: FnOnce(&mut PeerMeta)>(
+        &self,
+        peer_id: &str,
+        f: F,
+    ) -> Result<PeerMeta> {
+        let mut pm = self.peer_meta(peer_id);
+        f(&mut pm);
+        self.save_peer_meta(peer_id, &pm)?;
+        Ok(pm)
+    }
+
     pub fn record_cover_mime(&mut self, cover_hash: &str, mime_type: &str) -> Result<()> {
-        self.cover_mimes
-            .insert(cover_hash.to_string(), mime_type.to_string());
         self.conn.execute(
             "INSERT OR REPLACE INTO cover_blobs (cover_hash, mime_type) VALUES (?1, ?2)",
             params![cover_hash, mime_type],
@@ -330,11 +369,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn cover_mime(&self, cover_hash: &str) -> &str {
-        self.cover_mimes
-            .get(cover_hash)
-            .map(|s| s.as_str())
-            .unwrap_or("image/webp")
+    pub fn cover_mime(&self, cover_hash: &str) -> String {
+        self.conn
+            .query_row(
+                "SELECT mime_type FROM cover_blobs WHERE cover_hash = ?1",
+                params![cover_hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "image/webp".to_string())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -374,8 +419,8 @@ impl Store {
         Ok(())
     }
 
-    /// Ensure `gc_state.group_id` is initialized if active peers exist (deterministic
-    /// v9 -> v10 migration) and seed `seen_matrix[self_id]` with any records authored by `self_id`.
+    /// Ensure `gc_state.group_id` is initialized if active peers exist and seed
+    /// `seen_matrix[self_id]` by streaming only `hlc` JSON from SQLite.
     pub fn ensure_gc_state_initialized(&mut self, self_id: &str) -> Result<()> {
         let mut changed = false;
         if self.gc_state.group_id.is_empty() {
@@ -390,15 +435,22 @@ impl Store {
                 }
             }
         }
-        // Ensure last_local_hlc and seen_matrix[self_id] cover all locally authored records
         let mut max_self_hlc = self.last_local_hlc.clone();
-        for (_, rec) in self.records.values() {
-            if rec.hlc.node == self_id {
-                max_self_hlc = hlc_max(Some(&max_self_hlc), Some(&rec.hlc));
-            }
-            if !rec.hlc.node.is_empty() && !hlc_is_zero(&rec.hlc) {
-                if record_self_local_write(&mut self.gc_state, self_id, &rec.hlc) {
-                    changed = true;
+        {
+            let mut stmt = self.conn.prepare("SELECT hlc FROM sync_records")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let hlc_json: String = row.get(0)?;
+                let Ok(hlc) = serde_json::from_str::<Hlc>(&hlc_json) else {
+                    continue;
+                };
+                if hlc.node == self_id {
+                    max_self_hlc = hlc_max(Some(&max_self_hlc), Some(&hlc));
+                }
+                if !hlc.node.is_empty() && !hlc_is_zero(&hlc) {
+                    if record_self_local_write(&mut self.gc_state, self_id, &hlc) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -429,50 +481,90 @@ impl Store {
         Ok(self.gc_state.group_id.clone())
     }
 
-    #[allow(dead_code)]
-    pub fn adopt_group_gen(&mut self, group_id: String, generation: u64, gen_id: String) -> Result<()> {
-        if group_id.is_empty() {
-            return Ok(());
+    pub fn get_record(&self, key: &str) -> Option<SyncRecord> {
+        let (hlc_json, val_json): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT hlc, value FROM sync_records WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()??;
+        parse_record_row(key.to_string(), &hlc_json, &val_json)
+    }
+
+    fn load_records_by_prefix(&self, prefix: &str) -> Vec<SyncRecord> {
+        let upper = prefix_upper_bound(prefix);
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT key, hlc, value FROM sync_records WHERE key >= ?1 AND key < ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query(params![prefix, upper]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(k), Ok(h), Ok(v)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) {
+                if let Some(rec) = parse_record_row(k, &h, &v) {
+                    out.push(rec);
+                }
+            }
         }
-        if self.gc_state.group_id != group_id
-            || self.gc_state.generation != generation.max(1)
-            || self.gc_state.gen_id != gen_id
-        {
-            self.gc_state.group_id = group_id;
-            self.gc_state.generation = generation.max(1);
-            self.gc_state.gen_id = gen_id;
-            self.persist_gc_state()?;
+        out
+    }
+
+    fn load_keys_by_prefix(&self, prefix: &str) -> Vec<String> {
+        let upper = prefix_upper_bound(prefix);
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT key FROM sync_records WHERE key >= ?1 AND key < ?2")
+        else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query(params![prefix, upper]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(k) = row.get::<_, String>(0) {
+                out.push(k);
+            }
         }
-        Ok(())
-    }
-
-    pub fn get_record(&self, key: &str) -> Option<&SyncRecord> {
-        self.records.get(key).map(|(_, r)| r)
-    }
-
-    pub fn all_records(&self) -> impl Iterator<Item = &SyncRecord> {
-        self.records.values().map(|(_, r)| r)
-    }
-
-    pub fn compute_hashes(&self) -> SyncStateHashes {
-        compute_sync_state_hashes(self.all_records())
+        out
     }
 
     pub fn records_since_seq(&self, since_seq: u64, limit: usize) -> (Vec<SyncRecord>, bool) {
-        let mut matched: Vec<(u64, &SyncRecord)> = self
-            .records
-            .values()
-            .filter(|(seq, _)| *seq > since_seq)
-            .map(|(seq, r)| (*seq, r))
-            .collect();
-        matched.sort_by_key(|(seq, _)| *seq);
-        if matched.len() > limit {
-            return (Vec::new(), true);
+        let fetch_limit = (limit.saturating_add(1)) as i64;
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT key, hlc, value FROM sync_records WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        ) else {
+            return (Vec::new(), false);
+        };
+        let Ok(mut rows) = stmt.query(params![since_seq as i64, fetch_limit]) else {
+            return (Vec::new(), false);
+        };
+        let mut out = Vec::with_capacity(limit.min(256));
+        while let Ok(Some(row)) = rows.next() {
+            if out.len() >= limit {
+                return (Vec::new(), true);
+            }
+            if let (Ok(k), Ok(h), Ok(v)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) {
+                if let Some(rec) = parse_record_row(k, &h, &v) {
+                    out.push(rec);
+                }
+            }
         }
-        (
-            matched.into_iter().map(|(_, r)| r.clone()).collect(),
-            false,
-        )
+        (out, false)
     }
 
     /// Merge a batch of incoming/local SyncRecords transactionally into SQLite,
@@ -505,48 +597,45 @@ impl Store {
             }
         }
 
-        // Collect purged book delete records (combining local + incoming batch)
+        // Collect purged book delete records ONLY for books touched by the incoming batch
+        let touched_books: HashSet<String> = dedup
+            .keys()
+            .filter_map(|k| book_content_hash_from_key(k).map(|s| s.to_string()))
+            .collect();
         let mut purged_deletes: HashMap<String, SyncRecord> = HashMap::new();
-        for (_, rec) in self.records.values() {
-            if let Some(ParsedKey::Book {
-                content_hash,
-                field: "delete",
-            }) = parse_sync_key(&rec.key)
-            {
-                if rec.value.get("purged").and_then(|b| b.as_bool()).unwrap_or(false) {
-                    purged_deletes.insert(content_hash.to_string(), rec.clone());
-                }
-            }
-        }
-        for rec in dedup.values() {
-            if let Some(ParsedKey::Book {
-                content_hash,
-                field: "delete",
-            }) = parse_sync_key(&rec.key)
-            {
-                let local = self.records.get(&rec.key).map(|(_, r)| r);
-                let (winner, _) = merge_sync_record(local, rec);
-                if winner
-                    .value
-                    .get("purged")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    purged_deletes.insert(content_hash.to_string(), winner);
-                } else {
-                    purged_deletes.remove(content_hash);
+        for ch in &touched_books {
+            let del_key = key_book_delete(ch);
+            let local_del = self.get_record(&del_key);
+            let winner = match (local_del.as_ref(), dedup.get(del_key.as_str())) {
+                (l, Some(r)) => Some(merge_sync_record(l, r).0),
+                (Some(l), None) => Some(l.clone()),
+                (None, None) => None,
+            };
+            if let Some(w) = winner {
+                if w.value.get("purged").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    purged_deletes.insert(ch.clone(), w);
                 }
             }
         }
 
         let mut changed_records = Vec::new();
+        let mut dirty_buckets = HashSet::new();
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO sync_records (key, seq, hlc, value) VALUES (?1, ?2, ?3, ?4)",
+            let mut sel_stmt =
+                tx.prepare("SELECT hlc, value FROM sync_records WHERE key = ?1")?;
+            let mut put_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sync_records (key, seq, bucket, rec_hash, hlc, value) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
+
             for (_, candidate) in dedup {
-                let local = self.records.get(&candidate.key).map(|(_, r)| r);
+                let local: Option<SyncRecord> = sel_stmt
+                    .query_row(params![&candidate.key], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                    .and_then(|(h, v)| parse_record_row(candidate.key.clone(), &h, &v));
+
                 // Anti-resurrection guard: ignore absent keys at or below compacted_floor
                 if local.is_none() {
                     if let Some(floor) = compacted_floor {
@@ -564,15 +653,23 @@ impl Store {
                     }
                 }
 
-                let (merged, changed) = merge_sync_record(local, &candidate);
+                let (merged, changed) = merge_sync_record(local.as_ref(), &candidate);
                 if changed {
                     self.next_seq += 1;
                     let seq = self.next_seq;
+                    let bucket = bucket_for_key(&merged.key);
+                    let rec_hash = hash_sync_record(&merged);
                     let hlc_json = serde_json::to_string(&merged.hlc)?;
                     let val_json = serde_json::to_string(&merged.value)?;
-                    stmt.execute(params![merged.key, seq as i64, hlc_json, val_json])?;
-                    self.records
-                        .insert(merged.key.clone(), (seq, merged.clone()));
+                    put_stmt.execute(params![
+                        merged.key,
+                        seq as i64,
+                        bucket as i64,
+                        rec_hash,
+                        hlc_json,
+                        val_json
+                    ])?;
+                    dirty_buckets.insert(bucket);
                     changed_records.push(merged);
                 }
             }
@@ -584,6 +681,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.refresh_buckets(&dirty_buckets)?;
         Ok(changed_records)
     }
 
@@ -592,17 +690,20 @@ impl Store {
             return Ok(0);
         }
         let mut deleted = 0usize;
+        let mut dirty_buckets = HashSet::new();
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare("DELETE FROM sync_records WHERE key = ?1")?;
             for k in keys {
-                if self.records.remove(k).is_some() {
-                    stmt.execute(params![k])?;
-                    deleted += 1;
+                let n = stmt.execute(params![k])?;
+                if n > 0 {
+                    dirty_buckets.insert(bucket_for_key(k));
+                    deleted += n;
                 }
             }
         }
         tx.commit()?;
+        self.refresh_buckets(&dirty_buckets)?;
         Ok(deleted)
     }
 
@@ -615,12 +716,11 @@ impl Store {
     ) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM sync_records", [])?;
-        self.records.clear();
         self.next_seq = 0;
 
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO sync_records (key, seq, hlc, value) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO sync_records (key, seq, bucket, rec_hash, hlc, value) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for rec in incoming {
                 if rec.key.is_empty() {
@@ -628,10 +728,18 @@ impl Store {
                 }
                 self.next_seq += 1;
                 let seq = self.next_seq;
+                let bucket = bucket_for_key(&rec.key);
+                let rec_hash = hash_sync_record(rec);
                 let hlc_json = serde_json::to_string(&rec.hlc)?;
                 let val_json = serde_json::to_string(&rec.value)?;
-                stmt.execute(params![rec.key, seq as i64, hlc_json, val_json])?;
-                self.records.insert(rec.key.clone(), (seq, rec.clone()));
+                stmt.execute(params![
+                    rec.key,
+                    seq as i64,
+                    bucket as i64,
+                    rec_hash,
+                    hlc_json,
+                    val_json
+                ])?;
             }
         }
         self.gc_state = normalize_gc_state(&new_gc);
@@ -645,18 +753,17 @@ impl Store {
             params![gc_json],
         )?;
         tx.commit()?;
+        self.recompute_all_bucket_hashes()?;
 
         // Clean up local_books and on-disk book files no longer in the snapshot
         let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
         let stale_books: Vec<String> = self
-            .local_books
-            .keys()
-            .filter(|ch| !live_books.contains(*ch))
-            .cloned()
+            .all_local_book_hashes()
+            .into_iter()
+            .filter(|ch| !live_books.contains(ch))
             .collect();
         for ch in &stale_books {
             let _ = self.delete_book_file(ch);
-            self.local_books.remove(ch);
             let _ = self
                 .conn
                 .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
@@ -666,16 +773,47 @@ impl Store {
         Ok(stale_books)
     }
 
+    fn all_local_book_hashes(&self) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT content_hash FROM local_books") else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(ch) = row.get::<_, String>(0) {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn all_peer_meta_ids(&self) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT peer_id FROM peer_meta") else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(pid) = row.get::<_, String>(0) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+
     /// Delete `peer_meta` rows (including `last_seen_at`) for peers that are no longer
     /// active and no longer present in `gc_state.seen_matrix`.
     pub fn prune_stale_peer_meta(&mut self) -> Result<usize> {
         let stale: Vec<String> = self
-            .peer_meta
-            .keys()
+            .all_peer_meta_ids()
+            .into_iter()
             .filter(|pid| {
-                !self.is_device_active(pid) && !self.gc_state.seen_matrix.contains_key(*pid)
+                !self.is_device_active(pid) && !self.gc_state.seen_matrix.contains_key(pid)
             })
-            .cloned()
             .collect();
         if stale.is_empty() {
             return Ok(0);
@@ -684,7 +822,6 @@ impl Store {
         {
             let mut stmt = tx.prepare("DELETE FROM peer_meta WHERE peer_id = ?1")?;
             for pid in &stale {
-                self.peer_meta.remove(pid);
                 stmt.execute(params![pid])?;
             }
         }
@@ -699,11 +836,16 @@ impl Store {
         node_id: &str,
         value: Value,
     ) -> Result<Option<SyncRecord>> {
-        let prev_hlc = self.get_record(&key).map(|r| &r.hlc);
-        let hlc = hlc_tick_monotonic(Some(&self.last_local_hlc), prev_hlc, node_id, now_ms());
+        let prev = self.get_record(&key);
+        let hlc = hlc_tick_monotonic(
+            Some(&self.last_local_hlc),
+            prev.as_ref().map(|r| &r.hlc),
+            node_id,
+            now_ms(),
+        );
         let rec = SyncRecord {
             key,
-            hlc: hlc.clone(),
+            hlc,
             value,
         };
         let changed = self.merge_records_batch(&[rec])?;
@@ -716,34 +858,54 @@ impl Store {
         Ok(None)
     }
 
-    /// Run causal-stability compaction:
+    fn max_hlc_for_book(&self, content_hash: &str, initial: Hlc) -> Hlc {
+        let mut max_hlc = initial;
+        for pfx in [
+            format!("book:{content_hash}:"),
+            format!("pos:{content_hash}:"),
+            format!("bm:{content_hash}:"),
+        ] {
+            let upper = prefix_upper_bound(&pfx);
+            if let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT hlc FROM sync_records WHERE key >= ?1 AND key < ?2")
+            {
+                if let Ok(mut rows) = stmt.query(params![pfx, upper]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let Ok(hlc_json) = row.get::<_, String>(0) {
+                            if let Ok(h) = serde_json::from_str::<Hlc>(&hlc_json) {
+                                max_hlc = hlc_max(Some(&max_hlc), Some(&h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        max_hlc
+    }
+
+    /// Run causal-stability compaction without loading all `sync_records` into RAM:
     /// 1. Advance `gc_floor` from `seen_matrix` across all active devices.
     /// 2. Step-1 book purge: mark fully-acked stable deleted books as `{ purged: true }`.
-    /// 3. Delete purged books' auxiliary keys and all stable single-key tombstones.
+    /// 3. Stream `sync_records` row-by-row to identify & delete purged aux keys and stable tombstones.
     /// 4. Clean up orphaned `local_books` rows and unreferenced cover/font blobs.
-    /// Returns `(step1_records_written, keys_deleted)`.
     pub fn run_compaction(&mut self, self_id: &str) -> Result<(Vec<SyncRecord>, usize)> {
         let active = self.active_device_ids();
         let retired = self.retired_device_ids();
         let pruned_changed = prune_retired_seen_rows(&mut self.gc_state, &retired, self_id);
         let (stable, floor_changed) = advance_gc_floor(&mut self.gc_state, &active);
 
-        // Step 1: mark eligible deleted books as `{ purged: true }`, ticking above ALL
-        // records for that book so clock skew on another device cannot leave stray keys behind
+        // Step 1: inspect ONLY `book:` prefix records for eligible deleted books
+        let book_records = self.load_records_by_prefix("book:");
         let ready_books: Vec<(String, Value, Hlc)> = {
-            find_books_ready_for_purge_step1(self.all_records(), &active, &stable)
+            find_books_ready_for_purge_step1(book_records.iter(), &active, &stable)
                 .into_iter()
                 .map(|(ch, del_rec)| {
                     let mut val = del_rec.value.clone();
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("purged".to_string(), json!(true));
                     }
-                    let mut max_book_hlc = del_rec.hlc.clone();
-                    for r in self.all_records() {
-                        if book_content_hash_from_key(&r.key) == Some(ch.as_str()) {
-                            max_book_hlc = hlc_max(Some(&max_book_hlc), Some(&r.hlc));
-                        }
-                    }
+                    let max_book_hlc = self.max_hlc_for_book(&ch, del_rec.hlc.clone());
                     (ch, val, max_book_hlc)
                 })
                 .collect()
@@ -770,25 +932,64 @@ impl Store {
             }
         }
 
-        // Step 2: compute & delete all purgeable keys
-        let to_delete = compute_compaction_deletes(self.all_records(), &self.gc_state.gc_floor);
+        // Step 2: collect purged book delete records via `book:` prefix, then stream all rows
+        let mut purged_books: HashMap<String, SyncRecord> = HashMap::new();
+        for rec in self.load_records_by_prefix("book:") {
+            if let Some(ParsedKey::Book {
+                content_hash,
+                field: "delete",
+            }) = parse_sync_key(&rec.key)
+            {
+                if rec.value.get("purged").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    purged_books.insert(content_hash.to_string(), rec);
+                }
+            }
+        }
+
+        let to_delete = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key, hlc, value FROM sync_records")?;
+            let mut rows = stmt.query([])?;
+            let mut del_keys = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let hlc_json: String = row.get(1)?;
+                let val_json: String = row.get(2)?;
+                let Some(r) = parse_record_row(key, &hlc_json, &val_json) else {
+                    continue;
+                };
+                if let Some(ch) = book_content_hash_from_key(&r.key) {
+                    if let Some(del_rec) = purged_books.get(ch) {
+                        if is_book_auxiliary_key(&r.key, ch)
+                            && hlc_compare(Some(&r.hlc), Some(&del_rec.hlc))
+                                != std::cmp::Ordering::Greater
+                        {
+                            del_keys.push(r.key);
+                            continue;
+                        }
+                    }
+                }
+                if is_purgeable_tombstone(&r)
+                    && is_hlc_at_or_below_floor(&r.hlc, &self.gc_state.gc_floor)
+                {
+                    del_keys.push(r.key);
+                }
+            }
+            del_keys
+        };
+
         let deleted_count = self.delete_records_batch(&to_delete)?;
 
         if deleted_count > 0 || floor_changed || pruned_changed {
-            // Remove local_books rows for books that no longer have any meta/delete record
             let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
-            let orphan_books: Vec<String> = self
-                .local_books
-                .keys()
-                .filter(|ch| !live_books.contains(*ch))
-                .cloned()
-                .collect();
-            for ch in orphan_books {
-                let _ = self.delete_book_file(&ch);
-                self.local_books.remove(&ch);
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+            for ch in self.all_local_book_hashes() {
+                if !live_books.contains(&ch) {
+                    let _ = self.delete_book_file(&ch);
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+                }
             }
             self.persist_gc_state()?;
             let _ = self.gc_unreferenced_blobs();
@@ -810,7 +1011,8 @@ impl Store {
     }
 
     pub fn retired_device_ids(&self) -> Vec<String> {
-        self.all_records()
+        self.load_records_by_prefix("dev:")
+            .into_iter()
             .filter_map(|r| match parse_sync_key(&r.key) {
                 Some(ParsedKey::Device {
                     device_id,
@@ -829,37 +1031,56 @@ impl Store {
     }
 
     pub fn tombstone_count(&self) -> usize {
-        self.all_records()
-            .filter(|r| {
-                is_purgeable_tombstone(r)
-                    || matches!(
-                        parse_sync_key(&r.key),
-                        Some(ParsedKey::Book {
-                            field: "delete",
-                            ..
-                        }) if r
-                            .value
-                            .get("proposedAt")
+        let Ok(mut stmt) = self.conn.prepare("SELECT key, hlc, value FROM sync_records") else {
+            return 0;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        while let Ok(Some(row)) = rows.next() {
+            let (Ok(k), Ok(h), Ok(v)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) else {
+                continue;
+            };
+            let Some(r) = parse_record_row(k, &h, &v) else {
+                continue;
+            };
+            let is_tomb = is_purgeable_tombstone(&r)
+                || matches!(
+                    parse_sync_key(&r.key),
+                    Some(ParsedKey::Book {
+                        field: "delete",
+                        ..
+                    }) if r
+                        .value
+                        .get("proposedAt")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0)
+                        > r.value
+                            .get("cancelledAt")
                             .and_then(|n| n.as_u64())
                             .unwrap_or(0)
-                            > r.value
-                                .get("cancelledAt")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0)
-                    )
-                    || matches!(
-                        parse_sync_key(&r.key),
-                        Some(ParsedKey::Device {
-                            field: "member",
-                            ..
-                        }) if !r
-                            .value
-                            .get("active")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false)
-                    )
-            })
-            .count()
+                )
+                || matches!(
+                    parse_sync_key(&r.key),
+                    Some(ParsedKey::Device {
+                        field: "member",
+                        ..
+                    }) if !r
+                        .value
+                        .get("active")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false)
+                );
+            if is_tomb {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Garbage-collect on-disk covers and fonts that are no longer referenced by any record.
@@ -883,14 +1104,15 @@ impl Store {
                 }
             }
         }
-        let stale_mimes: Vec<String> = self
-            .cover_mimes
-            .keys()
-            .filter(|h| !live_covers.contains(*h))
-            .cloned()
-            .collect();
+
+        let stale_mimes: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT cover_hash FROM cover_blobs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(|r| r.ok())
+                .filter(|h| !live_covers.contains(h))
+                .collect()
+        };
         for h in stale_mimes {
-            self.cover_mimes.remove(&h);
             let _ = self
                 .conn
                 .execute("DELETE FROM cover_blobs WHERE cover_hash = ?1", params![h]);
@@ -911,57 +1133,63 @@ impl Store {
     }
 
     // -------------------------------------------------------------------------
-    // Domain Projection Queries over `sync_records`
+    // Domain Projection Queries over `sync_records` (Indexed SQLite Lookups)
     // -------------------------------------------------------------------------
 
     pub fn is_device_active(&self, device_id: &str) -> bool {
         self.get_record(&key_dev_member(device_id))
-            .and_then(|r| r.value.get("active"))
-            .and_then(|b| b.as_bool())
+            .and_then(|r| r.value.get("active").and_then(|b| b.as_bool()))
             .unwrap_or(false)
     }
 
     pub fn device_name_for(&self, device_id: &str) -> String {
         self.get_record(&key_dev_profile(device_id))
-            .and_then(|r| r.value.get("name"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Paired Device")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "Paired Device".to_string())
     }
 
     pub fn device_color_for(&self, device_id: &str) -> String {
         self.get_record(&key_dev_profile(device_id))
-            .and_then(|r| r.value.get("color"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("color")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default()
     }
 
     pub fn device_is_gateway(&self, device_id: &str) -> bool {
         self.get_record(&key_dev_profile(device_id))
-            .and_then(|r| r.value.get("isGateway"))
-            .and_then(|b| b.as_bool())
+            .and_then(|r| r.value.get("isGateway").and_then(|b| b.as_bool()))
             .unwrap_or(false)
     }
 
     pub fn device_relay_url(&self, device_id: &str) -> String {
-        if let Some(hint) = self.peer_meta.get(device_id).map(|m| m.relay_hint.as_str()) {
-            if !hint.is_empty() {
-                return hint.to_string();
-            }
+        let pm = self.peer_meta(device_id);
+        if !pm.relay_hint.is_empty() {
+            return pm.relay_hint;
         }
         self.get_record(&key_dev_relay(device_id))
-            .and_then(|r| r.value.get("relayUrl"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("relayUrl")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default()
     }
 
     pub fn all_device_ids(&self) -> Vec<String> {
         let mut ids = HashSet::new();
-        for (_, rec) in self.records.values() {
-            if let Some(ParsedKey::Device { device_id, .. }) = parse_sync_key(&rec.key) {
+        for key in self.load_keys_by_prefix("dev:") {
+            if let Some(ParsedKey::Device { device_id, .. }) = parse_sync_key(&key) {
                 ids.insert(device_id.to_string());
             }
         }
@@ -979,8 +1207,8 @@ impl Store {
 
     pub fn all_book_hashes(&self) -> Vec<String> {
         let mut set = HashSet::new();
-        for (_, rec) in self.records.values() {
-            if let Some(ParsedKey::Book { content_hash, .. }) = parse_sync_key(&rec.key) {
+        for key in self.load_keys_by_prefix("book:") {
+            if let Some(ParsedKey::Book { content_hash, .. }) = parse_sync_key(&key) {
                 set.insert(content_hash.to_string());
             }
         }
@@ -991,36 +1219,47 @@ impl Store {
 
     pub fn book_title(&self, content_hash: &str) -> String {
         self.get_record(&key_book_meta(content_hash))
-            .and_then(|r| r.value.get("title"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("title")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "Untitled".to_string())
     }
 
     pub fn book_file_name(&self, content_hash: &str) -> String {
         self.get_record(&key_book_meta(content_hash))
-            .and_then(|r| r.value.get("fileName"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("book.epub")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("fileName")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "book.epub".to_string())
     }
 
     pub fn book_mime_type(&self, content_hash: &str) -> String {
         self.get_record(&key_book_meta(content_hash))
-            .and_then(|r| r.value.get("mimeType"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("mimeType")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default()
     }
 
     pub fn book_cover_hash(&self, content_hash: &str) -> Option<String> {
-        self.get_record(&key_book_cover(content_hash))
-            .and_then(|r| r.value.get("coverHash"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+        self.get_record(&key_book_cover(content_hash)).and_then(|r| {
+            r.value
+                .get("coverHash")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
     }
 
     /// Returns `(proposed_by, proposed_at, cancelled_at)` if a delete record exists.
@@ -1053,80 +1292,148 @@ impl Store {
     pub fn book_has_delack(&self, content_hash: &str, device_id: &str, proposal_key: &str) -> bool {
         self.get_record(&key_book_delack(content_hash, device_id))
             .is_some_and(|r| {
-                r.value.get("acked").and_then(|b| b.as_bool()).unwrap_or(false)
+                r.value
+                    .get("acked")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
                     && r.value.get("proposalKey").and_then(|s| s.as_str()) == Some(proposal_key)
             })
     }
 
     pub fn local_book(&self, content_hash: &str) -> LocalBookState {
-        self.local_books
-            .get(content_hash)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn local_book_mut(&mut self, content_hash: &str) -> &mut LocalBookState {
-        self.local_books
-            .entry(content_hash.to_string())
-            .or_default()
+        let Ok(opt) = self
+            .conn
+            .query_row(
+                "SELECT has_file, hidden_locally, dismissed_proposals FROM local_books WHERE content_hash = ?1",
+                params![content_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        else {
+            return LocalBookState::default();
+        };
+        let Some((has_file, hidden, dismissed_json)) = opt else {
+            return LocalBookState::default();
+        };
+        LocalBookState {
+            has_file: has_file != 0,
+            hidden_locally: hidden != 0,
+            dismissed_proposals: serde_json::from_str(&dismissed_json).unwrap_or_default(),
+        }
     }
 
     pub fn peer_meta(&self, peer_id: &str) -> PeerMeta {
-        self.peer_meta.get(peer_id).cloned().unwrap_or_default()
-    }
-
-    pub fn peer_meta_mut(&mut self, peer_id: &str) -> &mut PeerMeta {
-        self.peer_meta.entry(peer_id.to_string()).or_default()
+        let Ok(opt) = self
+            .conn
+            .query_row(
+                "SELECT last_seen_at, relay_hint, available_files, local_files_hash, last_remote_seq FROM peer_meta WHERE peer_id = ?1",
+                params![peer_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+        else {
+            return PeerMeta::default();
+        };
+        let Some((last_seen, relay_hint, files_json, files_hash, seq_opt)) = opt else {
+            return PeerMeta::default();
+        };
+        PeerMeta {
+            last_seen_at: last_seen.max(0) as u64,
+            relay_hint,
+            available_files: serde_json::from_str(&files_json).unwrap_or_default(),
+            local_files_hash: files_hash,
+            last_remote_seq: seq_opt.filter(|&s| s >= 0).map(|s| s as u64),
+        }
     }
 
     pub fn all_peer_available_files(&self) -> HashMap<String, HashSet<String>> {
-        self.peer_meta
-            .iter()
-            .map(|(k, v)| (k.clone(), v.available_files.clone()))
-            .collect()
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT peer_id, available_files FROM peer_meta")
+        else {
+            return out;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return out;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(pid), Ok(files_json)) =
+                (row.get::<_, String>(0), row.get::<_, String>(1))
+            {
+                let set: HashSet<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                out.insert(pid, set);
+            }
+        }
+        out
     }
 
     pub fn shared_gateway_url(&self) -> String {
         self.get_record(&key_group_config())
-            .and_then(|r| r.value.get("gatewayUrl"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string()
+            .and_then(|r| {
+                r.value
+                    .get("gatewayUrl")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default()
     }
 
     pub fn shared_stun_servers(&self) -> Option<String> {
-        self.get_record(&key_group_config())
-            .and_then(|r| r.value.get("stunServers"))
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string())
+        self.get_record(&key_group_config()).and_then(|r| {
+            r.value
+                .get("stunServers")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+        })
     }
 
     pub fn active_themes_count(&self) -> usize {
-        self.records
-            .values()
-            .filter(|(_, r)| {
-                matches!(parse_sync_key(&r.key), Some(ParsedKey::Theme { .. }))
-                    && !r.value.get("deleted").and_then(|b| b.as_bool()).unwrap_or(false)
+        self.load_records_by_prefix("theme:")
+            .into_iter()
+            .filter(|r| {
+                !r.value
+                    .get("deleted")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
             })
             .count()
     }
 
     pub fn active_fonts_count(&self) -> usize {
-        self.records
-            .values()
-            .filter(|(_, r)| {
-                matches!(parse_sync_key(&r.key), Some(ParsedKey::Font { .. }))
-                    && !r.value.get("deleted").and_then(|b| b.as_bool()).unwrap_or(false)
+        self.load_records_by_prefix("font:")
+            .into_iter()
+            .filter(|r| {
+                !r.value
+                    .get("deleted")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
             })
             .count()
     }
 
     pub fn active_font_blob_hashes(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for (_, rec) in self.records.values() {
-            if matches!(parse_sync_key(&rec.key), Some(ParsedKey::Font { .. }))
-                && !rec.value.get("deleted").and_then(|b| b.as_bool()).unwrap_or(false)
+        for rec in self.load_records_by_prefix("font:") {
+            if !rec
+                .value
+                .get("deleted")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
             {
                 if let Some(bh) = rec
                     .value
@@ -1178,7 +1485,10 @@ impl Store {
 
     pub fn book_part_path(&self, content_hash: &str) -> Result<PathBuf> {
         validate_hash(content_hash)?;
-        Ok(self.data_dir.join("books").join(format!("{content_hash}.part")))
+        Ok(self
+            .data_dir
+            .join("books")
+            .join(format!("{content_hash}.part")))
     }
 
     pub fn cover_path(&self, cover_hash: &str) -> Result<PathBuf> {
@@ -1192,11 +1502,15 @@ impl Store {
     }
 
     pub fn has_cover_on_disk(&self, cover_hash: &str) -> bool {
-        self.cover_path(cover_hash).map(|p| p.is_file()).unwrap_or(false)
+        self.cover_path(cover_hash)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
     }
 
     pub fn has_font_on_disk(&self, blob_hash: &str) -> bool {
-        self.font_path(blob_hash).map(|p| p.is_file()).unwrap_or(false)
+        self.font_path(blob_hash)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
     }
 
     pub fn read_book_file(&self, content_hash: &str) -> Result<Vec<u8>> {
@@ -1239,11 +1553,21 @@ impl Store {
     }
 
     pub fn local_file_hashes(&self) -> Vec<String> {
-        self.local_books
-            .iter()
-            .filter(|(_, lb)| lb.has_file && !lb.hidden_locally)
-            .map(|(ch, _)| ch.clone())
-            .collect()
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT content_hash FROM local_books WHERE has_file != 0 AND hidden_locally = 0",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(ch) = row.get::<_, String>(0) {
+                out.push(ch);
+            }
+        }
+        out
     }
 }
 
@@ -1257,7 +1581,7 @@ fn validate_hash(hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::key_bookmark;
+    use crate::model::{compute_sync_state_hashes, key_bookmark};
 
     fn temp_dir(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1268,6 +1592,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn all_records_for_test(store: &Store) -> Vec<SyncRecord> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT key, hlc, value FROM sync_records")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok())
+            .filter_map(|(k, h, v)| parse_record_row(k, &h, &v))
+            .collect()
     }
 
     #[test]
@@ -1291,24 +1634,48 @@ mod tests {
             assert!(!overflow);
             assert_eq!(delta.len(), 1);
             assert_eq!(delta[0].key, key_dev_relay("devA"));
+
+            // Overflow detection when more than `limit` records exist
+            let (delta_ov, overflow2) = store.records_since_seq(0, 1);
+            assert!(overflow2);
+            assert!(delta_ov.is_empty());
+
+            // Verify incremental Merkle root_hash & bucket_hashes match full recomputation
+            let all = all_records_for_test(&store);
+            let expected = compute_sync_state_hashes(all.iter());
+            assert_eq!(store.root_hash(), expected.root_hash);
+            assert_eq!(store.bucket_hashes().as_slice(), expected.bucket_hashes.as_slice());
+            for (b, expected_map) in expected.buckets.iter().enumerate() {
+                assert_eq!(&store.bucket_entries(b), expected_map);
+            }
         }
 
-        // Reopen and verify seq & relay clearing
+        // Reopen and verify seq, Merkle hashes, & relay clearing
         {
             let mut store = Store::open(dir.clone(), None).unwrap();
             assert_eq!(store.current_seq(), 2);
             assert!(store.is_device_active("devA"));
+            let all_before = all_records_for_test(&store);
+            assert_eq!(
+                store.root_hash(),
+                compute_sync_state_hashes(all_before.iter()).root_hash
+            );
             store
                 .put_local_record(key_dev_relay("devA"), "devA", json!({ "relayUrl": "" }))
                 .unwrap();
             assert_eq!(store.current_seq(), 3);
             assert_eq!(store.device_relay_url("devA"), "");
+            let all_after = all_records_for_test(&store);
+            assert_eq!(
+                store.root_hash(),
+                compute_sync_state_hashes(all_after.iter()).root_hash
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn migrates_v2_sqlite_tables_into_v3_sync_records() {
+    fn migrates_v2_sqlite_tables_into_v5_indexed_sync_records() {
         let dir = temp_dir("migrate-v2");
         let db_path = dir.join("state.db");
         {
@@ -1388,13 +1755,21 @@ mod tests {
         assert!(store.book_has_delack("deadbeef", "devA", "devA:3000"));
         assert!(store.local_book("deadbeef").hidden_locally);
 
-        // Verify v4 migration dropped all legacy v2 tables and updated schema_version to 4
+        // Verify v5 migration dropped all legacy v2 tables, populated rec_hash/bucket, and matches full hash
         let schema_ver: String = store
             .conn
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(schema_ver, STATE_SCHEMA_VERSION.to_string());
-        for legacy in ["devices", "books", "positions", "bookmarks", "themes", "fonts", "device_settings"] {
+        for legacy in [
+            "devices",
+            "books",
+            "positions",
+            "bookmarks",
+            "themes",
+            "fonts",
+            "device_settings",
+        ] {
             let exists = store
                 .conn
                 .query_row(
@@ -1405,6 +1780,53 @@ mod tests {
                 .is_ok();
             assert!(!exists, "legacy table {legacy} should have been dropped");
         }
+        let all = all_records_for_test(&store);
+        assert_eq!(
+            store.root_hash(),
+            compute_sync_state_hashes(all.iter()).root_hash
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v4_sqlite_sync_records_to_v5_bucket_and_rec_hash() {
+        let dir = temp_dir("migrate-v4");
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE sync_records (
+                    key TEXT PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    hlc TEXT NOT NULL,
+                    value TEXT NOT NULL
+                );
+                CREATE INDEX idx_sync_records_seq ON sync_records(seq);
+                ",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '4')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO sync_records (key, seq, hlc, value) VALUES (?1, 1, ?2, ?3)",
+                params![
+                    key_dev_member("devA"),
+                    r#"{"wall":1000,"counter":0,"node":"devA"}"#,
+                    r#"{"active":true}"#
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(dir.clone(), None).unwrap();
+        assert!(store.is_device_active("devA"));
+        let all = all_records_for_test(&store);
+        let expected = compute_sync_state_hashes(all.iter());
+        assert_eq!(store.root_hash(), expected.root_hash);
+        assert_eq!(store.bucket_hashes().as_slice(), expected.bucket_hashes.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1516,6 +1938,13 @@ mod tests {
         assert_eq!(deleted2, 1);
         assert!(store.get_record(&key_book_delete("book2")).is_none());
 
+        // Merkle hash still matches full recomputation after compaction deletes
+        let all_after = all_records_for_test(&store);
+        assert_eq!(
+            store.root_hash(),
+            compute_sync_state_hashes(all_after.iter()).root_hash
+        );
+
         // Orphaned blobs were GC'd while live cover remained
         assert!(store.has_cover_on_disk("aaaa"));
         assert!(!store.has_cover_on_disk("bbbb"));
@@ -1527,8 +1956,14 @@ mod tests {
             .conn
             .query_row("SELECT value FROM meta WHERE key = 'gc_state'", [], |r| r.get(0))
             .unwrap();
-        assert!(stored_json.contains("\"nodes\""), "expected compact gc_state in SQLite, got: {stored_json}");
-        assert!(stored_json.contains("\"base\""), "expected base timestamp in compact gc_state, got: {stored_json}");
+        assert!(
+            stored_json.contains("\"nodes\""),
+            "expected compact gc_state in SQLite, got: {stored_json}"
+        );
+        assert!(
+            stored_json.contains("\"base\""),
+            "expected base timestamp in compact gc_state, got: {stored_json}"
+        );
         assert!(!stored_json.contains("\"seenMatrix\""));
         drop(store);
 
@@ -1536,18 +1971,22 @@ mod tests {
         assert_eq!(reopened.gc_state(), &expected_gc);
 
         // Retiring devA prunes devA's seen_matrix row and stale peer_meta (last_seen_at) while keeping gc_floor
-        reopened.peer_meta_mut("devA").last_seen_at = 12345;
-        reopened.persist_peer_meta("devA").unwrap();
+        reopened
+            .update_peer_meta("devA", |pm| pm.last_seen_at = 12345)
+            .unwrap();
         reopened
             .put_local_record(key_dev_member("devA"), "gw", json!({ "active": false }))
             .unwrap();
         reopened.run_compaction("gw").unwrap();
         assert!(!reopened.gc_state().seen_matrix.contains_key("devA"));
         assert!(reopened.gc_state().gc_floor.contains_key("devA"));
-        assert!(!reopened.peer_meta.contains_key("devA"));
         let pm_count: i64 = reopened
             .conn
-            .query_row("SELECT COUNT(*) FROM peer_meta WHERE peer_id = 'devA'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM peer_meta WHERE peer_id = 'devA'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(pm_count, 0);
 

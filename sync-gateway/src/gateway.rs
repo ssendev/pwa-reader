@@ -292,12 +292,12 @@ impl Gateway {
             );
         }
 
-        let current_relay = store
-            .get_record(&key_dev_relay(&my_id))
-            .and_then(|r| r.value.get("relayUrl"))
-            .and_then(|s| s.as_str())
+        let existing_relay = store.get_record(&key_dev_relay(&my_id));
+        let current_relay = existing_relay
+            .as_ref()
+            .and_then(|r| r.value.get("relayUrl").and_then(|s| s.as_str()))
             .unwrap_or("");
-        if store.get_record(&key_dev_relay(&my_id)).is_none() || current_relay != relay {
+        if existing_relay.is_none() || current_relay != relay {
             let _ = store.put_local_record(
                 key_dev_relay(&my_id),
                 &my_id,
@@ -362,12 +362,12 @@ impl Gateway {
                 changed.extend(c);
             }
         }
-        let pm = store.peer_meta_mut(peer_id);
-        pm.last_seen_at = now_ms();
-        if !relay_url.is_empty() {
-            pm.relay_hint = relay_url.to_string();
-        }
-        let _ = store.persist_peer_meta(peer_id);
+        let _ = store.update_peer_meta(peer_id, |pm| {
+            pm.last_seen_at = now_ms();
+            if !relay_url.is_empty() {
+                pm.relay_hint = relay_url.to_string();
+            }
+        });
 
         let wire = WirePairDevice {
             device_id: peer_id.to_string(),
@@ -737,21 +737,21 @@ impl Gateway {
 
         // Authenticate peer & update purely local ephemeral transport hints
         {
-            let mut store = self.store.lock().await;
+            let store = self.store.lock().await;
             if !store.is_device_active(peer_id) {
                 drop(store);
                 Self::reply(send, &json!({ "ok": false, "error": "Untrusted peer" }), &[]).await;
                 self.disconnect_peer(peer_id).await;
                 return;
             }
-            let pm = store.peer_meta_mut(peer_id);
-            pm.last_seen_at = now_ms();
-            if let Some(relay) = msg.get("relay").and_then(|v| v.as_str()) {
-                if !relay.is_empty() {
-                    pm.relay_hint = relay.to_string();
+            let _ = store.update_peer_meta(peer_id, |pm| {
+                pm.last_seen_at = now_ms();
+                if let Some(relay) = msg.get("relay").and_then(|v| v.as_str()) {
+                    if !relay.is_empty() {
+                        pm.relay_hint = relay.to_string();
+                    }
                 }
-            }
-            let _ = store.persist_peer_meta(peer_id);
+            });
         }
 
         match msg_type {
@@ -1032,11 +1032,11 @@ impl Gateway {
         remote_hash: &str,
     ) {
         if remote_hash.is_empty() {
-            let mut store = self.store.lock().await;
-            let pm = store.peer_meta_mut(peer_id);
-            pm.available_files.clear();
-            pm.local_files_hash.clear();
-            let _ = store.persist_peer_meta(peer_id);
+            let store = self.store.lock().await;
+            let _ = store.update_peer_meta(peer_id, |pm| {
+                pm.available_files.clear();
+                pm.local_files_hash.clear();
+            });
             return;
         }
         {
@@ -1079,11 +1079,11 @@ impl Gateway {
             .to_string();
 
         let (missing_known, has_unknown) = {
-            let mut store = self.store.lock().await;
-            let pm = store.peer_meta_mut(peer_id);
-            pm.available_files = peer_hashes.clone();
-            pm.local_files_hash = final_hash;
-            let _ = store.persist_peer_meta(peer_id);
+            let store = self.store.lock().await;
+            let _ = store.update_peer_meta(peer_id, |pm| {
+                pm.available_files = peer_hashes.clone();
+                pm.local_files_hash = final_hash;
+            });
 
             let known: HashSet<String> = store.all_book_hashes().into_iter().collect();
             let missing: Vec<String> = peer_hashes
@@ -1155,7 +1155,7 @@ impl Gateway {
             }
 
             let fh = compute_local_files_hash(&store.local_file_hashes());
-            let sh = store.compute_hashes();
+            let root = store.root_hash().to_string();
             let cur_seq = store.current_seq();
             let gc_hash = compute_gc_state_hash(store.gc_state());
             let same_gen = gc_matches && !store.gc_state().group_id.is_empty();
@@ -1181,7 +1181,7 @@ impl Gateway {
             } else {
                 None
             };
-            (fh, sh.root_hash, cur_seq, gc_hash, gc_data, delta)
+            (fh, root, cur_seq, gc_hash, gc_data, delta)
         };
 
         let mut gc_obj = match reply_gc_data {
@@ -1270,7 +1270,7 @@ impl Gateway {
                 }
             }
 
-            let sh = store.compute_hashes();
+            let root = store.root_hash().to_string();
             let cur_seq = store.current_seq();
             let gc_snap = store.gc_state().clone();
             let gc_hash = compute_gc_state_hash(&gc_snap);
@@ -1290,7 +1290,7 @@ impl Gateway {
             } else {
                 None
             };
-            (sh.root_hash, cur_seq, gc_snap, gc_hash, delta)
+            (root, cur_seq, gc_snap, gc_hash, delta)
         };
 
         let mut reply_obj = json!({
@@ -1330,12 +1330,11 @@ impl Gateway {
 
         let diff_buckets: HashMap<String, HashMap<String, String>> = {
             let store = self.store.lock().await;
-            let sh = store.compute_hashes();
             let mut diff = HashMap::new();
-            for (idx, our_bh) in sh.bucket_hashes.iter().enumerate() {
+            for (idx, our_bh) in store.bucket_hashes().iter().enumerate() {
                 let peer_bh = peer_buckets.get(idx).map(|s| s.as_str()).unwrap_or("");
                 if our_bh != peer_bh {
-                    diff.insert(idx.to_string(), sh.buckets[idx].clone());
+                    diff.insert(idx.to_string(), store.bucket_entries(idx));
                 }
             }
             diff
@@ -1364,7 +1363,7 @@ impl Gateway {
             let store = self.store.lock().await;
             keys.iter()
                 .take(RECORD_BATCH_SIZE)
-                .filter_map(|k| store.get_record(k).cloned())
+                .filter_map(|k| store.get_record(k))
                 .collect()
         };
 
@@ -1685,17 +1684,17 @@ impl Gateway {
         is_follow_up: bool,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-        let (relay_url, local_files_hash, mut state_hashes, since_seq, local_gc) = {
+        let (relay_url, local_files_hash, mut local_root_hash, since_seq, local_gc) = {
             let store = self.store.lock().await;
             if !store.is_device_active(peer_id) {
                 bail!("Peer is not active");
             }
             let relay = store.device_relay_url(peer_id);
             let fh = compute_local_files_hash(&store.local_file_hashes());
-            let sh = store.compute_hashes();
+            let root = store.root_hash().to_string();
             let seq = store.peer_meta(peer_id).last_remote_seq;
             let gc = store.gc_state().clone();
-            (relay, fh, sh, seq, gc)
+            (relay, fh, root, seq, gc)
         };
 
         let relay_hint = if relay_url.is_empty() {
@@ -1714,7 +1713,7 @@ impl Gateway {
         let mut hello_req = json!({
             "type": "SYNC_HELLO",
             "v": PROTOCOL_VERSION,
-            "root": state_hashes.root_hash,
+            "root": local_root_hash,
             "files": local_files_hash,
             "gc": gc_obj,
         });
@@ -1753,15 +1752,15 @@ impl Gateway {
 
         // Persist ephemeral peer meta (never touches sync_records!)
         {
-            let mut store = self.store.lock().await;
-            let pm = store.peer_meta_mut(peer_id);
-            pm.last_seen_at = now_ms();
-            if let Some(r) = hello_ack.get("relay").and_then(|v| v.as_str()) {
-                if !r.is_empty() {
-                    pm.relay_hint = r.to_string();
+            let store = self.store.lock().await;
+            let _ = store.update_peer_meta(peer_id, |pm| {
+                pm.last_seen_at = now_ms();
+                if let Some(r) = hello_ack.get("relay").and_then(|v| v.as_str()) {
+                    if !r.is_empty() {
+                        pm.relay_hint = r.to_string();
+                    }
                 }
-            }
-            let _ = store.persist_peer_meta(peer_id);
+            });
         }
 
         let mut remote_root_hash = hello_ack
@@ -1869,23 +1868,22 @@ impl Gateway {
                 if let Ok((step1, deleted)) = store.run_compaction(&self.endpoint_id) {
                     step1_forward.extend(step1);
                     if deleted > 0 || !step1_forward.is_empty() {
-                        state_hashes = store.compute_hashes();
+                        local_root_hash = store.root_hash().to_string();
                     }
                 }
             }
         }
 
         if let Some(seq) = remote_seq {
-            let mut store = self.store.lock().await;
-            store.peer_meta_mut(peer_id).last_remote_seq = Some(seq);
-            let _ = store.persist_peer_meta(peer_id);
+            let store = self.store.lock().await;
+            let _ = store.update_peer_meta(peer_id, |pm| pm.last_remote_seq = Some(seq));
         }
 
         if let Some(delta_recs) = remote_delta_records {
             if !delta_recs.is_empty() {
                 self.apply_incoming_records(peer_id, &delta_recs, None)
                     .await;
-                state_hashes = self.store.lock().await.compute_hashes();
+                local_root_hash = self.store.lock().await.root_hash().to_string();
             }
         }
 
@@ -1894,7 +1892,7 @@ impl Gateway {
         }
 
         // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
-        if !remote_root_hash.is_empty() && remote_root_hash == state_hashes.root_hash {
+        if !remote_root_hash.is_empty() && remote_root_hash == local_root_hash {
             if let Some(ref rgc) = remote_gc {
                 if !rgc.group_id.is_empty() && local_gc.group_id == rgc.group_id {
                     let mut store = self.store.lock().await;
@@ -1919,6 +1917,10 @@ impl Gateway {
         }
 
         // 2. 64-Bucket Merkle Diff
+        let local_bucket_hashes: Vec<String> = {
+            let store = self.store.lock().await;
+            store.bucket_hashes().to_vec()
+        };
         let (buckets_resp, _) = self
             .send_rpc(
                 peer_id,
@@ -1926,7 +1928,7 @@ impl Gateway {
                 &json!({
                     "type": "SYNC_BUCKETS",
                     "v": PROTOCOL_VERSION,
-                    "bucketHashes": state_hashes.bucket_hashes,
+                    "bucketHashes": local_bucket_hashes,
                 })
                 .to_string(),
                 &[],
@@ -1957,10 +1959,10 @@ impl Gateway {
                 let Ok(idx) = idx_str.parse::<usize>() else {
                     continue;
                 };
-                if idx >= state_hashes.buckets.len() {
+                if idx >= crate::model::NUM_BUCKETS {
                     continue;
                 }
-                let our_map = &state_hashes.buckets[idx];
+                let our_map = store.bucket_entries(idx);
                 let mut all_keys: HashSet<&String> = our_map.keys().collect();
                 all_keys.extend(peer_map.keys());
                 for k in all_keys {
@@ -1979,7 +1981,7 @@ impl Gateway {
                             {
                                 del_local.push(k.clone());
                             } else {
-                                push.push(rec.clone());
+                                push.push(rec);
                             }
                         }
                     }
@@ -2181,8 +2183,7 @@ impl Gateway {
                 }
             }
             let stale = store.replace_all_records(&remote_records, next_gc)?;
-            store.peer_meta_mut(peer_id).last_remote_seq = None;
-            let _ = store.persist_peer_meta(peer_id);
+            let _ = store.update_peer_meta(peer_id, |pm| pm.last_remote_seq = None);
             stale
         };
 
@@ -2332,8 +2333,7 @@ impl Gateway {
             for ch in touched_books {
                 let is_purged = store
                     .get_record(&crate::model::key_book_delete(&ch))
-                    .and_then(|r| r.value.get("purged"))
-                    .and_then(|b| b.as_bool())
+                    .and_then(|r| r.value.get("purged").and_then(|b| b.as_bool()))
                     .unwrap_or(false);
                 if is_purged {
                     saw_purged = true;
@@ -2360,8 +2360,7 @@ impl Gateway {
                             lb.has_file = false;
                             lb.hidden_locally = true;
                             lb.dismissed_proposals.insert(pkey.clone(), now_ms());
-                            *store.local_book_mut(&ch) = lb;
-                            let _ = store.persist_local_book(&ch);
+                            let _ = store.save_local_book(&ch, &lb);
                         }
                         if !store.book_has_delack(&ch, &my_id, &pkey) {
                             if let Ok(Some(ack_rec)) = store.put_local_record(
@@ -2381,8 +2380,7 @@ impl Gateway {
                         if let Some((_, p, c)) = store.book_delete_info(&ch) {
                             if c > p {
                                 lb.hidden_locally = false;
-                                *store.local_book_mut(&ch) = lb.clone();
-                                let _ = store.persist_local_book(&ch);
+                                let _ = store.save_local_book(&ch, &lb);
                             }
                         }
                     }
@@ -3000,7 +2998,7 @@ impl Gateway {
                 continue;
             }
 
-            let mut store = self.store.lock().await;
+            let store = self.store.lock().await;
             let lb = store.local_book(content_hash);
             if lb.hidden_locally || store.book_is_globally_deleted(content_hash) {
                 let _ = tokio::fs::remove_file(&part_path).await;
@@ -3016,8 +3014,7 @@ impl Gateway {
                 return false;
             }
 
-            store.local_book_mut(content_hash).has_file = true;
-            let _ = store.persist_local_book(content_hash);
+            let _ = store.update_local_book(content_hash, |lb| lb.has_file = true);
             let title = store.book_title(content_hash);
             info!(
                 "Downloaded book \"{title}\" ({} bytes) from {peer_name}",
@@ -3033,7 +3030,7 @@ impl Gateway {
         let (local_files_hash, root_hash, peers) = {
             let store = self.store.lock().await;
             let fh = compute_local_files_hash(&store.local_file_hashes());
-            let sh = store.compute_hashes();
+            let root = store.root_hash().to_string();
             let active: Vec<(String, String)> = store
                 .active_peer_ids(&self.endpoint_id)
                 .into_iter()
@@ -3042,7 +3039,7 @@ impl Gateway {
                     (id, r)
                 })
                 .collect();
-            (fh, sh.root_hash, active)
+            (fh, root, active)
         };
 
         let my_relay = self.relay_url();
