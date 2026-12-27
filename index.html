@@ -699,6 +699,7 @@
                 <label>Allow Uploads</label>
                 <div class="segmented" id="sync-upload-picker">
                     <button data-upload-mode="off">Off</button>
+                    <button data-upload-mode="manual">Manual</button>
                     <button data-upload-mode="wifi">Wi-Fi</button>
                     <button data-upload-mode="on">On</button>
                 </div>
@@ -827,6 +828,25 @@
         <div class="about-actions sync-dialog-actions">
             <button id="download-book-cancel-btn" class="btn-small btn-secondary">Cancel</button>
             <button id="download-book-confirm-btn" class="btn-primary">Download</button>
+        </div>
+    </dialog>
+
+    <!-- Incoming Upload Request Dialog (Allow Uploads: Manual) -->
+    <dialog id="upload-request-dialog" class="about-dialog sync-dialog">
+        <h2 id="upload-request-title">Allow Upload?</h2>
+        <p id="upload-request-summary" class="sync-hint"></p>
+        <div id="upload-request-single" class="download-book-summary hidden">
+            <img id="upload-request-cover" class="download-book-cover hidden" alt="">
+            <div class="download-book-meta">
+                <div id="upload-request-book-title" class="download-book-title"></div>
+                <div id="upload-request-book-author" class="sync-hint"></div>
+                <div id="upload-request-book-size" class="sync-hint"></div>
+            </div>
+        </div>
+        <div id="upload-request-list" class="delete-proposals-list hidden"></div>
+        <div class="about-actions sync-dialog-actions">
+            <button id="upload-request-deny-btn" class="btn-small btn-secondary">Deny</button>
+            <button id="upload-request-allow-btn" class="btn-primary">Allow</button>
         </div>
     </dialog>
 

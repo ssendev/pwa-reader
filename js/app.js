@@ -626,6 +626,7 @@ class FoliatePWA {
             onThemesOrFontsChanged: () => this.onSyncThemesOrFontsChanged(),
             onBookPositionSynced: info => this.onBookPositionSynced(info),
             onDeleteProposals: proposals => this.openDeleteProposalsDialog(proposals),
+            onUploadRequestsChange: requests => this.renderUploadRequestsDialog(requests),
             onRejoinReconcile: info => this.openRejoinReconcileDialog(info),
             onPeerPaired: peer => this.onPeerPaired(peer),
             getMaxPositionHistory: () => this.settings?.maxPositionHistory,
@@ -4166,6 +4167,35 @@ class FoliatePWA {
         })
         $('#download-book-confirm-btn').addEventListener('click', () => this.confirmDownloadBook())
 
+        // Incoming upload request dialog (Allow Uploads: Manual)
+        const uploadReqDialog = $('#upload-request-dialog')
+        const denyDisplayedUploads = () => {
+            const keys = this._renderedUploadRequestKeys || []
+            this.sync.resolveUploadRequests([], keys)
+        }
+        uploadReqDialog.addEventListener('cancel', e => {
+            e.preventDefault()
+            denyDisplayedUploads()
+        })
+        uploadReqDialog.addEventListener('click', e => {
+            if (e.target === uploadReqDialog) denyDisplayedUploads()
+        })
+        $('#upload-request-deny-btn').addEventListener('click', () => {
+            denyDisplayedUploads()
+        })
+        $('#upload-request-allow-btn').addEventListener('click', () => {
+            const keys = this._renderedUploadRequestKeys || []
+            const listEl = $('#upload-request-list')
+            if (listEl.classList.contains('hidden')) {
+                this.sync.resolveUploadRequests(keys, keys)
+            } else {
+                const checked = Array.from(
+                    document.querySelectorAll('#upload-request-list input[type="checkbox"]:checked')
+                ).map(el => el.value)
+                this.sync.resolveUploadRequests(checked, keys)
+            }
+        })
+
         // Delete proposals checkbox dialog
         const delDialog = $('#delete-proposals-dialog')
         $('#delete-proposals-keep-btn').addEventListener('click', async () => {
@@ -5440,6 +5470,104 @@ class FoliatePWA {
         a.click()
         a.remove()
         setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
+    renderUploadRequestsDialog(requests) {
+        const dialog = $('#upload-request-dialog')
+        if (!dialog) return
+        if (!requests?.length) {
+            this._renderedUploadRequestKeys = []
+            if (dialog.open) dialog.close()
+            return
+        }
+
+        const prevUnchecked = new Set(
+            Array.from(document.querySelectorAll('#upload-request-list input[type="checkbox"]:not(:checked)'))
+                .map(el => el.value)
+        )
+        this._renderedUploadRequestKeys = requests.map(r => r.key)
+
+        const titleEl = $('#upload-request-title')
+        const summaryEl = $('#upload-request-summary')
+        const singleEl = $('#upload-request-single')
+        const listEl = $('#upload-request-list')
+        const denyBtn = $('#upload-request-deny-btn')
+        const allowBtn = $('#upload-request-allow-btn')
+
+        if (requests.length === 1) {
+            const r = requests[0]
+            titleEl.textContent = 'Allow Upload?'
+            const mobileNote = r.onMobileData ? ' (on mobile data)' : ''
+            summaryEl.textContent = `${r.peerName} wants to download this book from this device${mobileNote}.`
+            $('#upload-request-book-title').textContent = r.title || 'Untitled'
+            const authorEl = $('#upload-request-book-author')
+            authorEl.textContent = r.author || ''
+            authorEl.classList.toggle('hidden', !r.author)
+            const sizeEl = $('#upload-request-book-size')
+            sizeEl.textContent = r.fileSize ? `Size: ${formatBytes(r.fileSize)}` : ''
+            sizeEl.classList.toggle('hidden', !r.fileSize)
+
+            const coverImg = $('#upload-request-cover')
+            const existingSrc = r.coverHash ? this.getBookCoverSrc({ coverHash: r.coverHash }) : ''
+            if (existingSrc) {
+                coverImg.src = existingSrc
+                coverImg.classList.remove('hidden')
+            } else {
+                coverImg.removeAttribute('src')
+                coverImg.classList.add('hidden')
+                if (r.coverHash) {
+                    const targetKey = r.key
+                    this.ensureCoverObjectUrl(r.coverHash).then(() => {
+                        if (this._renderedUploadRequestKeys?.length === 1 && this._renderedUploadRequestKeys[0] === targetKey) {
+                            const src = this.getBookCoverSrc({ coverHash: r.coverHash })
+                            if (src) {
+                                coverImg.src = src
+                                coverImg.classList.remove('hidden')
+                            }
+                        }
+                    }).catch(() => {})
+                }
+            }
+
+            singleEl.classList.remove('hidden')
+            listEl.classList.add('hidden')
+            listEl.innerHTML = ''
+            denyBtn.textContent = 'Deny'
+            allowBtn.textContent = 'Allow'
+        } else {
+            titleEl.textContent = 'Allow Uploads?'
+            const anyMobile = requests.some(r => r.onMobileData)
+            summaryEl.textContent = `${requests.length} book upload requests are waiting${anyMobile ? ' (on mobile data)' : ''}. Select any you want to allow:`
+            singleEl.classList.add('hidden')
+            listEl.classList.remove('hidden')
+            listEl.innerHTML = ''
+            for (const r of requests) {
+                const label = document.createElement('label')
+                label.className = 'upload-request-item'
+                const cb = document.createElement('input')
+                cb.type = 'checkbox'
+                cb.value = r.key
+                cb.checked = !prevUnchecked.has(r.key)
+                const text = document.createElement('div')
+                text.className = 'delete-proposal-text'
+                const bookTitle = document.createElement('div')
+                bookTitle.className = 'delete-proposal-title'
+                bookTitle.textContent = r.title || 'Untitled'
+                const sub = document.createElement('div')
+                sub.className = 'upload-request-sub'
+                const parts = [`Requested by ${r.peerName}`]
+                if (r.fileSize) parts.push(formatBytes(r.fileSize))
+                if (r.author) parts.push(r.author)
+                sub.textContent = parts.join(' · ')
+                text.append(bookTitle, sub)
+                label.append(cb, text)
+                listEl.append(label)
+            }
+            denyBtn.textContent = 'Deny All'
+            allowBtn.textContent = 'Allow Selected'
+        }
+
+        if (!dialog.open) dialog.showModal()
     }
 
     openDeleteProposalsDialog(proposals) {

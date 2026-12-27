@@ -313,6 +313,7 @@ export class SyncManager {
     syncingPeers = new Set()
     activeDownloads = 0
     activeUploads = 0
+    _preparingUploads = 0
     activeTransfers = new Map()
     partialDownloads = new Map() // contentHash -> Uint8Array
     _transferSeq = 0
@@ -322,6 +323,8 @@ export class SyncManager {
     reconnectTimer = null
     callbacks = {}
     _pendingProposals = new Map() // key -> proposal
+    _pendingUploadRequests = new Map() // `${peerId}:${contentHash}` -> pending upload prompt entry
+    _approvedUploads = new Map() // `${peerId}:${contentHash}` -> expiresAt ms
     _pendingRejoin = null // { peerId, remoteGc, remoteRecords, remoteOnlyBooks, localOnlyBooks, isStaleRejoin }
     _justJoinedGroup = false
     gcState = normalizeGcState(null)
@@ -489,11 +492,23 @@ export class SyncManager {
             return true
         } finally {
             this._manualSyncRunning = false
-            if (!this.canSyncNow() && !this.activePairing && this.activeDownloads === 0 && this.activeUploads === 0) {
-                await this.stop()
-                if (this.syncMode === 'manual' || this.gwSyncMode === 'manual') {
-                    this._setStatus('manual')
-                }
+            await this._maybeStopIfIdle()
+        }
+    }
+
+    async _maybeStopIfIdle() {
+        if (
+            this.node
+            && !this.canSyncNow()
+            && !this.activePairing
+            && this.activeDownloads === 0
+            && this.activeUploads === 0
+            && this._preparingUploads === 0
+            && this._pendingUploadRequests.size === 0
+        ) {
+            await this.stop()
+            if (this.syncMode === 'manual' || this.gwSyncMode === 'manual') {
+                this._setStatus('manual')
             }
         }
     }
@@ -596,13 +611,128 @@ export class SyncManager {
     }
 
     async setUploadMode(mode) {
-        const normalized = (mode === 'off' || mode === 'wifi') ? mode : 'on'
+        const normalized = (mode === 'off' || mode === 'manual' || mode === 'wifi') ? mode : 'on'
         this.settings = { ...this.settings, uploadMode: normalized }
         await saveSyncSettings(this.settings)
+        if (normalized === 'off' || (normalized === 'wifi' && isOnMobileData())) {
+            this._clearPendingUploadRequests(false)
+            this._approvedUploads.clear()
+        } else if (normalized === 'on' || (normalized === 'wifi' && !isOnMobileData())) {
+            this._clearPendingUploadRequests(true)
+        }
         this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         if (this.node) {
             this.broadcastAvailableFiles().catch(() => {})
         }
+    }
+
+    getPendingUploadRequests() {
+        return Array.from(this._pendingUploadRequests.values()).map(r => ({
+            key: r.key,
+            peerId: r.peerId,
+            peerName: r.peerName,
+            contentHash: r.contentHash,
+            title: r.title,
+            author: r.author,
+            coverHash: r.coverHash,
+            fileSize: r.fileSize,
+            transport: r.transport,
+            onMobileData: isOnMobileData(),
+        }))
+    }
+
+    _emitUploadRequests() {
+        this.callbacks.onUploadRequestsChange?.(this.getPendingUploadRequests())
+    }
+
+    _clearPendingUploadRequests(allowed = false, peerId = null) {
+        let changed = false
+        const expiresAt = Date.now() + 60_000
+        for (const [key, entry] of [...this._pendingUploadRequests.entries()]) {
+            if (peerId && entry.peerId !== peerId) continue
+            this._pendingUploadRequests.delete(key)
+            clearTimeout(entry.timer)
+            if (allowed) this._approvedUploads.set(key, expiresAt)
+            for (const fn of entry.resolvers) fn(Boolean(allowed))
+            changed = true
+        }
+        if (changed) {
+            this._emitUploadRequests()
+        }
+    }
+
+    resolveUploadRequests(allowedKeys = [], handledKeys = null) {
+        const allowedSet = new Set(allowedKeys || [])
+        const targetKeys = handledKeys ? Array.from(handledKeys) : Array.from(this._pendingUploadRequests.keys())
+        let changed = false
+        const expiresAt = Date.now() + 60_000
+        for (const key of targetKeys) {
+            const entry = this._pendingUploadRequests.get(key)
+            if (!entry) continue
+            this._pendingUploadRequests.delete(key)
+            clearTimeout(entry.timer)
+            const allowed = allowedSet.has(key)
+            if (allowed) this._approvedUploads.set(key, expiresAt)
+            for (const fn of entry.resolvers) fn(allowed)
+            changed = true
+        }
+        if (changed) {
+            this._emitUploadRequests()
+        }
+    }
+
+    async _requestUploadApproval(peerId, book, fileSize, transport) {
+        if (this.uploadMode !== 'manual') return this.canUploadNow()
+        const key = `${peerId}:${book.contentHash}`
+        const approvedUntil = this._approvedUploads.get(key) || 0
+        if (approvedUntil > Date.now()) {
+            return true
+        }
+        if (approvedUntil) this._approvedUploads.delete(key)
+
+        if (!this.callbacks.onUploadRequestsChange) return false
+
+        const existing = this._pendingUploadRequests.get(key)
+        if (existing) {
+            return new Promise(resolve => {
+                existing.resolvers.push(resolve)
+            })
+        }
+
+        const peer = await getPeer(peerId)
+        if (this.uploadMode !== 'manual') return this.canUploadNow()
+
+        const existingAfterAwait = this._pendingUploadRequests.get(key)
+        if (existingAfterAwait) {
+            return new Promise(resolve => {
+                existingAfterAwait.resolvers.push(resolve)
+            })
+        }
+
+        return new Promise(resolve => {
+            const entry = {
+                key,
+                peerId,
+                peerName: peer?.name || 'Paired device',
+                contentHash: book.contentHash,
+                title: book.title || book.fileName || 'Untitled',
+                author: book.author || '',
+                coverHash: book.coverHash || '',
+                fileSize: Number(fileSize) || Number(book.fileSize) || 0,
+                transport: transport || '',
+                resolvers: [resolve],
+                timer: null,
+            }
+            entry.timer = setTimeout(() => {
+                const cur = this._pendingUploadRequests.get(key)
+                if (cur !== entry) return
+                this._pendingUploadRequests.delete(key)
+                for (const fn of entry.resolvers) fn(false)
+                this._emitUploadRequests()
+            }, 110_000)
+            this._pendingUploadRequests.set(key, entry)
+            this._emitUploadRequests()
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1871,7 +2001,10 @@ export class SyncManager {
                 })
                 node.set_on_peer_status((peerId, online) => {
                     if (online) this.onlinePeers.add(peerId)
-                    else this.onlinePeers.delete(peerId)
+                    else {
+                        this.onlinePeers.delete(peerId)
+                        this._clearPendingUploadRequests(false, peerId)
+                    }
                     this.callbacks.onStatusChange?.(this.getStatusSnapshot())
                 })
 
@@ -1928,7 +2061,10 @@ export class SyncManager {
             })
             node.set_on_peer_status((peerId, online) => {
                 if (online) this.onlinePeers.add(peerId)
-                else this.onlinePeers.delete(peerId)
+                else {
+                    this.onlinePeers.delete(peerId)
+                    this._clearPendingUploadRequests(false, peerId)
+                }
                 this.callbacks.onStatusChange?.(this.getStatusSnapshot())
             })
 
@@ -1959,6 +2095,9 @@ export class SyncManager {
 
     async stop() {
         this.cancelPairingSession()
+        this._clearPendingUploadRequests(false)
+        this._approvedUploads.clear()
+        this._preparingUploads = 0
         if (this.reconnectTimer) {
             clearInterval(this.reconnectTimer)
             this.reconnectTimer = null
@@ -2930,21 +3069,32 @@ export class SyncManager {
             await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
             return
         }
-        const peer = await getPeer(peerId)
-        const transferId = ++this._transferSeq
-        this.activeUploads++
-        this.activeTransfers.set(transferId, {
-            id: transferId,
-            direction: 'upload',
-            transport: 'Iroh',
-            title: book.title || book.fileName || 'Book',
-            peerName: peer?.name || 'Peer',
-            received: 0,
-            total: book.fileSize || fileBlob.size || 0,
-        })
-        this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-        this._emitTransfers(true)
+        const transportLabel = this._activeTransport === 'gateway' ? 'Gateway' : 'Iroh'
+        this._preparingUploads++
+        let transferId = null
         try {
+            if (this.uploadMode === 'manual') {
+                const allowed = await this._requestUploadApproval(peerId, book, fileBlob.size, transportLabel)
+                if (!allowed) {
+                    await responder.reply(JSON.stringify({ ok: false, error: 'Upload declined on remote device' }), null)
+                    return
+                }
+                this._approvedUploads.set(`${peerId}:${contentHash}`, Date.now() + 60_000)
+            }
+            const peer = await getPeer(peerId)
+            transferId = ++this._transferSeq
+            this.activeUploads++
+            this.activeTransfers.set(transferId, {
+                id: transferId,
+                direction: 'upload',
+                transport: transportLabel,
+                title: book.title || book.fileName || 'Book',
+                peerName: peer?.name || 'Peer',
+                received: 0,
+                total: book.fileSize || fileBlob.size || 0,
+            })
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+            this._emitTransfers(true)
             const buf = await fileBlob.arrayBuffer()
             const bytes = new Uint8Array(buf)
             const reqOffset = Number(msg.offset) || 0
@@ -2974,10 +3124,14 @@ export class SyncManager {
                 }
             })
         } finally {
-            this.activeTransfers.delete(transferId)
-            this.activeUploads = Math.max(0, this.activeUploads - 1)
-            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
-            this._emitTransfers(true)
+            this._preparingUploads = Math.max(0, this._preparingUploads - 1)
+            if (transferId != null) {
+                this.activeTransfers.delete(transferId)
+                this.activeUploads = Math.max(0, this.activeUploads - 1)
+                this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+                this._emitTransfers(true)
+            }
+            this._maybeStopIfIdle().catch(() => {})
         }
     }
 
@@ -3055,13 +3209,44 @@ export class SyncManager {
             await responder.reply(JSON.stringify({ ok: false, error: 'Not downloaded on remote device' }), null)
             return
         }
+        this._preparingUploads++
+        let preparingHeld = true
+        const releasePreparing = () => {
+            if (!preparingHeld) return
+            preparingHeld = false
+            this._preparingUploads = Math.max(0, this._preparingUploads - 1)
+        }
+        if (this.uploadMode === 'manual') {
+            let allowed = false
+            try {
+                allowed = await this._requestUploadApproval(peerId, book, fileBlob.size, 'WebRTC')
+                if (!allowed) {
+                    await responder.reply(JSON.stringify({ ok: false, error: 'Upload declined on remote device' }), null)
+                }
+            } finally {
+                if (!allowed) {
+                    releasePreparing()
+                    this._maybeStopIfIdle().catch(() => {})
+                }
+            }
+            if (!allowed) return
+            this._approvedUploads.set(`${peerId}:${book.contentHash}`, Date.now() + 60_000)
+        }
 
-        const peer = await getPeer(peerId)
-        const buf = await fileBlob.arrayBuffer()
-        const bytes = new Uint8Array(buf)
-        const reqOffset = Number(msg.offset) || 0
-        const offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
-        const slice = offset > 0 ? bytes.subarray(offset) : bytes
+        let peer, bytes, offset, slice
+        try {
+            peer = await getPeer(peerId)
+            const buf = await fileBlob.arrayBuffer()
+            bytes = new Uint8Array(buf)
+            const reqOffset = Number(msg.offset) || 0
+            offset = reqOffset > 0 && reqOffset <= bytes.byteLength ? reqOffset : 0
+            slice = offset > 0 ? bytes.subarray(offset) : bytes
+        } catch (err) {
+            releasePreparing()
+            this._maybeStopIfIdle().catch(() => {})
+            await responder.reply(JSON.stringify({ ok: false, fallback: true, error: String(err?.message || err) }), null)
+            return
+        }
 
         const pc = new RTCPeerConnection({ iceServers: this.getIceServers() })
         let finished = false
@@ -3070,6 +3255,7 @@ export class SyncManager {
             if (finished) return
             finished = true
             clearTimeout(idleTimer)
+            releasePreparing()
             if (transferId != null) {
                 this.activeTransfers.delete(transferId)
                 this.activeUploads = Math.max(0, this.activeUploads - 1)
@@ -3078,6 +3264,7 @@ export class SyncManager {
                 transferId = null
             }
             try { pc.close() } catch {}
+            this._maybeStopIfIdle().catch(() => {})
         }
         const idleTimer = setTimeout(cleanup, 15000)
 
@@ -4357,6 +4544,8 @@ export class SyncManager {
 
         let lastErr = null
         let reachedAnyPeer = false
+        let declinedByPeer = null
+        let uploadsDisabledByPeer = null
         const localBook = await getBook(contentHash)
         const transferId = ++this._transferSeq
         this.activeDownloads++
@@ -4411,7 +4600,16 @@ export class SyncManager {
                     reachedAnyPeer = true
                     const header = JSON.parse(resp.headerJson)
                     if (!header.ok) {
-                        lastErr = new Error(`${peer.name} doesn't have this book downloaded`)
+                        const errText = String(header.error || '')
+                        if (/declined/i.test(errText)) {
+                            declinedByPeer = peer.name || 'Peer'
+                            lastErr = new Error(`Upload was declined on ${declinedByPeer}`)
+                        } else if (/uploads disabled/i.test(errText)) {
+                            uploadsDisabledByPeer = peer.name || 'Peer'
+                            lastErr = new Error(`Uploads are disabled on ${uploadsDisabledByPeer}`)
+                        } else {
+                            lastErr = new Error(`${peer.name} doesn't have this book downloaded`)
+                        }
                         continue
                     }
                     const respOffset = Number(header.offset) || 0
@@ -4461,6 +4659,12 @@ export class SyncManager {
             this._emitTransfers(true)
         }
         if (reachedAnyPeer) {
+            if (declinedByPeer) {
+                throw new Error(`Upload was declined on ${declinedByPeer}.`)
+            }
+            if (uploadsDisabledByPeer) {
+                throw new Error(`Uploads are disabled on ${uploadsDisabledByPeer}.`)
+            }
             throw new Error('None of your currently online devices have this book file downloaded. Open the app on a device that has the book and try again.')
         }
         throw lastErr || new Error('Could not reach any paired device. Open the app on a device that has this book and try again.')

@@ -85,7 +85,7 @@ export const DEFAULT_SETTINGS = {
 export const DEFAULT_SYNC_SETTINGS = {
     syncMode: 'off', // 'off' | 'manual' | 'wifi' | 'on'
     gwSyncMode: 'off', // 'off' | 'manual' | 'wifi' | 'on'
-    uploadMode: 'wifi', // 'off' | 'wifi' | 'on'
+    uploadMode: 'wifi', // 'off' | 'manual' | 'wifi' | 'on'
     deviceName: '',
     deviceColor: '',
     secretKey: null, // Array<number>(32) persisted in IndexedDB

@@ -2173,6 +2173,31 @@ foliate-view {
     color: var(--text);
 }
 
+.upload-request-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    cursor: pointer;
+}
+
+.upload-request-item input[type="checkbox"] {
+    margin-top: 3px;
+    accent-color: var(--accent-page);
+    flex-shrink: 0;
+}
+
+.upload-request-sub {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--page-muted);
+    line-height: 1.4;
+}
+
 /* Reader Drawer Sync/Positions Panel */
 .positions-section {
     margin-bottom: 14px;
