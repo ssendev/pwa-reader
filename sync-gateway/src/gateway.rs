@@ -2331,17 +2331,12 @@ impl Gateway {
             let my_id = self.endpoint_id.clone();
             let mut saw_purged = false;
             for ch in touched_books {
-                let is_purged = store
-                    .get_record(&crate::model::key_book_delete(&ch))
-                    .and_then(|r| r.value.get("purged").and_then(|b| b.as_bool()))
-                    .unwrap_or(false);
-                if is_purged {
+                if store.book_is_purged(&ch) {
                     saw_purged = true;
-                    let lb = store.local_book(&ch);
-                    if lb.has_file {
-                        let _ = store.delete_book_file(&ch);
+                    if store.local_book(&ch).has_file {
                         deleted_any_file = true;
                     }
+                    let _ = store.delete_local_book(&ch);
                     continue;
                 }
                 if store.book_is_globally_deleted(&ch) {

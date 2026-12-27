@@ -764,10 +764,7 @@ impl Store {
             .filter(|ch| !live_books.contains(ch))
             .collect();
         for ch in &stale_books {
-            let _ = self.delete_book_file(ch);
-            let _ = self
-                .conn
-                .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+            let _ = self.delete_local_book(ch);
         }
         let _ = self.prune_stale_peer_meta();
         let _ = self.gc_unreferenced_blobs();
@@ -982,14 +979,11 @@ impl Store {
 
         let deleted_count = self.delete_records_batch(&to_delete)?;
 
-        if deleted_count > 0 || floor_changed || pruned_changed {
+        if deleted_count > 0 || !step1_written.is_empty() || floor_changed || pruned_changed {
             let live_books: HashSet<String> = self.all_book_hashes().into_iter().collect();
             for ch in self.all_local_book_hashes() {
                 if !live_books.contains(&ch) {
-                    let _ = self.delete_book_file(&ch);
-                    let _ = self
-                        .conn
-                        .execute("DELETE FROM local_books WHERE content_hash = ?1", params![ch]);
+                    let _ = self.delete_local_book(&ch);
                 }
             }
             self.persist_gc_state()?;
@@ -1247,11 +1241,23 @@ impl Store {
             .collect()
     }
 
+    pub fn book_is_purged(&self, content_hash: &str) -> bool {
+        self.get_record(&key_book_delete(content_hash))
+            .and_then(|r| r.value.get("purged").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+
     pub fn all_book_hashes(&self) -> Vec<String> {
         let mut set = HashSet::new();
         for key in self.load_keys_by_prefix("book:") {
-            if let Some(ParsedKey::Book { content_hash, .. }) = parse_sync_key(&key) {
-                set.insert(content_hash.to_string());
+            if let Some(ParsedKey::Book {
+                content_hash,
+                field: "meta",
+            }) = parse_sync_key(&key)
+            {
+                if !self.book_is_purged(content_hash) {
+                    set.insert(content_hash.to_string());
+                }
             }
         }
         let mut list: Vec<String> = set.into_iter().collect();
@@ -1569,6 +1575,15 @@ impl Store {
         if part_path.exists() {
             std::fs::remove_file(&part_path)?;
         }
+        Ok(())
+    }
+
+    pub fn delete_local_book(&self, content_hash: &str) -> Result<()> {
+        let _ = self.delete_book_file(content_hash);
+        self.conn.execute(
+            "DELETE FROM local_books WHERE content_hash = ?1",
+            params![content_hash],
+        )?;
         Ok(())
     }
 
@@ -1918,21 +1933,33 @@ mod tests {
             .unwrap();
         store
             .put_local_record(
-                key_book_meta("book2"),
+                key_book_meta("beef02"),
                 "gw",
                 json!({ "title": "Gone", "author": "", "fileName": "b.epub", "fileSize": 10, "mimeType": "", "addedAt": 100 }),
             )
             .unwrap();
+        // Give beef02 an on-disk file and local_books row to verify Step 1 deletes them immediately
+        std::fs::write(store.book_path("beef02").unwrap(), b"epubbytes").unwrap();
+        store
+            .save_local_book(
+                "beef02",
+                &LocalBookState {
+                    has_file: true,
+                    hidden_locally: true,
+                    dismissed_proposals: HashMap::new(),
+                },
+            )
+            .unwrap();
         let del_rec = store
             .put_local_record(
-                key_book_delete("book2"),
+                key_book_delete("beef02"),
                 "gw",
                 json!({ "proposedBy": "gw", "proposedAt": 200, "cancelledAt": 0 }),
             )
             .unwrap()
             .unwrap();
         let ack_a = SyncRecord {
-            key: key_book_delack("book2", "devA"),
+            key: key_book_delack("beef02", "devA"),
             hlc: Hlc {
                 wall: 201,
                 counter: 0,
@@ -1953,13 +1980,25 @@ mod tests {
             row.insert("devA".into(), ack_a.hlc.clone());
         }
 
-        // Round 1: bookmark is purged, book2 transitions to Step 1 (purged: true) & auxiliary keys drop
+        // Round 1: bookmark is purged, beef02 transitions to Step 1 (purged: true),
+        // auxiliary keys + local_books row + on-disk book file drop immediately while delete tombstone stays
         let (step1, deleted1) = store.run_compaction("gw").unwrap();
         assert_eq!(step1.len(), 1);
         assert!(deleted1 >= 2);
         assert!(store.get_record(&key_bookmark("book1", "cfi1")).is_none());
-        assert!(store.get_record(&key_book_meta("book2")).is_none());
-        assert!(store.get_record(&key_book_delete("book2")).is_some());
+        assert!(store.get_record(&key_book_meta("beef02")).is_none());
+        assert!(store.get_record(&key_book_delete("beef02")).is_some());
+        assert!(!store.book_path("beef02").unwrap().exists());
+        let lb_count_after_step1: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_books WHERE content_hash = 'beef02'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lb_count_after_step1, 0);
+        assert!(!store.all_book_hashes().contains(&"beef02".to_string()));
 
         // Anti-resurrection: re-inserting old bookmark <= compacted_floor must be ignored
         let floor = store.compacted_floor_for("gw");
@@ -1973,7 +2012,7 @@ mod tests {
             .unwrap();
         assert!(resurrected.is_empty());
 
-        // Round 2: devA observes step1's purged delete record -> Step 2 drops book2:delete too
+        // Round 2: devA observes step1's purged delete record -> Step 2 drops beef02:delete too
         store
             .gc_state_mut()
             .seen_matrix
@@ -1982,7 +2021,7 @@ mod tests {
             .insert("gw".into(), step1[0].hlc.clone());
         let (_step1b, deleted2) = store.run_compaction("gw").unwrap();
         assert_eq!(deleted2, 1);
-        assert!(store.get_record(&key_book_delete("book2")).is_none());
+        assert!(store.get_record(&key_book_delete("beef02")).is_none());
 
         // Merkle hash still matches full recomputation after compaction deletes
         let all_after = all_records_for_test(&store);
