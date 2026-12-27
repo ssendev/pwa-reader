@@ -35,7 +35,11 @@ import {
     getGcState,
     saveGcState,
     getSyncRecord,
-    getAllSyncRecords,
+    getSyncRecordsByKeys,
+    forEachSyncRecord,
+    getSyncRootHash,
+    getSyncRootAndBuckets,
+    getSyncBucketEntries,
     getSyncRecordsByPrefix,
     getSyncRecordsSinceSeq,
     getLatestSyncSeq,
@@ -59,7 +63,6 @@ import {
     hlcTickMonotonic,
     mergeSyncRecord,
     computeLocalFilesHash,
-    computeSyncStateHashes,
     Keys,
     parseSyncKey,
     isDeviceActive,
@@ -85,7 +88,6 @@ import {
     isBookAuxiliaryKey,
     isBlockedByPurgedBook,
     findBooksReadyForPurgeStep1,
-    computeCompactionDeletes,
     normalizeThemeValue,
     normalizeFontValue,
     normalizeBookMetaValue,
@@ -696,14 +698,30 @@ export class SyncManager {
 
             const myFloor = computeCompactedFloor(this.gcState, this.endpointId)
 
-            // Collect purged book deletes across existing store + incoming batch
+            // Point-read only incoming keys + relevant book:<ch>:delete and dev:<id>:member keys (O(batchSize))
+            const keysToFetch = new Set(batchMap.keys())
+            const touchedBookHashes = new Set()
+            const touchedDeviceIds = new Set()
+            for (const key of batchMap.keys()) {
+                const ch = bookContentHashFromKey(key)
+                if (ch) {
+                    touchedBookHashes.add(ch)
+                    keysToFetch.add(Keys.bookDelete(ch))
+                }
+                const p = parseSyncKey(key)
+                if (p?.kind === 'device') {
+                    touchedDeviceIds.add(p.deviceId)
+                    keysToFetch.add(Keys.devMember(p.deviceId))
+                }
+            }
+            const existingMap = await getSyncRecordsByKeys([...keysToFetch])
+
+            // Collect purged book deletes across touched books + incoming batch
             const purgedDeletes = new Map()
-            const existingAll = await getAllSyncRecords()
-            const existingMap = new Map(existingAll.map(r => [r.key, r]))
-            for (const r of existingAll) {
-                const p = parseSyncKey(r.key)
-                if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
-                    purgedDeletes.set(p.contentHash, r)
+            for (const ch of touchedBookHashes) {
+                const delRec = existingMap.get(Keys.bookDelete(ch))
+                if (delRec?.value?.purged) {
+                    purgedDeletes.set(ch, delRec)
                 }
             }
             for (const rec of batchMap.values()) {
@@ -748,10 +766,10 @@ export class SyncManager {
 
             if (toWrite.length > 0) {
                 const prevActiveDevices = new Set()
-                for (const r of existingAll) {
-                    const p = parseSyncKey(r.key)
-                    if (p?.kind === 'device' && p.field === 'member' && r.value?.active) {
-                        prevActiveDevices.add(p.deviceId)
+                for (const devId of touchedDeviceIds) {
+                    const memRec = existingMap.get(Keys.devMember(devId))
+                    if (memRec?.value?.active) {
+                        prevActiveDevices.add(devId)
                     }
                 }
                 const { written } = await putSyncRecordsBatch(toWrite)
@@ -922,8 +940,12 @@ export class SyncManager {
         for (const contentHash of touchedBooks) {
             const delRec = await getSyncRecord(Keys.bookDelete(contentHash))
             if (delRec?.value?.purged) {
-                const allRecs = await getAllSyncRecords()
-                const auxKeys = allRecs
+                const [bookRecs, posRecs, bmRecs] = await Promise.all([
+                    getSyncRecordsByPrefix(`book:${contentHash}:`),
+                    getSyncRecordsByPrefix(`pos:${contentHash}:`),
+                    getSyncRecordsByPrefix(`bm:${contentHash}:`),
+                ])
+                const auxKeys = [...bookRecs, ...posRecs, ...bmRecs]
                     .filter(r => isBookAuxiliaryKey(r.key, contentHash) && hlcCompare(r.hlc, delRec.hlc) <= 0)
                     .map(r => r.key)
                 if (auxKeys.length > 0) {
@@ -1095,33 +1117,18 @@ export class SyncManager {
     }
 
     async _ensureGcStateInitializedLocked() {
-        const allRecords = await getAllSyncRecords()
         const activeIds = []
-        for (const r of allRecords) {
+        let gcChanged = false
+        let lastLocal = this.settings?.lastLocalHlc || null
+        let lastLocalChanged = false
+
+        // Stream via cursor with O(1) RAM
+        await forEachSyncRecord(r => {
             const p = parseSyncKey(r.key)
             if (p?.kind === 'device' && p.field === 'member' && r.value?.active) {
                 activeIds.push(p.deviceId)
             }
-        }
-
-        let gcChanged = false
-        if (!this.gcState.groupId && activeIds.length > 1) {
-            const derived = await deriveInitialGroupId(activeIds)
-            if (derived) {
-                this.gcState = normalizeGcState({
-                    ...this.gcState,
-                    groupId: derived,
-                    gen: 1,
-                    genId: '',
-                })
-                gcChanged = true
-            }
-        }
-
-        let lastLocal = this.settings?.lastLocalHlc || null
-        let lastLocalChanged = false
-        for (const r of allRecords) {
-            if (!r?.hlc?.node || hlcIsZero(r.hlc)) continue
+            if (!r?.hlc?.node || hlcIsZero(r.hlc)) return
             if (r.hlc.node === this.endpointId) {
                 const nextLast = hlcMax(lastLocal, r.hlc)
                 if (!lastLocal || hlcCompare(nextLast, lastLocal) > 0) {
@@ -1135,6 +1142,19 @@ export class SyncManager {
                     this.gcState = res.state
                     gcChanged = true
                 }
+            }
+        })
+
+        if (!this.gcState.groupId && activeIds.length > 1) {
+            const derived = await deriveInitialGroupId(activeIds)
+            if (derived) {
+                this.gcState = normalizeGcState({
+                    ...this.gcState,
+                    groupId: derived,
+                    gen: 1,
+                    genId: '',
+                })
+                gcChanged = true
             }
         }
 
@@ -1199,10 +1219,13 @@ export class SyncManager {
      */
     async _runCompactionLocked() {
         if (!this.endpointId || !this.gcState.groupId) return { step1Written: [], deletedCount: 0 }
-        let allRecords = await getAllSyncRecords()
+        const [devRecords, bookRecords] = await Promise.all([
+            getSyncRecordsByPrefix('dev:'),
+            getSyncRecordsByPrefix('book:'),
+        ])
         const activeIds = []
         const retiredIds = []
-        for (const r of allRecords) {
+        for (const r of devRecords) {
             const p = parseSyncKey(r.key)
             if (p?.kind === 'device' && p.field === 'member') {
                 if (r.value?.active) activeIds.push(p.deviceId)
@@ -1218,15 +1241,20 @@ export class SyncManager {
         this.gcState = nextGc
 
         // Step 1: mark eligible deleted books as `{ purged: true }`
-        const readyBooks = findBooksReadyForPurgeStep1(allRecords, activeIds, stable)
+        const readyBooks = findBooksReadyForPurgeStep1(bookRecords, activeIds, stable)
         const step1ToWrite = []
         let lastLocal = this.settings?.lastLocalHlc || null
         let lastLocalChanged = false
         const now = Date.now()
         for (const { contentHash, deleteRecord } of readyBooks) {
             let maxBookHlc = deleteRecord.hlc
-            for (const r of allRecords) {
-                if (bookContentHashFromKey(r.key) === contentHash && hlcCompare(r.hlc, maxBookHlc) > 0) {
+            const [bRecs, pRecs, bmRecs] = await Promise.all([
+                getSyncRecordsByPrefix(`book:${contentHash}:`),
+                getSyncRecordsByPrefix(`pos:${contentHash}:`),
+                getSyncRecordsByPrefix(`bm:${contentHash}:`),
+            ])
+            for (const r of [...bRecs, ...pRecs, ...bmRecs]) {
+                if (hlcCompare(r.hlc, maxBookHlc) > 0) {
                     maxBookHlc = r.hlc
                 }
             }
@@ -1243,6 +1271,13 @@ export class SyncManager {
         }
 
         let step1Written = []
+        const purgedBooks = new Map()
+        for (const r of bookRecords) {
+            const p = parseSyncKey(r.key)
+            if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
+                purgedBooks.set(p.contentHash, r)
+            }
+        }
         if (step1ToWrite.length > 0) {
             const res = await putSyncRecordsBatch(step1ToWrite)
             step1Written = res.written
@@ -1250,11 +1285,30 @@ export class SyncManager {
                 this.settings = { ...this.settings, lastLocalHlc: lastLocal }
                 await saveSyncSettings(this.settings)
             }
-            allRecords = await getAllSyncRecords()
+            for (const r of step1Written) {
+                const p = parseSyncKey(r.key)
+                if (p?.kind === 'book' && p.field === 'delete' && r.value?.purged) {
+                    purgedBooks.set(p.contentHash, r)
+                }
+            }
         }
 
-        // Step 2: delete purged auxiliary keys & stable single-key tombstones
-        const toDelete = computeCompactionDeletes(allRecords, this.gcState.gcFloor)
+        // Step 2: stream records via cursor to collect purged auxiliary keys & stable single-key tombstones
+        const toDelete = []
+        const gcFloor = this.gcState.gcFloor
+        await forEachSyncRecord(r => {
+            const ch = bookContentHashFromKey(r.key)
+            if (ch && purgedBooks.has(ch)) {
+                const delRec = purgedBooks.get(ch)
+                if (isBookAuxiliaryKey(r.key, ch) && hlcCompare(r.hlc, delRec.hlc) <= 0) {
+                    toDelete.push(r.key)
+                    return
+                }
+            }
+            if (isPurgeableTombstone(r) && isHlcAtOrBelowFloor(r.hlc, gcFloor)) {
+                toDelete.push(r.key)
+            }
+        })
         let deletedCount = 0
         if (toDelete.length > 0) {
             deletedCount = await deleteSyncRecordsBatch(toDelete)
@@ -1345,29 +1399,28 @@ export class SyncManager {
     }
 
     async getCompactionStatus() {
-        const [allRecords, allDevices] = await Promise.all([
-            getAllSyncRecords(),
-            getAllDeviceRecords(),
-        ])
         const activeDevices = []
         let tombstoneCount = 0
         let retiredDeviceCount = 0
-        for (const r of allRecords) {
-            const p = parseSyncKey(r.key)
-            if (p?.kind === 'device' && p.field === 'member') {
-                if (r.value?.active) activeDevices.push(p.deviceId)
-                else {
-                    retiredDeviceCount += 1
+        const [allDevices] = await Promise.all([
+            getAllDeviceRecords(),
+            forEachSyncRecord(r => {
+                const p = parseSyncKey(r.key)
+                if (p?.kind === 'device' && p.field === 'member') {
+                    if (r.value?.active) activeDevices.push(p.deviceId)
+                    else {
+                        retiredDeviceCount += 1
+                        tombstoneCount += 1
+                    }
+                } else if (isPurgeableTombstone(r)) {
                     tombstoneCount += 1
+                } else if (p?.kind === 'book' && p.field === 'delete') {
+                    const prop = Number(r.value?.proposedAt) || 0
+                    const canc = Number(r.value?.cancelledAt) || 0
+                    if (prop > 0 && prop > canc) tombstoneCount += 1
                 }
-            } else if (isPurgeableTombstone(r)) {
-                tombstoneCount += 1
-            } else if (p?.kind === 'book' && p.field === 'delete') {
-                const prop = Number(r.value?.proposedAt) || 0
-                const canc = Number(r.value?.cancelledAt) || 0
-                if (prop > 0 && prop > canc) tombstoneCount += 1
-            }
-        }
+            }),
+        ])
 
         // Identify active peers that are behind our seen vector (blocking automatic compaction)
         const devMap = new Map(allDevices.map(d => [d.deviceId, d]))
@@ -1417,20 +1470,24 @@ export class SyncManager {
             const newGen = (this.gcState.gen || 1) + 1
             const newGenId = `${this.endpointId || 'local'}:${Date.now()}`
 
-            const [allRecords, allBooks] = await Promise.all([
-                getAllSyncRecords(),
+            const [devRecords, bookRecords, allBooks] = await Promise.all([
+                getSyncRecordsByPrefix('dev:'),
+                getSyncRecordsByPrefix('book:'),
                 getAllBookRecords(),
             ])
             const bookByHash = new Map(allBooks.map(b => [b.contentHash, b]))
 
             const retiredDevices = new Set()
             const purgeBooks = new Set()
-            for (const r of allRecords) {
+            for (const r of devRecords) {
                 const p = parseSyncKey(r.key)
-                if (!p) continue
-                if (p.kind === 'device' && p.field === 'member' && !r.value?.active) {
+                if (p?.kind === 'device' && p.field === 'member' && !r.value?.active) {
                     retiredDevices.add(p.deviceId)
-                } else if (p.kind === 'book' && p.field === 'delete') {
+                }
+            }
+            for (const r of bookRecords) {
+                const p = parseSyncKey(r.key)
+                if (p?.kind === 'book' && p.field === 'delete') {
                     const prop = Number(r.value?.proposedAt) || 0
                     const canc = Number(r.value?.cancelledAt) || 0
                     const localBook = bookByHash.get(p.contentHash)
@@ -1441,23 +1498,22 @@ export class SyncManager {
             }
 
             const toDelete = []
-            for (const r of allRecords) {
+            await forEachSyncRecord(r => {
                 const p = parseSyncKey(r.key)
-                if (!p) continue
+                if (!p) return
                 if (isPurgeableTombstone(r)) {
                     toDelete.push(r.key)
-                    continue
+                    return
                 }
                 const ch = bookContentHashFromKey(r.key)
                 if (ch && purgeBooks.has(ch)) {
                     toDelete.push(r.key)
-                    continue
+                    return
                 }
                 if ((p.kind === 'device' || p.kind === 'settings') && retiredDevices.has(p.deviceId)) {
                     toDelete.push(r.key)
-                    continue
                 }
-            }
+            })
 
             if (toDelete.length > 0) {
                 await deleteSyncRecordsBatch(toDelete)
@@ -2296,10 +2352,7 @@ export class SyncManager {
 
         await this._withSyncLock(async () => {
             const oldEndpointId = this.endpointId || this.settings?.endpointId || ''
-            const [books, syncRecs] = await Promise.all([
-                getAllBookRecords(),
-                getAllSyncRecords(),
-            ])
+            const books = await getAllBookRecords()
 
             const keptBookHashes = new Set()
             for (const b of books) {
@@ -2319,9 +2372,9 @@ export class SyncManager {
             // Retain only this device's own local books, positions (rekeyed to 'local'),
             // bookmarks, active themes, and active fonts; strip all group/peer sync metadata.
             const keptRecords = []
-            for (const r of syncRecs) {
+            await forEachSyncRecord(r => {
                 const p = parseSyncKey(r.key)
-                if (!p) continue
+                if (!p) return
                 if (p.kind === 'book' && p.field !== 'delete' && keptBookHashes.has(p.contentHash)) {
                     keptRecords.push({ key: r.key, hlc: r.hlc, value: r.value })
                 } else if (p.kind === 'bookmark' && !r.value?.deleted && keptBookHashes.has(p.contentHash)) {
@@ -2336,7 +2389,7 @@ export class SyncManager {
                 } else if ((p.kind === 'theme' || p.kind === 'font') && !r.value?.deleted) {
                     keptRecords.push({ key: r.key, hlc: r.hlc, value: r.value })
                 }
-            }
+            })
             await replaceSyncRecordsBatch(keptRecords)
             await clearAllPeerMeta()
 
@@ -2513,16 +2566,6 @@ export class SyncManager {
         return books.filter(b => b.contentHash && b.hasFile && !b.hiddenLocally).map(b => b.contentHash)
     }
 
-    async _loadSyncSnapshot() {
-        const [records, seq] = await Promise.all([
-            getAllSyncRecords(),
-            getLatestSyncSeq(),
-        ])
-        const hashes = await computeSyncStateHashes(records)
-        const byKey = new Map(records.map(r => [r.key, r]))
-        return { records, byKey, seq, ...hashes }
-    }
-
     async _handleGetLocalFiles(responder) {
         const localFileHashes = await this._localFileHashes()
         const files = await computeLocalFilesHash(localFileHashes)
@@ -2637,9 +2680,10 @@ export class SyncManager {
             }
         })
 
-        const [localFileHashes, snap, localGcHash] = await Promise.all([
+        const [localFileHashes, rootHash, seq, localGcHash] = await Promise.all([
             this._localFileHashes(),
-            this._loadSyncSnapshot(),
+            getSyncRootHash(),
+            getLatestSyncSeq(),
             computeGcStateHash(this.gcState),
         ])
         const files = await computeLocalFilesHash(localFileHashes)
@@ -2648,7 +2692,7 @@ export class SyncManager {
         const relay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
 
         let deltaRecords = null
-        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < snap.seq) {
+        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < seq) {
             const { records, overflow } = await getSyncRecordsSinceSeq(msg.since, RECORD_BATCH_SIZE)
             if (!overflow && records.length > 0) {
                 deltaRecords = records.map(stripSeq)
@@ -2660,9 +2704,9 @@ export class SyncManager {
             v: PROTOCOL_VERSION,
             ok: true,
             ...(relay ? { relay } : {}),
-            root: snap.rootHash,
+            root: rootHash,
             files,
-            seq: snap.seq,
+            seq,
             gc: { id: localGcHash, ...gcData },
             ...(deltaRecords ? { deltaRecords } : {}),
         }), null)
@@ -2705,8 +2749,9 @@ export class SyncManager {
             }
         })
 
-        const [snap, localGcHash] = await Promise.all([
-            this._loadSyncSnapshot(),
+        const [rootHash, seq, localGcHash] = await Promise.all([
+            getSyncRootHash(),
+            getLatestSyncSeq(),
             computeGcStateHash(this.gcState),
         ])
 
@@ -2718,7 +2763,7 @@ export class SyncManager {
         )
 
         let deltaRecords = null
-        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < snap.seq) {
+        if (sameGen && typeof msg.since === 'number' && Number.isFinite(msg.since) && msg.since >= 0 && msg.since < seq) {
             const { records, overflow } = await getSyncRecordsSinceSeq(msg.since, RECORD_BATCH_SIZE)
             if (!overflow && records.length > 0) {
                 deltaRecords = records.map(stripSeq)
@@ -2729,8 +2774,8 @@ export class SyncManager {
             type: 'GET_GC_STATE_ACK',
             v: PROTOCOL_VERSION,
             ok: true,
-            root: snap.rootHash,
-            seq: snap.seq,
+            root: rootHash,
+            seq,
             gc: { id: localGcHash },
             gcState: encodeGcState(this.gcState),
             ...(deltaRecords ? { deltaRecords } : {}),
@@ -2753,12 +2798,12 @@ export class SyncManager {
 
     async _handleSyncBuckets(msg, responder) {
         const peerBuckets = Array.isArray(msg.bucketHashes) ? msg.bucketHashes : []
-        const snap = await this._loadSyncSnapshot()
+        const { bucketHashes } = await getSyncRootAndBuckets()
         const diffBuckets = {}
-        for (let i = 0; i < snap.bucketHashes.length; i++) {
+        for (let i = 0; i < bucketHashes.length; i++) {
             const peerH = typeof peerBuckets[i] === 'string' ? peerBuckets[i] : ''
-            if (snap.bucketHashes[i] !== peerH) {
-                diffBuckets[i] = snap.buckets[i]
+            if (bucketHashes[i] !== peerH) {
+                diffBuckets[i] = await getSyncBucketEntries(i)
             }
         }
         await responder.reply(JSON.stringify({
@@ -3279,12 +3324,14 @@ export class SyncManager {
             const relayHint = this._relayHintForPeer(peer)
             const localGcAtStart = this.gcState
             const localGcData = encodeGcData(localGcAtStart)
-            const [localFileHashes, initialSnap, localGcHash] = await Promise.all([
+            const [localFileHashes, initialRootHash, initialSeq, localGcHash] = await Promise.all([
                 this._localFileHashes(),
-                this._loadSyncSnapshot(),
+                getSyncRootHash(),
+                getLatestSyncSeq(),
                 computeGcStateHash(localGcAtStart),
             ])
-            let snap = initialSnap
+            let rootHash = initialRootHash
+            let seq = initialSeq
             const files = await computeLocalFilesHash(localFileHashes)
             const since = this.peerLastRemoteSeq.has(peerId)
                 ? this.peerLastRemoteSeq.get(peerId)
@@ -3299,7 +3346,7 @@ export class SyncManager {
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
                     ...(relay ? { relay } : {}),
-                    root: snap.rootHash,
+                    root: rootHash,
                     files,
                     gc: { id: localGcHash, ...localGcData },
                     ...(since !== null ? { since } : {}),
@@ -3400,7 +3447,7 @@ export class SyncManager {
                     compactedAny = comp.deletedCount > 0
                 })
                 if (compactedAny || step1Push.length > 0) {
-                    snap = await this._loadSyncSnapshot()
+                    ;[rootHash, seq] = await Promise.all([getSyncRootHash(), getLatestSyncSeq()])
                 }
             }
 
@@ -3410,14 +3457,14 @@ export class SyncManager {
             }
             if (Array.isArray(remoteDeltaRecords) && remoteDeltaRecords.length > 0) {
                 await this._applyIncomingRecords(peerId, remoteDeltaRecords)
-                snap = await this._loadSyncSnapshot()
+                ;[rootHash, seq] = await Promise.all([getSyncRootHash(), getLatestSyncSeq()])
             }
             if (typeof helloAck.files === 'string') {
                 await this._syncPeerLocalFiles(peerId, relayHint, helloAck.files)
             }
 
             // Fast path: identical rootHash -> FULL CONVERGENCE in 1 RTT!
-            if (remoteRootHash && remoteRootHash === snap.rootHash) {
+            if (remoteRootHash && remoteRootHash === rootHash) {
                 if (remoteGc && remoteGc.groupId && this.gcState.groupId === remoteGc.groupId) {
                     await this._withSyncLock(async () => {
                         const adv = advanceSelfSeenFromPeer(this.gcState, this.endpointId, peerId, remoteGc)
@@ -3425,8 +3472,8 @@ export class SyncManager {
                             this.gcState = adv.state
                             await saveGcState(encodeGcState(this.gcState))
                         }
-                        if (this.settings && snap.seq > (this.settings.lastSyncedSeq || 0)) {
-                            this.settings = { ...this.settings, lastSyncedSeq: snap.seq }
+                        if (this.settings && seq > (this.settings.lastSyncedSeq || 0)) {
+                            this.settings = { ...this.settings, lastSyncedSeq: seq }
                             await saveSyncSettings(this.settings)
                         }
                         const comp = await this._runCompactionLocked()
@@ -3448,13 +3495,14 @@ export class SyncManager {
             }
 
             // 2. 64-Bucket Merkle diff (SYNC_BUCKETS)
+            const { bucketHashes } = await getSyncRootAndBuckets()
             const bucketsResp = await this.node.send_rpc(
                 peerId,
                 relayHint,
                 JSON.stringify({
                     type: 'SYNC_BUCKETS',
                     v: PROTOCOL_VERSION,
-                    bucketHashes: snap.bucketHashes,
+                    bucketHashes,
                 }),
                 null,
             )
@@ -3464,13 +3512,14 @@ export class SyncManager {
             const peerCompactedFloor = remoteGc ? computeCompactedFloor(remoteGc, peerId) : {}
             const diffBuckets = bucketsAck.diffBuckets || {}
             const wantKeys = []
+            const ourDiffCandidates = [] // [key, peerHasKey]
             const pushRecords = []
             const localCompactedDeletes = []
 
             for (const [idxStr, peerKeyMap] of Object.entries(diffBuckets)) {
                 const idx = Number(idxStr)
-                if (!Number.isInteger(idx) || idx < 0 || idx >= snap.buckets.length) continue
-                const ourKeyMap = snap.buckets[idx] || {}
+                if (!Number.isInteger(idx) || idx < 0 || idx >= bucketHashes.length) continue
+                const ourKeyMap = await getSyncBucketEntries(idx)
                 const peerMap = peerKeyMap && typeof peerKeyMap === 'object' ? peerKeyMap : {}
                 const allKeys = new Set([...Object.keys(ourKeyMap), ...Object.keys(peerMap)])
                 for (const k of allKeys) {
@@ -3478,15 +3527,19 @@ export class SyncManager {
                     const peerH = peerMap[k]
                     if (ourH === peerH) continue
                     if (peerH) wantKeys.push(k)
-                    if (ourH) {
-                        const rec = snap.byKey.get(k)
-                        if (rec) {
-                            if (!peerH && isHlcAtOrBelowFloor(rec.hlc, peerCompactedFloor)) {
-                                localCompactedDeletes.push(k)
-                            } else {
-                                pushRecords.push(stripSeq(rec))
-                            }
-                        }
+                    if (ourH) ourDiffCandidates.push([k, Boolean(peerH)])
+                }
+            }
+
+            if (ourDiffCandidates.length > 0) {
+                const ourRecMap = await getSyncRecordsByKeys(ourDiffCandidates.map(([k]) => k))
+                for (const [k, peerHasKey] of ourDiffCandidates) {
+                    const rec = ourRecMap.get(k)
+                    if (!rec) continue
+                    if (!peerHasKey && isHlcAtOrBelowFloor(rec.hlc, peerCompactedFloor)) {
+                        localCompactedDeletes.push(k)
+                    } else {
+                        pushRecords.push(stripSeq(rec))
                     }
                 }
             }
@@ -3663,12 +3716,9 @@ export class SyncManager {
             if (!remoteDeleted.has(ch)) remoteBooks.set(ch, meta)
         }
 
-        const [localBooksAll, localSyncRecords] = await Promise.all([
-            getAllBookRecords(),
-            getAllSyncRecords(),
-        ])
-        const localSyncMap = new Map(localSyncRecords.map(r => [r.key, r]))
+        const localBooksAll = await getAllBookRecords()
         const localLiveBooks = localBooksAll.filter(b => b?.contentHash && !b.hiddenLocally && !isBookGloballyDeleted(b))
+        const localMetaMap = await getSyncRecordsByKeys(localLiveBooks.map(b => Keys.bookMeta(b.contentHash)))
         const localHashSet = new Set(localLiveBooks.map(b => b.contentHash))
 
         const remoteOnlyBooks = []
@@ -3686,7 +3736,7 @@ export class SyncManager {
         const localOnlyBooks = []
         for (const b of localLiveBooks) {
             if (remoteBooks.has(b.contentHash)) continue
-            const metaRec = localSyncMap.get(Keys.bookMeta(b.contentHash))
+            const metaRec = localMetaMap.get(Keys.bookMeta(b.contentHash))
             const wasPreviouslySynced = Boolean(
                 isStaleRejoin && (
                     (b.syncedGroupId === remoteGc.groupId && (b.syncedGen || 0) <= remoteGc.gen)
@@ -3765,23 +3815,22 @@ export class SyncManager {
                 return h
             }
 
-            // 1. Capture genuine offline edits before replacing syncRecords
-            const prevSyncRecords = await getAllSyncRecords()
+            // 1. Capture genuine offline edits before replacing syncRecords (streamed via cursor)
             const peerCompactedFloor = computeCompactedFloor(remoteGc, peerId)
             const stashedRecords = []
-            for (const r of prevSyncRecords) {
+            await forEachSyncRecord(r => {
                 if (isStaleRejoin) {
-                    if (isHlcAtOrBelowFloor(r.hlc, peerCompactedFloor)) continue
+                    if (isHlcAtOrBelowFloor(r.hlc, peerCompactedFloor)) return
                     if (lastSyncedSeq > 0) {
-                        if ((r.seq || 0) <= lastSyncedSeq) continue
+                        if ((r.seq || 0) <= lastSyncedSeq) return
                     } else {
                         // After removeSelf(), only keep records authored by this device's new/local identity
                         const node = r.hlc?.node || ''
-                        if (node !== myId && node !== 'local') continue
+                        if (node !== myId && node !== 'local') return
                     }
                 }
                 const p = parseSyncKey(r.key)
-                if (!p) continue
+                if (!p) return
                 if (p.kind === 'position' || p.kind === 'bookmark') {
                     if (survivingBookHashes.has(p.contentHash)) stashedRecords.push(r)
                 } else if (p.kind === 'book' && p.field === 'completed') {
@@ -3791,7 +3840,7 @@ export class SyncManager {
                 } else if (p.kind === 'settings' && p.deviceId === myId) {
                     stashedRecords.push(r)
                 }
-            }
+            })
 
             // 2. Delete unchecked local-only books locally (never pushed -> zero resurrection)
             for (const item of localOnlyBooks) {
@@ -4235,9 +4284,9 @@ export class SyncManager {
 
     async broadcastAvailableFiles() {
         if (!this.node) return
-        const [localFileHashes, snap] = await Promise.all([
+        const [localFileHashes, rootHash] = await Promise.all([
             this._localFileHashes(),
-            this._loadSyncSnapshot(),
+            getSyncRootHash(),
         ])
         const files = await computeLocalFilesHash(localFileHashes)
         const relay = this._activeTransport === 'gateway' ? '' : (this.relayUrl || '')
@@ -4250,7 +4299,7 @@ export class SyncManager {
                     type: 'SYNC_HELLO',
                     v: PROTOCOL_VERSION,
                     ...(relay ? { relay } : {}),
-                    root: snap.rootHash,
+                    root: rootHash,
                     files,
                 }),
                 null,

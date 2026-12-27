@@ -214,6 +214,23 @@ export async function computeLocalFilesHash(hashes = []) {
 }
 
 /**
+ * Compute a single Merkle bucket hash from `[key, recHash]` pairs.
+ * Pairs are sorted by Unicode code point (`cmpStr`) to match Rust UTF-8 order.
+ */
+export async function computeBucketHash(entries = []) {
+    if (!entries || entries.length === 0) return ''
+    const sorted = [...entries].sort((a, b) => cmpStr(a[0], b[0]))
+    return shortHash(sorted.map(([k, h]) => `${k}=${h}`).join('\n'))
+}
+
+/**
+ * Compute the Merkle root hash from the 64 bucket hashes.
+ */
+export async function computeRootHash(bucketHashes) {
+    return shortHash((bucketHashes || []).join('|'))
+}
+
+/**
  * Compute deterministic 64-bucket Merkle state hashes from all SyncRecords.
  * Identical in JS and Rust.
  */
@@ -242,14 +259,10 @@ export async function computeSyncStateHashes(records = []) {
         const map = {}
         for (const [k, h] of list) map[k] = h
         buckets[i] = map
-        if (list.length === 0) {
-            bucketHashes[i] = ''
-        } else {
-            bucketHashes[i] = await shortHash(list.map(([k, h]) => `${k}=${h}`).join('\n'))
-        }
+        bucketHashes[i] = await computeBucketHash(list)
     }
 
-    const rootHash = await shortHash(bucketHashes.join('|'))
+    const rootHash = await computeRootHash(bucketHashes)
     return { rootHash, bucketHashes, keyHashes, buckets }
 }
 

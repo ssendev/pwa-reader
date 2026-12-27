@@ -12,6 +12,9 @@ import {
     hlcTickMonotonic,
     mergeSyncRecord,
     recordCanonicalStr,
+    hashSyncRecord,
+    computeBucketHash,
+    computeRootHash,
     computeSyncStateHashes,
     Keys,
     parseSyncKey,
@@ -41,7 +44,7 @@ import {
     packLegacyCssWithDataUrls,
     sha256Hex,
 } from '../js/sync-model.js'
-import { migrateLegacySnapshotToV6 } from '../js/migrations.js'
+import { migrateLegacySnapshotToV6, migrateSyncRecordsV6ToV7 } from '../js/migrations.js'
 
 test('PROTOCOL_VERSION is 18 and NUM_BUCKETS is 64', () => {
     assert.equal(PROTOCOL_VERSION, 18)
@@ -930,4 +933,65 @@ test('migrateLegacySnapshotToV6 consolidates v1..v5 legacy stores into zero-dupl
     // 5. peerMeta stores only { lastSeenAt } without duplicated deviceId
     assert.deepEqual(v6.peerMeta.get('devPeer'), { lastSeenAt: 9999 })
     assert.deepEqual(v6.peerMeta.get('devOldPeer'), { lastSeenAt: 4444 })
+})
+
+test('migrateSyncRecordsV6ToV7 and incremental bucket hashes match computeSyncStateHashes', async () => {
+    const v6Entries = [
+        [Keys.bookMeta('book1'), { seq: 1, hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { title: 'Dune', author: 'Frank Herbert' } }],
+        [Keys.position('book1', 'devA'), { seq: 2, hlc: { wall: 1100, counter: 0, node: 'devA' }, value: { cfi: 'epubcfi(/6/4!/4/2[😀])', fraction: 0.25 } }],
+        [Keys.bookmark('book1', 'epubcfi(/6/4!/4/2[，])'), { seq: 3, hlc: { wall: 1200, counter: 0, node: 'devA' }, value: { label: 'Quote', deleted: false } }],
+        [Keys.bookmark('book1', 'epubcfi(/6/4!/4/2[😀])'), { seq: 4, hlc: { wall: 1201, counter: 0, node: 'devA' }, value: { label: 'Emoji', deleted: false } }],
+        [Keys.theme('t1'), { seq: 5, hlc: { wall: 1300, counter: 0, node: 'devA' }, value: { name: 'Warm', bg: '#f4ecd8', fg: '#3b2f2f', deleted: false } }],
+    ]
+
+    const v7Map = await migrateSyncRecordsV6ToV7(v6Entries)
+    assert.equal(v7Map.size, v6Entries.length)
+
+    const hydrated = [...v7Map.entries()].map(([key, v]) => ({ key, hlc: v.hlc, value: v.value }))
+    const expected = await computeSyncStateHashes(hydrated)
+
+    // Verify each v7 row stores exact bucket & recHash and builds identical 64-bucket Merkle root
+    const bucketPairs = Array.from({ length: NUM_BUCKETS }, () => [])
+    for (const [key, v] of v7Map.entries()) {
+        assert.equal(v.bucket, bucketForKey(key))
+        assert.equal(v.recHash, expected.keyHashes.get(key))
+        assert.equal('key' in v, false)
+        bucketPairs[v.bucket].push([key, v.recHash])
+    }
+    const incBucketHashes = new Array(NUM_BUCKETS)
+    for (let b = 0; b < NUM_BUCKETS; b++) {
+        incBucketHashes[b] = await computeBucketHash(bucketPairs[b])
+    }
+    assert.deepEqual(incBucketHashes, expected.bucketHashes)
+    assert.equal(await computeRootHash(incBucketHashes), expected.rootHash)
+
+    // Simulate incremental update + delete refreshing ONLY dirty buckets
+    const updatedKey = Keys.position('book1', 'devA')
+    const updatedRec = { key: updatedKey, hlc: { wall: 2000, counter: 1, node: 'devB' }, value: { cfi: 'epubcfi(/6/8)', fraction: 0.75 } }
+    const deletedKey = Keys.theme('t1')
+
+    v7Map.set(updatedKey, {
+        seq: 6,
+        hlc: updatedRec.hlc,
+        value: updatedRec.value,
+        bucket: bucketForKey(updatedKey),
+        recHash: await hashSyncRecord(updatedRec),
+    })
+    v7Map.delete(deletedKey)
+
+    const dirty = new Set([bucketForKey(updatedKey), bucketForKey(deletedKey)])
+    for (const b of dirty) {
+        const pairs = []
+        for (const [k, v] of v7Map.entries()) {
+            if (v.bucket === b) pairs.push([k, v.recHash])
+        }
+        incBucketHashes[b] = await computeBucketHash(pairs)
+    }
+    const incRootAfter = await computeRootHash(incBucketHashes)
+
+    const expectedAfter = await computeSyncStateHashes(
+        [...v7Map.entries()].map(([key, v]) => ({ key, hlc: v.hlc, value: v.value })),
+    )
+    assert.deepEqual(incBucketHashes, expectedAfter.bucketHashes)
+    assert.equal(incRootAfter, expectedAfter.rootHash)
 })

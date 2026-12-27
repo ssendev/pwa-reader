@@ -9,6 +9,8 @@
 
 import {
     sha256Hex,
+    bucketForKey,
+    hashSyncRecord,
     hlcCompare,
     hlcMax,
     hlcTickMonotonic,
@@ -34,7 +36,7 @@ import {
 } from './sync-model.js'
 
 export const DB_NAME = 'foliate-pwa-db'
-export const CURRENT_DB_VERSION = 6
+export const CURRENT_DB_VERSION = 7
 
 /**
  * Create the pristine current-version IndexedDB schema (all stores use
@@ -43,6 +45,7 @@ export const CURRENT_DB_VERSION = 6
 export function createCurrentSchema(db) {
     const syncStore = db.createObjectStore('syncRecords')
     syncStore.createIndex('seq', 'seq', { unique: false })
+    syncStore.createIndex('bucket', 'bucket', { unique: false })
     db.createObjectStore('localBooks')
     db.createObjectStore('peerMeta')
     db.createObjectStore('bookFiles')
@@ -787,11 +790,33 @@ export async function migrateLegacySnapshotToV6(snapshot, { now = Date.now(), co
 }
 
 /**
+ * Pure async migration of v6 `syncRecords` entries (`[key, { seq, hlc, value }]`)
+ * to v7 (`[key, { seq, hlc, value, bucket, recHash }]`) for O(1) incremental
+ * 64-bucket Merkle hashing. Exported for unit testing.
+ */
+export async function migrateSyncRecordsV6ToV7(entries) {
+    const out = new Map()
+    for (const [key, stored] of entries || []) {
+        if (!key || !stored || typeof stored !== 'object') continue
+        const bucket = bucketForKey(key)
+        const recHash = await hashSyncRecord({ key, hlc: stored.hlc, value: stored.value })
+        out.set(key, {
+            seq: Number(stored.seq) || 0,
+            hlc: stored.hlc,
+            value: stored.value,
+            bucket,
+            recHash,
+        })
+    }
+    return out
+}
+
+/**
  * Ordered registry of schema migrations.
- * To add a future migration (e.g. v6 -> v7):
- *   1. Bump `CURRENT_DB_VERSION` to 7.
+ * To add a future migration (e.g. v7 -> v8):
+ *   1. Bump `CURRENT_DB_VERSION` to 8.
  *   2. Update `createCurrentSchema(db)` for fresh installs.
- *   3. Append `{ toVersion: 7, prepare?(oldDb), apply(db, tx, prepared) }` here.
+ *   3. Append `{ toVersion: 8, prepare?(oldDb), apply(db, tx, prepared) }` here.
  */
 const MIGRATIONS = [
     {
@@ -833,6 +858,23 @@ const MIGRATIONS = [
                 for (const [k, v] of map) {
                     store.put(v, k)
                 }
+            }
+        },
+    },
+    {
+        toVersion: 7,
+        async prepare(oldDb) {
+            const entries = await readAllStoreEntries(oldDb, 'syncRecords')
+            return migrateSyncRecordsV6ToV7(entries)
+        },
+        apply(db, tx, prepared) {
+            const store = tx.objectStore('syncRecords')
+            if (!store.indexNames.contains('bucket')) {
+                store.createIndex('bucket', 'bucket', { unique: false })
+            }
+            if (!prepared) return
+            for (const [k, v] of prepared) {
+                store.put(v, k)
             }
         },
     },
