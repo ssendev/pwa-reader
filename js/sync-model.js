@@ -1235,10 +1235,7 @@ const LOCAL_ONLY_SETTINGS_KEYS = new Set([
     'customThemes',
     'customFonts',
     'customDraft',
-    'customFontDataUrl',
-    'customFontCSS',
     'askPersistentStorage',
-    '_fontsMigrated',
 ])
 
 export function extractSyncableReaderSettings(settings) {
@@ -1294,7 +1291,6 @@ export function buildLocalNavigationUpdate(book, allPositionsForBook, {
     const contentHash = book.contentHash || book.id
 
     const position = {
-        key: `${contentHash}:${deviceId}`,
         contentHash,
         deviceId,
         cfi,

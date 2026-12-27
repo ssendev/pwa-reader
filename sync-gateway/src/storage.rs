@@ -8,19 +8,19 @@ use rand::RngCore;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use crate::migrations::{CURRENT_SCHEMA_VERSION, run_migrations};
 use crate::model::{
     GcState, Hlc, HlcMap, ParsedKey, SyncRecord, SyncStateHashes, advance_gc_floor,
     book_content_hash_from_key, compute_compacted_floor, compute_compaction_deletes,
     compute_sync_state_hashes, decode_gc_state_value, derive_initial_group_id, encode_gc_state,
     find_books_ready_for_purge_step1, hlc_is_zero, hlc_max, hlc_tick_monotonic,
     is_blocked_by_purged_book, is_hlc_at_or_below_floor, is_purgeable_tombstone,
-    key_book_completed, key_book_cover, key_book_delack, key_book_delete, key_book_meta,
-    key_bookmark, key_dev_member, key_dev_profile, key_dev_relay, key_font, key_group_config,
-    key_position, key_settings, key_theme, merge_sync_record, normalize_gc_state, now_ms,
-    parse_sync_key, prune_retired_seen_rows, record_self_local_write,
+    key_book_cover, key_book_delack, key_book_delete, key_book_meta, key_dev_member,
+    key_dev_profile, key_dev_relay, key_group_config, merge_sync_record, normalize_gc_state,
+    now_ms, parse_sync_key, prune_retired_seen_rows, record_self_local_write,
 };
 
-pub const STATE_SCHEMA_VERSION: u32 = 3;
+pub const STATE_SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalBookState {
@@ -51,70 +51,6 @@ pub struct Store {
     cover_mimes: HashMap<String, String>,
 }
 
-fn init_sqlite_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sync_records (
-            key TEXT PRIMARY KEY,
-            seq INTEGER NOT NULL,
-            hlc TEXT NOT NULL,
-            value TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_sync_records_seq ON sync_records(seq);
-        CREATE TABLE IF NOT EXISTS local_books (
-            content_hash TEXT PRIMARY KEY,
-            has_file INTEGER NOT NULL DEFAULT 0,
-            hidden_locally INTEGER NOT NULL DEFAULT 0,
-            dismissed_proposals TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE TABLE IF NOT EXISTS peer_meta (
-            peer_id TEXT PRIMARY KEY,
-            last_seen_at INTEGER NOT NULL DEFAULT 0,
-            relay_hint TEXT NOT NULL DEFAULT '',
-            available_files TEXT NOT NULL DEFAULT '[]',
-            local_files_hash TEXT NOT NULL DEFAULT '',
-            last_remote_seq INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS cover_blobs (
-            cover_hash TEXT PRIMARY KEY,
-            mime_type TEXT NOT NULL
-        );
-        ",
-    )?;
-    Ok(())
-}
-
-fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![name],
-        |_| Ok(()),
-    )
-    .is_ok()
-}
-
-fn load_legacy_json_table(conn: &Connection, table: &str) -> Result<Vec<(String, Value)>> {
-    if !table_exists(conn, table) {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(&format!("SELECT id, data FROM {table}"))?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (k, raw) = row?;
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            out.push((k, v));
-        }
-    }
-    Ok(out)
-}
-
 impl Store {
     pub fn resolve_data_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
         if let Some(dir) = override_dir {
@@ -140,12 +76,10 @@ impl Store {
         let db_path = data_dir.join("state.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open SQLite DB {}", db_path.display()))?;
-        init_sqlite_schema(&conn)?;
+        run_migrations(&conn, &data_dir)?;
 
-        let mut schema_ver: u32 = 0;
         let mut device_name = String::new();
         let mut next_seq: u64 = 0;
-        let mut legacy_group_config: Option<Value> = None;
         let mut gc_state = GcState::default();
         let mut last_local_hlc = Hlc::default();
 
@@ -155,10 +89,8 @@ impl Store {
             for row in rows {
                 let (k, v) = row?;
                 match k.as_str() {
-                    "schema_version" => schema_ver = v.parse().unwrap_or(0),
                     "device_name" => device_name = v,
                     "next_seq" => next_seq = v.parse().unwrap_or(0),
-                    "group_config" => legacy_group_config = serde_json::from_str(&v).ok(),
                     "gc_state" => {
                         if let Ok(val) = serde_json::from_str::<Value>(&v) {
                             if let Some(parsed) = decode_gc_state_value(&val) {
@@ -206,12 +138,7 @@ impl Store {
             cover_mimes: HashMap::new(),
         };
 
-        store.load_v3_tables()?;
-
-        // Automatic migration from v2 SQLite tables -> v3 unified sync_records
-        if schema_ver > 0 && schema_ver < STATE_SCHEMA_VERSION && store.records.is_empty() {
-            store.migrate_from_v2_sqlite(legacy_group_config.as_ref())?;
-        }
+        store.load_tables()?;
 
         // Reconcile local_books.has_file with actual files on disk
         let book_hashes: Vec<String> = store.all_book_hashes();
@@ -228,7 +155,7 @@ impl Store {
         Ok(store)
     }
 
-    fn load_v3_tables(&mut self) -> Result<()> {
+    fn load_tables(&mut self) -> Result<()> {
         {
             let mut stmt = self
                 .conn
@@ -326,313 +253,6 @@ impl Store {
             }
         }
 
-        Ok(())
-    }
-
-    fn migrate_from_v2_sqlite(&mut self, legacy_group_config: Option<&Value>) -> Result<()> {
-        let now = now_ms();
-        let mut recs = Vec::new();
-
-        for (_, v) in load_legacy_json_table(&self.conn, "devices")? {
-            let Some(dev_id) = v.get("deviceId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let added_at = v.get("addedAt").and_then(|n| n.as_u64()).unwrap_or(0);
-            let removed_at = v.get("removedAt").and_then(|n| n.as_u64()).unwrap_or(0);
-            let active = added_at > removed_at;
-            recs.push(SyncRecord {
-                key: key_dev_member(dev_id),
-                hlc: Hlc {
-                    wall: added_at.max(removed_at).max(1),
-                    counter: 0,
-                    node: dev_id.to_string(),
-                },
-                value: json!({ "active": active }),
-            });
-            let profile_hlc: Hlc = v
-                .get("profileHlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or(Hlc {
-                    wall: added_at.max(1),
-                    counter: 0,
-                    node: dev_id.to_string(),
-                });
-            recs.push(SyncRecord {
-                key: key_dev_profile(dev_id),
-                hlc: profile_hlc,
-                value: json!({
-                    "name": v.get("name").and_then(|s| s.as_str()).unwrap_or("Paired Device"),
-                    "color": v.get("color").and_then(|s| s.as_str()).unwrap_or(""),
-                    "isGateway": v.get("isGateway").and_then(|b| b.as_bool()).unwrap_or(false),
-                }),
-            });
-            let relay = v.get("relayUrl").and_then(|s| s.as_str()).unwrap_or("");
-            if !relay.is_empty() {
-                let relay_ts = v
-                    .get("relayUpdatedAt")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(added_at.max(1));
-                recs.push(SyncRecord {
-                    key: key_dev_relay(dev_id),
-                    hlc: Hlc {
-                        wall: relay_ts,
-                        counter: 0,
-                        node: dev_id.to_string(),
-                    },
-                    value: json!({ "relayUrl": relay }),
-                });
-            }
-            let last_seen = v.get("lastSeenAt").and_then(|n| n.as_u64()).unwrap_or(0);
-            let pm = self.peer_meta.entry(dev_id.to_string()).or_default();
-            pm.last_seen_at = last_seen;
-            pm.relay_hint = relay.to_string();
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "books")? {
-            let Some(ch) = v.get("contentHash").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let added_at = v.get("addedAt").and_then(|n| n.as_u64()).unwrap_or(now);
-            let meta_hlc: Hlc = v
-                .get("metaHlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or(Hlc { wall: added_at, counter: 0, node: "migrated".into() });
-            recs.push(SyncRecord {
-                key: key_book_meta(ch),
-                hlc: meta_hlc,
-                value: json!({
-                    "title": v.get("title").and_then(|s| s.as_str()).unwrap_or("Untitled"),
-                    "author": v.get("author").and_then(|s| s.as_str()).unwrap_or(""),
-                    "fileName": v.get("fileName").and_then(|s| s.as_str()).unwrap_or("book.epub"),
-                    "fileSize": v.get("fileSize").and_then(|n| n.as_u64()).unwrap_or(0),
-                    "mimeType": v.get("mimeType").and_then(|s| s.as_str()).unwrap_or(""),
-                    "addedAt": added_at,
-                }),
-            });
-            let completed = v.get("completed").and_then(|b| b.as_bool()).unwrap_or(false);
-            let comp_hlc: Hlc = v
-                .get("completedHlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            if completed || comp_hlc.wall > 0 || !comp_hlc.node.is_empty() {
-                recs.push(SyncRecord {
-                    key: key_book_completed(ch),
-                    hlc: comp_hlc,
-                    value: json!({ "completed": completed }),
-                });
-            }
-            let cover_hash = v
-                .get("coverHash")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty());
-            let cover_hlc: Hlc = v
-                .get("coverHlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            if cover_hash.is_some() || cover_hlc.wall > 0 || !cover_hlc.node.is_empty() {
-                recs.push(SyncRecord {
-                    key: key_book_cover(ch),
-                    hlc: cover_hlc,
-                    value: json!({ "coverHash": cover_hash }),
-                });
-            }
-            // Migrate legacy covers/<contentHash> -> content-addressed covers/<coverHash>
-            if let Some(cov_h) = cover_hash {
-                let old_path = self.data_dir.join("covers").join(ch);
-                let new_path = self.data_dir.join("covers").join(cov_h);
-                if old_path.is_file() && !new_path.is_file() {
-                    let _ = std::fs::copy(&old_path, &new_path);
-                    let mime = v
-                        .get("coverMimeType")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("image/webp");
-                    let _ = self.record_cover_mime(cov_h, mime);
-                }
-            }
-            if let Some(ds) = v.get("deleteState").filter(|d| d.is_object()) {
-                let proposed_by = ds.get("proposedBy").and_then(|s| s.as_str()).unwrap_or("");
-                let proposed_at = ds.get("proposedAt").and_then(|n| n.as_u64()).unwrap_or(0);
-                let cancelled_at = ds.get("cancelledAt").and_then(|n| n.as_u64()).unwrap_or(0);
-                if proposed_at > 0 || cancelled_at > 0 {
-                    recs.push(SyncRecord {
-                        key: key_book_delete(ch),
-                        hlc: Hlc {
-                            wall: proposed_at.max(cancelled_at).max(1),
-                            counter: 0,
-                            node: proposed_by.to_string(),
-                        },
-                        value: json!({
-                            "proposedBy": proposed_by,
-                            "proposedAt": proposed_at,
-                            "cancelledAt": cancelled_at,
-                        }),
-                    });
-                    if proposed_at > 0 {
-                        let pkey = format!("{proposed_by}:{proposed_at}");
-                        if let Some(acks) = ds.get("ackedBy").and_then(|a| a.as_array()) {
-                            for ack_v in acks {
-                                if let Some(dev) = ack_v.as_str().filter(|s| !s.is_empty()) {
-                                    recs.push(SyncRecord {
-                                        key: key_book_delack(ch, dev),
-                                        hlc: Hlc {
-                                            wall: proposed_at,
-                                            counter: 0,
-                                            node: dev.to_string(),
-                                        },
-                                        value: json!({ "proposalKey": pkey, "acked": true }),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let dismissed: HashMap<String, u64> = v
-                .get("dismissedDeleteProposals")
-                .and_then(|d| serde_json::from_value(d.clone()).ok())
-                .unwrap_or_default();
-            self.local_books.insert(
-                ch.to_string(),
-                LocalBookState {
-                    has_file: v.get("hasFile").and_then(|b| b.as_bool()).unwrap_or(false),
-                    hidden_locally: v.get("hiddenLocally").and_then(|b| b.as_bool()).unwrap_or(false),
-                    dismissed_proposals: dismissed,
-                },
-            );
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "positions")? {
-            let Some(ch) = v.get("contentHash").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(dev) = v.get("deviceId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let cfi = v.get("cfi").and_then(|s| s.as_str()).unwrap_or("");
-            if cfi.is_empty() {
-                continue;
-            }
-            let hlc: Hlc = v
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            let frac = (v.get("fraction").and_then(|f| f.as_f64()).unwrap_or(0.0) * 1e6).round() / 1e6;
-            let mut val = json!({
-                "cfi": cfi,
-                "fraction": frac,
-                "chapter": v.get("chapter").and_then(|s| s.as_str()).unwrap_or(""),
-                "locationLabel": v.get("locationLabel").and_then(|s| s.as_str()).unwrap_or(""),
-                "readAt": v.get("readAt").and_then(|n| n.as_u64()).unwrap_or(0),
-            });
-            if let Some(top) = v.get("topLineCfi").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
-                val["topLineCfi"] = json!(top);
-            }
-            recs.push(SyncRecord {
-                key: key_position(ch, dev),
-                hlc,
-                value: val,
-            });
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "bookmarks")? {
-            let Some(ch) = v.get("contentHash").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(cfi) = v.get("cfi").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let hlc: Hlc = v
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            let frac = (v.get("fraction").and_then(|f| f.as_f64()).unwrap_or(0.0) * 1e6).round() / 1e6;
-            recs.push(SyncRecord {
-                key: key_bookmark(ch, cfi),
-                hlc,
-                value: json!({
-                    "label": v.get("label").and_then(|s| s.as_str()).unwrap_or(""),
-                    "chapter": v.get("chapter").and_then(|s| s.as_str()).unwrap_or(""),
-                    "fraction": frac,
-                    "createdAt": v.get("createdAt").and_then(|n| n.as_u64()).unwrap_or(0),
-                    "deleted": v.get("deleted").and_then(|b| b.as_bool()).unwrap_or(false),
-                }),
-            });
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "themes")? {
-            let Some(id) = v.get("id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let hlc: Hlc = v
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            let mut obj = v.as_object().cloned().unwrap_or_default();
-            obj.remove("id");
-            obj.remove("hlc");
-            recs.push(SyncRecord {
-                key: key_theme(id),
-                hlc,
-                value: Value::Object(obj),
-            });
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "fonts")? {
-            let Some(id) = v.get("id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let hlc: Hlc = v
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            recs.push(SyncRecord {
-                key: key_font(id),
-                hlc,
-                value: json!({
-                    "name": v.get("name").and_then(|s| s.as_str()).unwrap_or("Custom Font"),
-                    "kind": if v.get("kind").and_then(|s| s.as_str()) == Some("css") { "css" } else { "file" },
-                    "blobHash": v.get("blobHash").and_then(|s| s.as_str()).unwrap_or(""),
-                    "blobSize": v.get("blobSize").and_then(|n| n.as_u64()).unwrap_or(0),
-                    "deleted": v.get("deleted").and_then(|b| b.as_bool()).unwrap_or(false),
-                }),
-            });
-        }
-
-        for (_, v) in load_legacy_json_table(&self.conn, "device_settings")? {
-            let Some(dev) = v.get("deviceId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let hlc: Hlc = v
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            recs.push(SyncRecord {
-                key: key_settings(dev),
-                hlc,
-                value: v.get("settings").cloned().unwrap_or_else(|| json!({})),
-            });
-        }
-
-        if let Some(gc) = legacy_group_config {
-            let hlc: Hlc = gc
-                .get("hlc")
-                .and_then(|h| serde_json::from_value(h.clone()).ok())
-                .unwrap_or_default();
-            recs.push(SyncRecord {
-                key: key_group_config(),
-                hlc,
-                value: json!({
-                    "stunServers": gc.get("stunServers").and_then(|s| s.as_str()).unwrap_or("").trim(),
-                    "gatewayUrl": gc.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("").trim(),
-                }),
-            });
-        }
-
-        self.merge_records_batch(&recs)?;
-        for pid in self.peer_meta.keys().cloned().collect::<Vec<_>>() {
-            self.persist_peer_meta(&pid)?;
-        }
         Ok(())
     }
 
@@ -1637,6 +1257,7 @@ fn validate_hash(hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::key_bookmark;
 
     fn temp_dir(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1766,6 +1387,24 @@ mod tests {
         assert!(store.book_is_globally_deleted("deadbeef"));
         assert!(store.book_has_delack("deadbeef", "devA", "devA:3000"));
         assert!(store.local_book("deadbeef").hidden_locally);
+
+        // Verify v4 migration dropped all legacy v2 tables and updated schema_version to 4
+        let schema_ver: String = store
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(schema_ver, STATE_SCHEMA_VERSION.to_string());
+        for legacy in ["devices", "books", "positions", "bookmarks", "themes", "fonts", "device_settings"] {
+            let exists = store
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![legacy],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            assert!(!exists, "legacy table {legacy} should have been dropped");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

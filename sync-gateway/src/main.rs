@@ -1,4 +1,5 @@
 mod gateway;
+mod migrations;
 mod model;
 mod storage;
 mod webrtc_transfer;

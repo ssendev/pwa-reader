@@ -39,7 +39,9 @@ import {
     packFontBundle,
     unpackFontBundle,
     packLegacyCssWithDataUrls,
+    sha256Hex,
 } from '../js/sync-model.js'
+import { migrateLegacySnapshotToV6 } from '../js/migrations.js'
 
 test('PROTOCOL_VERSION is 18 and NUM_BUCKETS is 64', () => {
     assert.equal(PROTOCOL_VERSION, 18)
@@ -729,4 +731,203 @@ test('binary font MIME detection, data URL decoding, and ERFB v1 bundle round-tr
     const directUnpacked = unpackFontBundle(direct)
     assert.equal(directUnpacked.css, '@font-face { src: url("__ERFB_0__"); }')
     assert.deepEqual(directUnpacked.assets[0].bytes, woff2A)
+})
+
+test('migrateLegacySnapshotToV6 consolidates v1..v5 legacy stores into zero-duplication out-of-line v6 stores', async () => {
+    const epubBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5, 6])
+    const expectedHash = await sha256Hex(epubBytes)
+    const epubBlob = new Blob([epubBytes], { type: 'application/epub+zip' })
+
+    const coverBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 10, 20, 30, 40])
+    const expectedCoverHash = await sha256Hex(coverBytes)
+    const coverDataUrl = `data:image/png;base64,${Buffer.from(coverBytes).toString('base64')}`
+
+    const fontBytes = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 9, 8, 7, 6, 5])
+    const expectedFontHash = await sha256Hex(fontBytes)
+    const fontDataUrl = `data:font/woff2;base64,${Buffer.from(fontBytes).toString('base64')}`
+    const legacyFontHash = await sha256Hex(fontDataUrl)
+
+    const googleCss = `@font-face { font-family: 'Literata'; src: url(${fontDataUrl}); }`
+    const legacyCssHash = await sha256Hex(googleCss)
+
+    const snapshot = {
+        settings: [
+            ['reader', {
+                key: 'reader',
+                value: {
+                    fontSize: 20,
+                    marginX: 8,
+                    marginY: 5,
+                    fontFamily: 'custom',
+                    customFontName: 'MyFont',
+                    customFontDataUrl: fontDataUrl,
+                    customThemes: [{ id: 't1', name: 'Warm', bg: '#f4ecd8', fg: '#3b2f2f' }],
+                    customFonts: [],
+                    _fontsMigrated: true,
+                },
+            }],
+            ['sync', {
+                key: 'sync',
+                value: {
+                    enabled: true,
+                    endpointId: 'devSelf',
+                    deviceName: 'My Reader',
+                },
+            }],
+            ['groupConfig', {
+                key: 'groupConfig',
+                value: {
+                    stunServers: 'stun:s.example:3478',
+                    gatewayUrl: 'wss://gw.example/ws',
+                    hlc: { wall: 5000, counter: 0, node: 'devSelf' },
+                },
+            }],
+        ],
+        books: [
+            ['legacy-book-id', {
+                id: 'legacy-book-id',
+                title: 'Legacy Book',
+                author: 'Ada',
+                fileName: 'legacy.epub',
+                fileBlob: epubBlob,
+                coverDataUrl,
+                addedAt: 1000,
+                lastOpenedAt: 2000,
+                deviceStates: {
+                    local: { cfi: 'epubcfi(/6/4)', fraction: 0.25, chapter: 'Ch 1', updatedAt: 1500 },
+                },
+                bookmarks: [
+                    { cfi: 'epubcfi(/6/4!/2)', label: 'Note', chapter: 'Ch 1', fraction: 0.25, createdAt: 1600 },
+                ],
+                bookmarkTombstones: {
+                    'epubcfi(/6/2!/1)': 1700,
+                },
+            }],
+            ['dup-book-id', {
+                id: 'dup-book-id',
+                contentHash: expectedHash,
+                title: 'Duplicate Stub',
+                hasFile: false,
+                hiddenLocally: true,
+                addedAt: 900,
+            }],
+        ],
+        bookFiles: [],
+        positions: [],
+        bookmarks: [],
+        devices: [
+            ['devPeer', {
+                deviceId: 'devPeer',
+                addedAt: 1000,
+                removedAt: 0,
+                name: 'Phone',
+                color: '#2e7d32',
+                lastSeenAt: 9999,
+            }],
+        ],
+        syncPeers: [
+            ['devOldPeer', {
+                endpointId: 'devOldPeer',
+                addedAt: 800,
+                removedAt: 0,
+                name: 'Tablet',
+                lastSeenAt: 4444,
+            }],
+        ],
+        themes: [],
+        fonts: [
+            ['f-file', { id: 'f-file', name: 'MyFont', kind: 'file', blobHash: legacyFontHash, blobSize: fontDataUrl.length, hlc: { wall: 1000, counter: 0, node: 'devSelf' }, deleted: false }],
+            ['f-css', { id: 'f-css', name: 'Literata', kind: 'css', blobHash: legacyCssHash, blobSize: googleCss.length, hlc: { wall: 1001, counter: 0, node: 'devSelf' }, deleted: false }],
+        ],
+        fontBlobs: [
+            [legacyFontHash, { blobHash: legacyFontHash, payload: fontDataUrl }],
+            [legacyCssHash, { blobHash: legacyCssHash, payload: googleCss }],
+            ['orphan-font-hash', { blobHash: 'orphan-font-hash', payload: 'orphan' }],
+        ],
+        coverBlobs: [
+            ['orphan-cover-hash', { coverHash: 'orphan-cover-hash', dataUrl: coverDataUrl, mimeType: 'image/png' }],
+        ],
+        deviceSettings: [],
+        syncRecords: [
+            [`pos:${expectedHash}:local`, {
+                key: `pos:${expectedHash}:local`,
+                seq: 1,
+                hlc: { wall: 1200, counter: 0, node: 'local' },
+                value: { cfi: 'epubcfi(/6/2)', fraction: 0.1, chapter: 'Intro', locationLabel: '', readAt: 1200 },
+            }],
+        ],
+    }
+
+    const v6 = await migrateLegacySnapshotToV6(snapshot, { now: 10000 })
+
+    // 1. Out-of-line settings: no { key, value } wrapper, no legacy fields
+    const reader = v6.settings.get('reader')
+    assert.equal(reader.marginLeft, 8)
+    assert.equal(reader.marginRight, 8)
+    assert.equal(reader.marginTop, 5)
+    assert.equal(reader.marginBottom, 5)
+    assert.equal(reader.customFontId, 'f-file')
+    assert.equal('marginX' in reader, false)
+    assert.equal('marginY' in reader, false)
+    assert.equal('customThemes' in reader, false)
+    assert.equal('customFonts' in reader, false)
+    assert.equal('customFontDataUrl' in reader, false)
+    assert.equal('customFontCSS' in reader, false)
+    assert.equal('_fontsMigrated' in reader, false)
+
+    const sync = v6.settings.get('sync')
+    assert.equal(sync.syncMode, 'on')
+    assert.equal('enabled' in sync, false)
+    assert.equal(v6.settings.has('groupConfig'), false)
+
+    // 2. Book deduplicated and keyed strictly by SHA-256 contentHash
+    assert.equal(v6.localBooks.size, 1)
+    assert.equal(v6.localBooks.has(expectedHash), true)
+    const lb = v6.localBooks.get(expectedHash)
+    assert.equal(lb.hasFile, true)
+    assert.equal('id' in lb, false)
+    assert.equal('contentHash' in lb, false)
+    assert.equal('coverDataUrl' in lb, false)
+    assert.equal('fileBlob' in lb, false)
+
+    // 3. Raw Blobs in bookFiles, coverBlobs, fontBlobs (zero wrapper objects, orphans GC'd)
+    assert.ok(v6.bookFiles.get(expectedHash) instanceof Blob)
+    assert.equal(v6.coverBlobs.size, 1)
+    assert.ok(v6.coverBlobs.get(expectedCoverHash) instanceof Blob)
+    assert.equal(v6.coverBlobs.has('orphan-cover-hash'), false)
+
+    assert.equal(v6.fontBlobs.size, 2)
+    assert.ok(v6.fontBlobs.get(expectedFontHash) instanceof Blob)
+    assert.equal(v6.fontBlobs.has(legacyFontHash), false)
+    assert.equal(v6.fontBlobs.has(legacyCssHash), false)
+    assert.equal(v6.fontBlobs.has('orphan-font-hash'), false)
+
+    const cssFontRec = v6.syncRecords.get(Keys.font('f-css'))
+    assert.ok(cssFontRec)
+    const cssBlob = v6.fontBlobs.get(cssFontRec.value.blobHash)
+    assert.ok(cssBlob instanceof Blob)
+    const cssBundleBytes = new Uint8Array(await cssBlob.arrayBuffer())
+    assert.equal(isFontBundleBytes(cssBundleBytes), true)
+    const unpacked = unpackFontBundle(cssBundleBytes)
+    assert.equal(unpacked.assets.length, 1)
+    assert.deepEqual(unpacked.assets[0].bytes, fontBytes)
+
+    // 4. Unified syncRecords: zero `key` inside value, monotonic seq, rekeyed local position
+    for (const [k, rec] of v6.syncRecords) {
+        assert.equal('key' in rec, false, `syncRecord value for ${k} must not duplicate key`)
+        assert.equal(typeof rec.seq, 'number')
+    }
+    assert.equal(v6.syncRecords.has(Keys.position(expectedHash, 'local')), false)
+    assert.equal(v6.syncRecords.has(Keys.position(expectedHash, 'devSelf')), true)
+    assert.equal(v6.syncRecords.has(Keys.bookMeta(expectedHash)), true)
+    assert.equal(v6.syncRecords.has(Keys.bookmark(expectedHash, 'epubcfi(/6/4!/2)')), true)
+    assert.equal(v6.syncRecords.get(Keys.bookmark(expectedHash, 'epubcfi(/6/2!/1)')).value.deleted, true)
+    assert.equal(v6.syncRecords.has(Keys.theme('t1')), true)
+    assert.equal(v6.syncRecords.has(Keys.devMember('devPeer')), true)
+    assert.equal(v6.syncRecords.has(Keys.devMember('devOldPeer')), true)
+    assert.equal(v6.syncRecords.get(Keys.groupConfig()).value.gatewayUrl, 'wss://gw.example/ws')
+
+    // 5. peerMeta stores only { lastSeenAt } without duplicated deviceId
+    assert.deepEqual(v6.peerMeta.get('devPeer'), { lastSeenAt: 9999 })
+    assert.deepEqual(v6.peerMeta.get('devOldPeer'), { lastSeenAt: 4444 })
 })

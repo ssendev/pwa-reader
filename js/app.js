@@ -6,17 +6,13 @@ import {
     getAllBooks,
     getAllBookRecords,
     getBook,
-    getBookByContentHash,
-    saveBook,
-    updateBookProgress,
-    deleteBook,
+    updateLocalBook,
+    deleteBookCompletely,
     getBookFile,
     saveBookFile,
     getPositionsForBook,
-    savePosition,
     getBookmarksForBook,
     getBookmark,
-    saveBookmark,
     getAllDeviceRecords,
     getDeviceRecord,
     getSettings,
@@ -1785,11 +1781,7 @@ class FoliatePWA {
             const book = this.contextBook
             this.closeContextMenu()
             if (!book) return
-            await updateBookProgress(book.id, {
-                completed: !book.completed,
-                completedHlc: hlcTick(book.completedHlc, this.sync?.deviceId || 'local', Date.now()),
-            })
-            this.sync?.notifyBookMetaChanged(book.id)
+            await this.sync.setBookCompleted(book.contentHash, !book.completed)
             await this.renderLibrary()
         })
         $('#ctx-download-btn').addEventListener('click', () => {
@@ -2050,17 +2042,11 @@ class FoliatePWA {
     }
 
     async resolveActiveCustomFont() {
-        if (!this.settings || this.settings.fontFamily !== 'custom') {
+        if (!this.settings || this.settings.fontFamily !== 'custom' || !this.settings.customFontId) {
             this._clearActiveFontCache()
             return
         }
-        const savedFonts = this.settings.customFonts || []
-        let entry = this.settings.customFontId
-            ? savedFonts.find(f => f.id === this.settings.customFontId)
-            : null
-        if (!entry && (this.settings.customFontDataUrl || this.settings.customFontCSS) && this.settings.customFontName) {
-            entry = savedFonts.find(f => f.name === this.settings.customFontName) || null
-        }
+        const entry = (this.settings.customFonts || []).find(f => f.id === this.settings.customFontId)
         if (!entry?.blobHash) {
             this._clearActiveFontCache()
             return
@@ -2070,44 +2056,34 @@ class FoliatePWA {
         }
 
         this._clearActiveFontCache()
-        const rec = await getFontBlob(entry.blobHash)
-        if (!rec) return
+        const blob = await getFontBlob(entry.blobHash)
+        if (!blob) return
 
         const objectUrls = []
         let readerFontFace = ''
         let swFontFace = ''
 
         if (entry.kind === 'file') {
-            if (rec.blob) {
-                const objUrl = URL.createObjectURL(rec.blob)
-                objectUrls.push(objUrl)
-                readerFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${objUrl}"); }`
-                swFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("./fonts/${encodeURIComponent(entry.blobHash)}"); }`
-            } else if (rec.legacyPayload) {
-                readerFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${rec.legacyPayload}"); }`
-                swFontFace = readerFontFace
-            }
+            const objUrl = URL.createObjectURL(blob)
+            objectUrls.push(objUrl)
+            readerFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("${objUrl}"); }`
+            swFontFace = `@font-face { font-family: "ReaderCustomFont"; src: url("./fonts/${encodeURIComponent(entry.blobHash)}"); }`
         } else if (entry.kind === 'css') {
-            if (rec.blob) {
-                const bytes = new Uint8Array(await rec.blob.arrayBuffer())
-                const bundle = unpackFontBundle(bytes)
-                if (bundle) {
-                    let readerCss = bundle.css
-                    let swCss = bundle.css
-                    for (let i = 0; i < bundle.assets.length; i++) {
-                        const a = bundle.assets[i]
-                        const objUrl = URL.createObjectURL(new Blob([a.bytes], { type: a.mimeType }))
-                        objectUrls.push(objUrl)
-                        const placeholder = `__ERFB_${i}__`
-                        readerCss = readerCss.split(placeholder).join(objUrl)
-                        swCss = swCss.split(placeholder).join(`./fonts/${encodeURIComponent(entry.blobHash)}/${i}`)
-                    }
-                    readerFontFace = readerCss
-                    swFontFace = swCss
+            const bytes = new Uint8Array(await blob.arrayBuffer())
+            const bundle = unpackFontBundle(bytes)
+            if (bundle) {
+                let readerCss = bundle.css
+                let swCss = bundle.css
+                for (let i = 0; i < bundle.assets.length; i++) {
+                    const a = bundle.assets[i]
+                    const objUrl = URL.createObjectURL(new Blob([a.bytes], { type: a.mimeType }))
+                    objectUrls.push(objUrl)
+                    const placeholder = `__ERFB_${i}__`
+                    readerCss = readerCss.split(placeholder).join(objUrl)
+                    swCss = swCss.split(placeholder).join(`./fonts/${encodeURIComponent(entry.blobHash)}/${i}`)
                 }
-            } else if (rec.legacyPayload) {
-                readerFontFace = rec.legacyPayload
-                swFontFace = rec.legacyPayload
+                readerFontFace = readerCss
+                swFontFace = swCss
             }
         }
 
@@ -2343,10 +2319,7 @@ class FoliatePWA {
             const opt = document.createElement('option')
             opt.value = `saved:${f.id}`
             opt.textContent = `${f.name} (${f.kind === 'css' ? 'Google' : 'File'})`
-            if (this.settings.fontFamily === 'custom' && (
-                (this.settings.customFontId && f.id === this.settings.customFontId)
-                || (!this.settings.customFontId && (this.settings.customFontDataUrl || this.settings.customFontCSS) && f.name === this.settings.customFontName)
-            )) {
+            if (this.settings.fontFamily === 'custom' && this.settings.customFontId && f.id === this.settings.customFontId) {
                 activeSavedId = f.id
             }
             fontSelect.append(opt)
@@ -2527,13 +2500,11 @@ class FoliatePWA {
     }
 
     getMargins() {
-        const legacyX = this.settings.marginX ?? DEFAULT_SETTINGS.marginLeft
-        const legacyY = this.settings.marginY > 25 ? DEFAULT_SETTINGS.marginTop : (this.settings.marginY ?? DEFAULT_SETTINGS.marginTop)
         return {
-            top: this.settings.marginTop ?? legacyY,
-            bottom: this.settings.marginBottom ?? legacyY,
-            left: this.settings.marginLeft ?? legacyX,
-            right: this.settings.marginRight ?? legacyX,
+            top: this.settings.marginTop ?? DEFAULT_SETTINGS.marginTop,
+            bottom: this.settings.marginBottom ?? DEFAULT_SETTINGS.marginBottom,
+            left: this.settings.marginLeft ?? DEFAULT_SETTINGS.marginLeft,
+            right: this.settings.marginRight ?? DEFAULT_SETTINGS.marginRight,
         }
     }
 
@@ -2612,22 +2583,18 @@ class FoliatePWA {
                 this.availableCoverHashes.add(meta.coverHash)
                 await this.ensureCoverObjectUrl(meta.coverHash)
             }
-            const existing = await getBookByContentHash(meta.contentHash)
+            const id = meta.contentHash
+            const existing = await getBook(id)
             const now = Date.now()
-            let id
+            await saveBookFile(id, file)
 
             if (existing) {
-                id = existing.id
-                await saveBookFile(id, file)
-                const undeletePatch = isBookGloballyDeleted(existing)
-                    ? {
-                        deleteState: normalizeDeleteState({
-                            ...existing.deleteState,
-                            cancelledAt: Math.max(now, (existing.deleteState?.proposedAt || 0) + 1),
-                        }),
-                        fullAckDeliveredTo: [],
-                    }
-                    : {}
+                const cancelDeleteState = isBookGloballyDeleted(existing)
+                    ? normalizeDeleteState({
+                        ...existing.deleteState,
+                        cancelledAt: Math.max(now, (existing.deleteState?.proposedAt || 0) + 1),
+                    })
+                    : null
                 const nextTitle = existing.title || title
                 const nextAuthor = existing.author || author
                 const nextFileName = file.name || existing.fileName
@@ -2636,58 +2603,51 @@ class FoliatePWA {
                     || nextFileName !== existing.fileName
                 const deviceId = this.sync?.deviceId || 'local'
                 const nextCoverHash = existing.coverHash || meta.coverHash
-                const nextCoverHlc = existing.coverHash
-                    ? existing.coverHlc
-                    : (meta.coverHash ? hlcTick(existing.coverHlc, deviceId, now) : existing.coverHlc)
-                await updateBookProgress(id, {
-                    title: nextTitle,
-                    author: nextAuthor,
-                    ...(metaChanged ? { metaHlc: hlcTick(existing.metaHlc, deviceId, now) } : {}),
+                await this.sync.saveImportedBook({
+                    contentHash: id,
+                    meta: {
+                        title: nextTitle,
+                        author: nextAuthor,
+                        fileName: nextFileName,
+                        fileSize: meta.fileSize,
+                        mimeType: meta.mimeType,
+                        addedAt: existing.addedAt || now,
+                    },
+                    metaHlc: metaChanged ? hlcTick(existing.metaHlc, deviceId, now) : existing.metaHlc,
                     coverHash: nextCoverHash,
-                    coverHlc: nextCoverHlc,
-                    importVersion: IMPORT_VERSION,
-                    fileName: nextFileName,
-                    fileSize: meta.fileSize,
-                    mimeType: meta.mimeType,
-                    hasFile: true,
-                    hiddenLocally: false,
-                    lastOpenedAt: now,
-                    ...undeletePatch,
+                    coverHlc: existing.coverHash
+                        ? existing.coverHlc
+                        : (meta.coverHash ? hlcTick(existing.coverHlc, deviceId, now) : undefined),
+                    cancelDeleteState,
+                    localPatch: {
+                        importVersion: IMPORT_VERSION,
+                        hasFile: true,
+                        hiddenLocally: false,
+                        lastOpenedAt: now,
+                    },
                 })
-                this.sync.notifyBookMetaChanged(id)
                 this.sync.broadcastAvailableFiles().catch(() => {})
             } else {
-                id = meta.contentHash
-                await saveBookFile(id, file)
-                await saveBook({
-                    id,
-                    contentHash: meta.contentHash,
-                    title,
-                    author,
-                    coverHash: meta.coverHash,
-                    coverHlc: meta.coverHlc,
-                    importVersion: IMPORT_VERSION,
-                    fileName: file.name,
-                    fileSize: meta.fileSize,
-                    mimeType: meta.mimeType,
-                    hasFile: true,
-                    hiddenLocally: false,
-                    addedAt: now,
-                    lastOpenedAt: now,
+                await this.sync.saveImportedBook({
+                    contentHash: id,
+                    meta: {
+                        title,
+                        author,
+                        fileName: file.name,
+                        fileSize: meta.fileSize,
+                        mimeType: meta.mimeType,
+                        addedAt: now,
+                    },
                     metaHlc: meta.metaHlc,
-                    completed: false,
-                    completedHlc: meta.completedHlc,
-                    deleteState: null,
-                    progressFraction: 0,
-                    lastCfi: null,
-                    lastChapter: '',
-                    locationLabel: '',
-                    activeHlc: null,
-                    activeSource: null,
-                    positionHistory: [],
-                    dismissedDeleteProposals: {},
+                    coverHash: meta.coverHash,
+                    coverHlc: meta.coverHash ? meta.coverHlc : undefined,
+                    localPatch: {
+                        importVersion: IMPORT_VERSION,
+                        hasFile: true,
+                        hiddenLocally: false,
+                        lastOpenedAt: now,
+                    },
                 })
-                this.sync.notifyBookMetaChanged(id)
                 this.sync.broadcastAvailableFiles().catch(() => {})
             }
 
@@ -2718,9 +2678,9 @@ class FoliatePWA {
             for (const b of books) {
                 if (!b?.coverHash || !this.availableCoverHashes.has(b.coverHash)) continue
                 if (this.coverObjectUrlMap.has(b.coverHash)) continue
-                const rec = await getCoverBlob(b.coverHash)
-                if (rec?.blob) {
-                    this.coverObjectUrlMap.set(b.coverHash, URL.createObjectURL(rec.blob))
+                const blob = await getCoverBlob(b.coverHash)
+                if (blob) {
+                    this.coverObjectUrlMap.set(b.coverHash, URL.createObjectURL(blob))
                 }
             }
         }
@@ -2733,25 +2693,22 @@ class FoliatePWA {
         }
         if (navigator.serviceWorker?.controller) return
         if (this.coverObjectUrlMap.has(coverHash)) return
-        const rec = await getCoverBlob(coverHash)
-        if (rec?.blob) {
+        const blob = await getCoverBlob(coverHash)
+        if (blob) {
             this.availableCoverHashes.add(coverHash)
-            this.coverObjectUrlMap.set(coverHash, URL.createObjectURL(rec.blob))
+            this.coverObjectUrlMap.set(coverHash, URL.createObjectURL(blob))
         }
     }
 
     getBookCoverSrc(book) {
-        if (book?.coverHash) {
-            if (this.coverHashesLoaded && !this.availableCoverHashes.has(book.coverHash)) {
-                return null
-            }
-            if (navigator.serviceWorker?.controller) {
-                return `./covers/${encodeURIComponent(book.coverHash)}`
-            }
-            return this.coverObjectUrlMap.get(book.coverHash) || null
+        if (!book?.coverHash) return null
+        if (this.coverHashesLoaded && !this.availableCoverHashes.has(book.coverHash)) {
+            return null
         }
-        if (book?.coverDataUrl?.startsWith('data:image/')) return book.coverDataUrl
-        return null
+        if (navigator.serviceWorker?.controller) {
+            return `./covers/${encodeURIComponent(book.coverHash)}`
+        }
+        return this.coverObjectUrlMap.get(book.coverHash) || null
     }
 
     createBookCard(book) {
@@ -3153,7 +3110,7 @@ class FoliatePWA {
         if (updateHash && this.getBookIdFromHash() !== id) {
             location.hash = `#/book/${encodeURIComponent(id)}`
         }
-        await updateBookProgress(id, { lastOpenedAt: Date.now() })
+        await updateLocalBook(id, { lastOpenedAt: Date.now() })
 
         $('#library-view').classList.remove('active')
         $('#reader-view').classList.add('active')
@@ -3204,7 +3161,7 @@ class FoliatePWA {
             const dev = srcDev?.name || record.activeSource.deviceName || 'another device'
             const when = record.activeSource.remoteUpdatedAt ? formatRelativeTime(record.activeSource.remoteUpdatedAt) : ''
             const msg = when ? `Synced from ${dev} · ${when}` : `Synced from ${dev}`
-            await updateBookProgress(id, { syncNoticeShownAt: Date.now() })
+            await updateLocalBook(id, { syncNoticeShownAt: Date.now() })
             if (prevSnap?.cfi) {
                 this.showToast(msg, {
                     actionLabel: 'Undo',
@@ -3232,7 +3189,7 @@ class FoliatePWA {
         if (!coverSrc && (record.importVersion || 0) < IMPORT_VERSION) {
             extractCoverBlob(book).then(async blob => {
                 if (!blob || blob.size === 0) {
-                    await updateBookProgress(id, { importVersion: IMPORT_VERSION })
+                    await updateLocalBook(id, { importVersion: IMPORT_VERSION })
                     return
                 }
                 const compressed = await compressCoverForSync(blob)
@@ -3241,16 +3198,11 @@ class FoliatePWA {
                     await saveCoverBlob(coverHash, compressed.blob, compressed.mimeType)
                     this.availableCoverHashes.add(coverHash)
                     await this.ensureCoverObjectUrl(coverHash)
+                    await this.sync.setBookCover(id, coverHash)
                 }
-                const coverHlc = hlcTick(record.coverHlc, this.sync?.deviceId || 'local', Date.now())
-                const updated = await updateBookProgress(id, {
-                    coverHash,
-                    coverHlc,
-                    importVersion: IMPORT_VERSION,
-                })
-                if (coverHash) this.sync?.notifyBookMetaChanged(id)
+                const updated = await updateLocalBook(id, { importVersion: IMPORT_VERSION })
                 if (this.currentBookId === id) {
-                    const nextSrc = this.getBookCoverSrc(updated || { ...record, coverHash, coverHlc })
+                    const nextSrc = this.getBookCoverSrc(updated || { ...record, coverHash })
                     if (nextSrc) drawerCover.src = nextSrc
                 }
             }).catch(() => {})
@@ -3476,10 +3428,11 @@ class FoliatePWA {
                         atEnd,
                         now,
                     })
-                    await savePosition(position)
-                    const updated = await updateBookProgress(bookId, bookPatch)
-                    this.sync?.notifyPositionChanged(contentHash)
-                    if (bookPatch.completed) this.sync?.notifyBookMetaChanged(bookId)
+                    await this.sync.saveLocalPosition(position)
+                    if (bookPatch.completed) {
+                        await this.sync.setBookCompleted(contentHash, true)
+                    }
+                    const updated = await updateLocalBook(bookId, bookPatch)
                     if (updated && this.lastDrawerTab === 'positions') {
                         this.renderPositions(updated)
                     }
@@ -3641,7 +3594,7 @@ class FoliatePWA {
         if (idx >= 0) {
             if (!await this.showConfirm('Remove this bookmark?', { danger: true, okLabel: 'Remove' })) return
             const removed = this.currentBookmarks.splice(idx, 1)[0]
-            await saveBookmark({
+            await this.sync.saveLocalBookmark({
                 contentHash,
                 cfi: bmCfi,
                 label: removed?.label || '',
@@ -3664,10 +3617,9 @@ class FoliatePWA {
                 deleted: false,
             }
             this.currentBookmarks.unshift(bm)
-            await saveBookmark(bm)
+            await this.sync.saveLocalBookmark(bm)
             this.showToast('Bookmarked')
         }
-        this.sync?.notifyBookmarkChanged(contentHash, bmCfi)
         this.updateBookmarkButton()
         this.renderBookmarks()
     }
@@ -3704,7 +3656,7 @@ class FoliatePWA {
                 const contentHash = book?.contentHash || this.currentBookId
                 const prev = await getBookmark(contentHash, bm.cfi)
                 this.currentBookmarks = this.currentBookmarks.filter(b => b.cfi !== bm.cfi)
-                await saveBookmark({
+                await this.sync.saveLocalBookmark({
                     contentHash,
                     cfi: bm.cfi,
                     label: bm.label || '',
@@ -3714,7 +3666,6 @@ class FoliatePWA {
                     hlc: hlcTick(prev?.hlc, this.sync?.deviceId || 'local', now),
                     deleted: true,
                 })
-                this.sync?.notifyBookmarkChanged(contentHash, bm.cfi)
                 this.updateBookmarkButton()
                 this.renderBookmarks()
             })
@@ -4918,7 +4869,7 @@ class FoliatePWA {
             }
             const updated = await getBook(bookId)
             if (updated) {
-                await updateBookProgress(bookId, { syncNoticeShownAt: Date.now() })
+                await updateLocalBook(bookId, { syncNoticeShownAt: Date.now() })
                 this.renderPositions(updated)
                 this.refreshDevicePositionHighlights(updated)
             }
@@ -4986,15 +4937,14 @@ class FoliatePWA {
                 bookPatch.positionHistory = pushPositionHistory(hist, currentSnap, maxHist)
             }
         }
-        await savePosition(position)
-        const updated = await updateBookProgress(bookId, bookPatch)
+        await this.sync.saveLocalPosition(position, { immediate: true })
+        const updated = await updateLocalBook(bookId, bookPatch)
         if (updated) {
             this.lastRestoredPosition = {
                 bookId,
                 cfi: snapshot.cfi,
                 topLineCfi: snapshot.topLineCfi || null,
             }
-            this.sync?.notifyPositionChanged(contentHash, { immediate: true })
             let navFailed = false
             if (this.currentBookId === bookId && this.view) {
                 const targetCfi = snapshot.topLineCfi || snapshot.cfi
@@ -5231,7 +5181,7 @@ class FoliatePWA {
             clearBtn.textContent = 'Clear'
             clearBtn.addEventListener('click', async () => {
                 if (!await this.showConfirm('Clear all previous positions for this book?', { danger: true, okLabel: 'Clear' })) return
-                const updated = await updateBookProgress(book.id, { positionHistory: [] })
+                const updated = await updateLocalBook(book.id, { positionHistory: [] })
                 if (updated) this.renderPositions(updated)
             })
             headingRow.append(heading, clearBtn)
@@ -5275,7 +5225,7 @@ class FoliatePWA {
                 card.querySelector('.position-del-btn').addEventListener('click', async e => {
                     e.stopPropagation()
                     if (!await this.showConfirm('Delete this previous position?', { danger: true, okLabel: 'Delete' })) return
-                    const updated = await updateBookProgress(book.id, existing => {
+                    const updated = await updateLocalBook(book.id, existing => {
                         const nextHist = [...(existing.positionHistory || [])]
                         nextHist.splice(idx, 1)
                         return { positionHistory: nextHist }
@@ -5298,7 +5248,7 @@ class FoliatePWA {
         const maxHist = this.settings?.maxPositionHistory
         if (maxHist === 0) return
         try {
-            await updateBookProgress(bookId, existing => {
+            await updateLocalBook(bookId, existing => {
                 if (!existing?.lastCfi) return {}
                 const snap = {
                     cfi: existing.lastCfi,
@@ -5443,7 +5393,8 @@ class FoliatePWA {
         // Already hidden/deleted locally (e.g. in "Show deleted" mode): permanently purge local record
         if (book.hiddenLocally) {
             if (!await this.showConfirm(`Permanently delete "${book.title}" from this device?`, { danger: true, okLabel: 'Delete' })) return
-            await deleteBook(book.id)
+            await deleteBookCompletely(book.contentHash)
+            this.sync?._gcLocalBlobs().catch(() => {})
             await this.renderLibrary()
             this.showToast(`Permanently deleted "${book.title}"`)
             return
