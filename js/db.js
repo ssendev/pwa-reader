@@ -36,7 +36,7 @@ export const DEFAULT_SETTINGS = {
     showLibraryProgress: false,
     showBookmarkProgress: false,
     askPersistentStorage: true,
-    maxPositionHistory: 10, // null = unlimited
+    maxPositionHistory: 100, // null = unlimited
     menuSide: 'left', // left | right
     fullscreenMode: 'off', // off | touch | on
     lockReaderHeight: false,

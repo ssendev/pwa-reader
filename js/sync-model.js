@@ -7,7 +7,7 @@
 
 export const PROTOCOL_VERSION = 17
 export const NUM_BUCKETS = 64
-export const MAX_POSITION_HISTORY = 10
+export const MAX_POSITION_HISTORY = 100
 
 const TEXT_ENCODER = new TextEncoder()
 
@@ -1262,7 +1262,7 @@ export function getBestPosition(positions) {
     return best
 }
 
-function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) {
+export function pushPositionHistory(history, entry, maxHistory = MAX_POSITION_HISTORY) {
     if (maxHistory === 0) return []
     const list = Array.isArray(history) ? [...history] : []
     if (list.length > 0 && list[0].cfi === entry.cfi && list[0].replacedBy?.cfi === entry.replacedBy?.cfi) {

@@ -28,6 +28,7 @@ import {
     isBookGloballyDeleted,
     normalizeDeleteState,
     hlcTick,
+    pushPositionHistory,
 } from './sync-model.js'
 import {
     SyncManager,
@@ -1645,7 +1646,7 @@ class FoliatePWA {
         })
         $('#max-pos-dec').addEventListener('click', () => {
             const cur = this.settings.maxPositionHistory
-            this.updateSettings({ maxPositionHistory: cur == null ? 10 : Math.max(0, cur - 1) })
+            this.updateSettings({ maxPositionHistory: cur == null ? 100 : Math.max(0, cur - 1) })
         })
         $('#max-pos-inc').addEventListener('click', () => {
             const cur = this.settings.maxPositionHistory
@@ -3010,6 +3011,7 @@ class FoliatePWA {
         this.activeDeviceAnnotations.clear()
         view.addEventListener('load', e => this.onSectionLoad(e))
         view.addEventListener('relocate', e => this.onRelocate(e))
+        view.addEventListener('link', () => this.recordJumpPosition('link'))
         view.addEventListener('draw-annotation', e => {
             const { draw, annotation } = e.detail
             draw(Overlayer.highlight, { color: annotation.color || DEVICE_POSITION_COLORS[0] })
@@ -3550,6 +3552,7 @@ class FoliatePWA {
                 this.renderBookmarks()
             })
             row.addEventListener('click', () => {
+                this.recordJumpPosition('bookmark')
                 this.view?.goTo(bm.cfi).catch(err => {
                     console.error(err)
                     this.showToast('Could not jump to bookmark')
@@ -3585,6 +3588,7 @@ class FoliatePWA {
                         item.addEventListener('click', () => {
                             container.querySelectorAll('.search-item.active').forEach(el => el.classList.remove('active'))
                             item.classList.add('active')
+                            this.recordJumpPosition('search')
                             this.view?.goTo(sub.cfi).catch(err => {
                                 console.error(err)
                                 this.showToast('Could not jump to search result')
@@ -4763,6 +4767,7 @@ class FoliatePWA {
         const contentHash = existing.contentHash || existing.id
         const deviceId = this.sync?.deviceId || 'local'
         const allPos = await getPositionsForBook(contentHash)
+        const now = Date.now()
         const { position, bookPatch } = buildLocalNavigationUpdate(existing, allPos, {
             deviceId,
             cfi: snapshot.cfi,
@@ -4771,8 +4776,22 @@ class FoliatePWA {
             chapter: snapshot.chapter || '',
             locationLabel: snapshot.locationLabel || '',
             atEnd: false,
-            now: Date.now(),
+            now,
         })
+        const maxHist = this.settings?.maxPositionHistory
+        if (existing.lastCfi && existing.lastCfi !== snapshot.cfi && maxHist !== 0) {
+            const currentSnap = {
+                cfi: existing.lastCfi,
+                ...(existing.lastTopLineCfi ? { topLineCfi: existing.lastTopLineCfi } : {}),
+                fraction: existing.progressFraction || 0,
+                chapter: existing.lastChapter || '',
+                locationLabel: existing.locationLabel || '',
+                savedAt: now,
+                jumpReason: 'restore',
+            }
+            const deduped = (existing.positionHistory || []).filter(h => h?.cfi !== existing.lastCfi)
+            bookPatch.positionHistory = pushPositionHistory(deduped, currentSnap, maxHist)
+        }
         await savePosition(position)
         const updated = await updateBookProgress(bookId, bookPatch)
         if (updated) {
@@ -5007,7 +5026,7 @@ class FoliatePWA {
             const heading = document.createElement('div')
             heading.className = 'positions-heading'
             heading.textContent = 'Previous Positions'
-            heading.title = 'Positions this device was at before syncing from another device. Click any entry to restore.'
+            heading.title = 'Positions this device was at before jumping (link, bookmark, search) or syncing from another device. Click any entry to restore.'
             const clearBtn = document.createElement('button')
             clearBtn.className = 'positions-clear-btn'
             clearBtn.textContent = 'Clear'
@@ -5043,8 +5062,17 @@ class FoliatePWA {
                     <div class="position-card-sub"></div>
                 `
                 card.querySelector('.device-label').textContent = `${snap.chapter || 'Previous spot'} · ${delta}`
+                const reasonText = snap.jumpReason === 'link'
+                    ? 'Before following link'
+                    : snap.jumpReason === 'bookmark'
+                        ? 'Before jumping to bookmark'
+                        : snap.jumpReason === 'search'
+                            ? 'Before jumping to search result'
+                            : snap.jumpReason === 'restore'
+                                ? 'Before restoring position'
+                                : `Before syncing from ${byDev}`
                 card.querySelector('.position-card-sub').textContent =
-                    `Before syncing from ${byDev} · ${formatRelativeTime(snap.savedAt)}`
+                    `${reasonText} · ${formatRelativeTime(snap.savedAt)}`
                 card.querySelector('.position-del-btn').addEventListener('click', async e => {
                     e.stopPropagation()
                     if (!await this.showConfirm('Delete this previous position?', { danger: true, okLabel: 'Delete' })) return
@@ -5062,6 +5090,33 @@ class FoliatePWA {
                 histSec.append(card)
             })
             container.append(histSec)
+        }
+    }
+
+    async recordJumpPosition(reason) {
+        const bookId = this.currentBookId
+        if (!bookId) return
+        const maxHist = this.settings?.maxPositionHistory
+        if (maxHist === 0) return
+        try {
+            await updateBookProgress(bookId, existing => {
+                if (!existing?.lastCfi) return {}
+                const snap = {
+                    cfi: existing.lastCfi,
+                    ...(existing.lastTopLineCfi ? { topLineCfi: existing.lastTopLineCfi } : {}),
+                    fraction: existing.progressFraction || 0,
+                    chapter: existing.lastChapter || '',
+                    locationLabel: existing.locationLabel || '',
+                    savedAt: Date.now(),
+                    jumpReason: reason,
+                }
+                const deduped = (existing.positionHistory || []).filter(h => h?.cfi !== existing.lastCfi)
+                return {
+                    positionHistory: pushPositionHistory(deduped, snap, maxHist),
+                }
+            })
+        } catch (err) {
+            console.warn('Failed to record jump position:', err)
         }
     }
 
