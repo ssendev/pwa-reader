@@ -169,7 +169,7 @@ impl Store {
 
         store.recompute_all_bucket_hashes()?;
 
-        // Reconcile local_books.has_file with actual files on disk
+        // Reconcile local_books.has_file with actual files on disk and sweep orphaned .part files
         let book_hashes = store.all_book_hashes();
         for ch in book_hashes {
             let exists = store.data_dir.join("books").join(&ch).is_file();
@@ -179,6 +179,7 @@ impl Store {
                 store.save_local_book(&ch, &lb)?;
             }
         }
+        let _ = store.gc_orphaned_part_files();
 
         store.persist_meta()?;
         Ok(store)
@@ -1083,8 +1084,47 @@ impl Store {
         count
     }
 
-    /// Garbage-collect on-disk covers and fonts that are no longer referenced by any record.
-    pub fn gc_unreferenced_blobs(&mut self) -> Result<(usize, usize)> {
+    /// Remove orphaned `books/<hash>.part` files whose book no longer exists,
+    /// is globally deleted, is hidden locally, or already has its final file on disk.
+    pub fn gc_orphaned_part_files(&self) -> usize {
+        let books_dir = self.data_dir.join("books");
+        let Ok(entries) = std::fs::read_dir(&books_dir) else {
+            return 0;
+        };
+
+        let mut resumable_books: HashSet<String> = HashSet::new();
+        for ch in self.all_book_hashes() {
+            if self.get_record(&key_book_meta(&ch)).is_none() {
+                continue;
+            }
+            if self.book_is_globally_deleted(&ch) {
+                continue;
+            }
+            let lb = self.local_book(&ch);
+            if lb.hidden_locally || books_dir.join(&ch).is_file() {
+                continue;
+            }
+            resumable_books.insert(ch);
+        }
+
+        let mut removed_parts = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".part") else {
+                continue;
+            };
+            if !resumable_books.contains(stem) && entry.path().is_file() {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed_parts += 1;
+                }
+            }
+        }
+        removed_parts
+    }
+
+    /// Garbage-collect on-disk covers, fonts, and orphaned `.part` downloads that
+    /// are no longer referenced by any live record.
+    pub fn gc_unreferenced_blobs(&mut self) -> Result<(usize, usize, usize)> {
         let mut live_covers: HashSet<String> = HashSet::new();
         for ch in self.all_book_hashes() {
             if let Some(cov) = self.book_cover_hash(&ch) {
@@ -1129,7 +1169,9 @@ impl Store {
                 }
             }
         }
-        Ok((removed_covers, removed_fonts))
+
+        let removed_parts = self.gc_orphaned_part_files();
+        Ok((removed_covers, removed_fonts, removed_parts))
     }
 
     // -------------------------------------------------------------------------
@@ -1522,6 +1564,10 @@ impl Store {
         let path = self.book_path(content_hash)?;
         if path.exists() {
             std::fs::remove_file(&path)?;
+        }
+        let part_path = self.book_part_path(content_hash)?;
+        if part_path.exists() {
+            std::fs::remove_file(&part_path)?;
         }
         Ok(())
     }
@@ -1989,6 +2035,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pm_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweeps_orphaned_part_files_and_preserves_resumable_live_parts() {
+        let dir = temp_dir("part-gc");
+        let mut store = Store::open(dir.clone(), Some("GW".into())).unwrap();
+
+        // 1. Live book without final file -> its .part MUST be preserved for resume
+        store
+            .put_local_record(
+                key_book_meta("1111"),
+                "gw",
+                json!({ "title": "Downloading", "author": "", "fileName": "a.epub", "fileSize": 100, "mimeType": "", "addedAt": 100 }),
+            )
+            .unwrap();
+        let live_part = store.book_part_path("1111").unwrap();
+        std::fs::write(&live_part, b"partial").unwrap();
+
+        // 2. Live book that already has its completed file -> stale .part MUST be swept
+        store
+            .put_local_record(
+                key_book_meta("2222"),
+                "gw",
+                json!({ "title": "Done", "author": "", "fileName": "b.epub", "fileSize": 100, "mimeType": "", "addedAt": 100 }),
+            )
+            .unwrap();
+        std::fs::write(store.book_path("2222").unwrap(), b"fullbook").unwrap();
+        let done_part = store.book_part_path("2222").unwrap();
+        std::fs::write(&done_part, b"stale").unwrap();
+
+        // 3. Globally deleted book -> .part MUST be swept
+        store
+            .put_local_record(
+                key_book_meta("3333"),
+                "gw",
+                json!({ "title": "Deleted", "author": "", "fileName": "c.epub", "fileSize": 100, "mimeType": "", "addedAt": 100 }),
+            )
+            .unwrap();
+        store
+            .put_local_record(
+                key_book_delete("3333"),
+                "gw",
+                json!({ "proposedBy": "gw", "proposedAt": 200, "cancelledAt": 0 }),
+            )
+            .unwrap();
+        let deleted_part = store.book_part_path("3333").unwrap();
+        std::fs::write(&deleted_part, b"del").unwrap();
+
+        // 4. Unknown book hash -> .part MUST be swept
+        let unknown_part = store.book_part_path("deadbeef").unwrap();
+        std::fs::write(&unknown_part, b"orphan").unwrap();
+
+        let (_, _, removed_parts) = store.gc_unreferenced_blobs().unwrap();
+        assert_eq!(removed_parts, 3);
+        assert!(live_part.exists(), "resumable .part for live book must be kept");
+        assert!(!done_part.exists());
+        assert!(!deleted_part.exists());
+        assert!(!unknown_part.exists());
+
+        // 5. delete_book_file also removes the book's .part file
+        store.delete_book_file("1111").unwrap();
+        assert!(!live_part.exists());
+
+        // 6. Store::open sweeps orphaned .part files left on disk from prior crashes
+        let crash_part = store.book_part_path("cafe").unwrap();
+        std::fs::write(&crash_part, b"crash").unwrap();
+        drop(store);
+
+        let _reopened = Store::open(dir.clone(), None).unwrap();
+        assert!(!crash_part.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

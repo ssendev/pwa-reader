@@ -1,19 +1,20 @@
 /**
- * Browser storage layer (Schema v7).
+ * Browser storage layer (Schema v8).
  *
  * All 7 IndexedDB object stores use out-of-line keys with zero key/value
  * duplication and `syncRecords` as the single source of truth for all synced
  * domain data:
- *   - syncRecords : key -> { seq, hlc, value, bucket, recHash }  (indexes: seq, bucket)
+ *   - syncRecords : key -> { seq, hlc, value, bucket, recHash }  (indexes: seq, bucketHash)
  *   - localBooks  : contentHash -> local-only UI & file state
- *   - peerMeta    : deviceId -> { lastSeenAt }
+ *   - peerMeta    : deviceId -> { lastSeenAt, availableFiles, localFilesHash, lastRemoteSeq }
  *   - bookFiles   : contentHash -> Blob / File
  *   - coverBlobs  : coverHash -> Blob
  *   - fontBlobs   : blobHash -> Blob
- *   - settings    : 'reader' | 'sync' | 'gcState' -> object
+ *   - settings    : 'reader' | 'sync' | 'gcState' | 'syncSeq' -> object / number
  *
  * Merkle hashing is O(1) RAM and O(bucket) per write via the 64-entry cached
- * `bucketHashes` array + IndexedDB `bucket` index.
+ * `bucketHashes` array, index-only `bucketHash` (`['bucket', 'recHash']`) key
+ * cursors, and cross-tab BroadcastChannel invalidation.
  *
  * Schema creation and all version migrations live in `./migrations.js`.
  */
@@ -121,11 +122,40 @@ export const DEFAULT_LOCAL_BOOK = {
 
 const LOCAL_BOOK_KEYS = new Set(Object.keys(DEFAULT_LOCAL_BOOK))
 
+export const DEFAULT_PEER_META = {
+    lastSeenAt: 0,
+    availableFiles: [],
+    localFilesHash: '',
+    lastRemoteSeq: null,
+}
+
+function normalizePeerMeta(raw) {
+    const lastSeenAt = Number.isFinite(raw?.lastSeenAt) && raw.lastSeenAt > 0
+        ? Math.floor(raw.lastSeenAt)
+        : 0
+    const availableFiles = Array.isArray(raw?.availableFiles)
+        ? raw.availableFiles.filter(h => typeof h === 'string' && h)
+        : []
+    const localFilesHash = typeof raw?.localFilesHash === 'string' ? raw.localFilesHash : ''
+    const lastRemoteSeq = (typeof raw?.lastRemoteSeq === 'number' && Number.isFinite(raw.lastRemoteSeq) && raw.lastRemoteSeq >= 0)
+        ? Math.floor(raw.lastRemoteSeq)
+        : null
+    return { lastSeenAt, availableFiles, localFilesHash, lastRemoteSeq }
+}
+
 let dbPromise = null
 
 export function openDB() {
+    ensureMerkleChannel()
     if (dbPromise) return dbPromise
-    dbPromise = openAndMigrateDB().catch(err => {
+    dbPromise = openAndMigrateDB().then(db => {
+        db.onversionchange = () => {
+            db.close()
+            dbPromise = null
+            invalidateMerkleCache()
+        }
+        return db
+    }).catch(err => {
         dbPromise = null
         throw err
     })
@@ -184,11 +214,58 @@ function hydrateSyncRecord(key, stored) {
 // -----------------------------------------------------------------------------
 
 // Fixed-size O(1) Merkle hash cache (~1 KB total). Initialized lazily by
-// streaming each bucket via the `bucket` index, and incrementally refreshed
-// for dirty buckets only after mutations.
+// streaming each bucket via index-only `bucketHash` key cursors (zero value
+// deserialization), incrementally refreshed for dirty buckets after mutations,
+// and kept coherent across tabs via BroadcastChannel.
+const DB_SYNC_CHANNEL_NAME = 'foliate-pwa-db-sync'
 let merkleCache = null // { bucketHashes: string[64], rootHash: string }
 let merkleEpoch = 0
 let merkleQueue = Promise.resolve()
+let merkleChannel = null
+const pendingDirtyBuckets = new Set()
+
+function invalidateMerkleCache() {
+    merkleEpoch += 1
+    merkleCache = null
+    pendingDirtyBuckets.clear()
+}
+
+export function handleRemoteMerkleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return
+    if (msg.type === 'reset') {
+        invalidateMerkleCache()
+        return
+    }
+    if (msg.type === 'dirty-buckets' && Array.isArray(msg.buckets)) {
+        merkleEpoch += 1
+        if (merkleCache) {
+            for (const b of msg.buckets) {
+                if (Number.isInteger(b) && b >= 0 && b < NUM_BUCKETS) {
+                    pendingDirtyBuckets.add(b)
+                }
+            }
+        }
+    }
+}
+
+function ensureMerkleChannel() {
+    if (merkleChannel || typeof BroadcastChannel === 'undefined') return merkleChannel
+    try {
+        merkleChannel = new BroadcastChannel(DB_SYNC_CHANNEL_NAME)
+        merkleChannel.onmessage = event => {
+            handleRemoteMerkleMessage(event?.data)
+        }
+    } catch {
+        merkleChannel = null
+    }
+    return merkleChannel
+}
+
+function broadcastMerkleMessage(msg) {
+    try {
+        ensureMerkleChannel()?.postMessage(msg)
+    } catch { /* ignore unsupported or closed channel */ }
+}
 
 function enqueueMerkleOp(fn) {
     const run = merkleQueue.then(fn, fn)
@@ -200,12 +277,13 @@ async function readBucketKeyHashPairs(bucketIdx) {
     const db = await openDB()
     return new Promise((resolve, reject) => {
         const tx = db.transaction('syncRecords', 'readonly')
-        const idx = tx.objectStore('syncRecords').index('bucket')
+        const idx = tx.objectStore('syncRecords').index('bucketHash')
+        const range = IDBKeyRange.bound([bucketIdx, ''], [bucketIdx, '\uffff'])
         const pairs = []
-        idx.openCursor(IDBKeyRange.only(bucketIdx)).onsuccess = e => {
+        idx.openKeyCursor(range).onsuccess = e => {
             const c = e.target.result
             if (!c) return resolve(pairs)
-            const recHash = typeof c.value?.recHash === 'string' ? c.value.recHash : ''
+            const recHash = Array.isArray(c.key) && typeof c.key[1] === 'string' ? c.key[1] : ''
             pairs.push([c.primaryKey, recHash])
             c.continue()
         }
@@ -215,8 +293,9 @@ async function readBucketKeyHashPairs(bucketIdx) {
 
 async function initMerkleCacheNow() {
     const epoch = merkleEpoch
+    pendingDirtyBuckets.clear()
     const bucketHashes = new Array(NUM_BUCKETS)
-    // Stream one bucket at a time so peak RAM during init is O(N / 64) pairs.
+    // Stream one bucket at a time via index-only key cursors so peak RAM is O(N / 64) pairs.
     for (let b = 0; b < NUM_BUCKETS; b++) {
         const pairs = await readBucketKeyHashPairs(b)
         bucketHashes[b] = await computeBucketHash(pairs)
@@ -233,14 +312,19 @@ async function refreshDirtyBuckets(dirtyBuckets) {
     merkleEpoch += 1
     const epoch = merkleEpoch
     const bucketsToRefresh = [...dirtyBuckets]
+    broadcastMerkleMessage({ type: 'dirty-buckets', buckets: bucketsToRefresh })
     await enqueueMerkleOp(async () => {
         if (!merkleCache) return
         if (epoch !== merkleEpoch) {
             merkleCache = null
+            pendingDirtyBuckets.clear()
             return
         }
+        const allDirty = new Set(bucketsToRefresh)
+        for (const b of pendingDirtyBuckets) allDirty.add(b)
+        pendingDirtyBuckets.clear()
         const nextBuckets = [...merkleCache.bucketHashes]
-        for (const b of bucketsToRefresh) {
+        for (const b of allDirty) {
             if (b < 0 || b >= NUM_BUCKETS) continue
             const pairs = await readBucketKeyHashPairs(b)
             nextBuckets[b] = await computeBucketHash(pairs)
@@ -250,6 +334,7 @@ async function refreshDirtyBuckets(dirtyBuckets) {
             merkleCache = { bucketHashes: nextBuckets, rootHash }
         } else {
             merkleCache = null
+            pendingDirtyBuckets.clear()
         }
     })
 }
@@ -258,8 +343,47 @@ async function refreshDirtyBuckets(dirtyBuckets) {
  * Return cached O(1) `{ rootHash, bucketHashes }` without scanning `syncRecords`.
  */
 export async function getSyncRootAndBuckets() {
+    ensureMerkleChannel()
     return enqueueMerkleOp(async () => {
-        if (merkleCache) {
+        for (let attempt = 0; attempt < 4; attempt++) {
+            if (!merkleCache) {
+                const res = await initMerkleCacheNow()
+                if (merkleCache) {
+                    return {
+                        rootHash: merkleCache.rootHash,
+                        bucketHashes: [...merkleCache.bucketHashes],
+                    }
+                }
+                if (attempt === 3) {
+                    return {
+                        rootHash: res.rootHash,
+                        bucketHashes: [...res.bucketHashes],
+                    }
+                }
+                continue
+            }
+            if (pendingDirtyBuckets.size > 0) {
+                const epoch = merkleEpoch
+                const toRefresh = [...pendingDirtyBuckets]
+                pendingDirtyBuckets.clear()
+                const nextBuckets = [...merkleCache.bucketHashes]
+                for (const b of toRefresh) {
+                    if (b < 0 || b >= NUM_BUCKETS) continue
+                    const pairs = await readBucketKeyHashPairs(b)
+                    nextBuckets[b] = await computeBucketHash(pairs)
+                }
+                const rootHash = await computeRootHash(nextBuckets)
+                if (epoch === merkleEpoch) {
+                    merkleCache = { bucketHashes: nextBuckets, rootHash }
+                    return {
+                        rootHash: merkleCache.rootHash,
+                        bucketHashes: [...merkleCache.bucketHashes],
+                    }
+                }
+                merkleCache = null
+                pendingDirtyBuckets.clear()
+                continue
+            }
             return {
                 rootHash: merkleCache.rootHash,
                 bucketHashes: [...merkleCache.bucketHashes],
@@ -385,16 +509,30 @@ export async function getSyncRecordsSinceSeq(sinceSeq, limit = 200) {
 export async function getLatestSyncSeq() {
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const tx = db.transaction('syncRecords', 'readonly')
-        const idx = tx.objectStore('syncRecords').index('seq')
-        const req = idx.openCursor(null, 'prev')
-        req.onsuccess = () => resolve(req.result?.value?.seq || 0)
-        req.onerror = () => reject(req.error)
+        const tx = db.transaction(['settings', 'syncRecords'], 'readonly')
+        let storedSeq = 0
+        let cursorSeq = 0
+        const seqReq = tx.objectStore('settings').get('syncSeq')
+        seqReq.onsuccess = () => {
+            if (typeof seqReq.result === 'number' && Number.isFinite(seqReq.result) && seqReq.result > 0) {
+                storedSeq = Math.floor(seqReq.result)
+            }
+        }
+        const curReq = tx.objectStore('syncRecords').index('seq').openKeyCursor(null, 'prev')
+        curReq.onsuccess = () => {
+            const k = curReq.result?.key
+            if (typeof k === 'number' && Number.isFinite(k) && k > 0) {
+                cursorSeq = Math.floor(k)
+            }
+        }
+        tx.oncomplete = () => resolve(Math.max(storedSeq, cursorSeq))
+        tx.onerror = () => reject(tx.error)
     })
 }
 
 /**
- * Atomically write a batch of SyncRecords with monotonically increasing `seq`,
+ * Atomically write a batch of SyncRecords with strictly monotonic `seq`
+ * persisted in `settings['syncSeq']` (never regresses after compaction deletes),
  * precomputed `bucket`, and `recHash`, then incrementally refresh only dirty
  * buckets in the O(1) Merkle cache.
  */
@@ -415,19 +553,29 @@ export async function putSyncRecordsBatch(records) {
 
     const db = await openDB()
     const result = await new Promise((resolve, reject) => {
-        const tx = db.transaction('syncRecords', 'readwrite')
-        const store = tx.objectStore('syncRecords')
-        const idx = store.index('seq')
-        const curReq = idx.openCursor(null, 'prev')
+        const tx = db.transaction(['syncRecords', 'settings'], 'readwrite')
+        const syncStore = tx.objectStore('syncRecords')
+        const settingsStore = tx.objectStore('settings')
         const written = []
         let nextSeq = 0
-        curReq.onsuccess = () => {
-            nextSeq = curReq.result?.value?.seq || 0
-            for (const p of prepared) {
-                nextSeq += 1
-                const stored = { seq: nextSeq, hlc: p.hlc, value: p.value, bucket: p.bucket, recHash: p.recHash }
-                store.put(stored, p.key)
-                written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
+
+        const seqReq = settingsStore.get('syncSeq')
+        seqReq.onsuccess = () => {
+            const storedSeq = (typeof seqReq.result === 'number' && Number.isFinite(seqReq.result) && seqReq.result > 0)
+                ? Math.floor(seqReq.result)
+                : 0
+            const curReq = syncStore.index('seq').openKeyCursor(null, 'prev')
+            curReq.onsuccess = () => {
+                const k = curReq.result?.key
+                const cursorSeq = (typeof k === 'number' && Number.isFinite(k) && k > 0) ? Math.floor(k) : 0
+                nextSeq = Math.max(storedSeq, cursorSeq)
+                for (const p of prepared) {
+                    nextSeq += 1
+                    const stored = { seq: nextSeq, hlc: p.hlc, value: p.value, bucket: p.bucket, recHash: p.recHash }
+                    syncStore.put(stored, p.key)
+                    written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
+                }
+                settingsStore.put(nextSeq, 'syncSeq')
             }
         }
         tx.oncomplete = () => resolve({ seq: nextSeq, written })
@@ -479,8 +627,9 @@ export async function replaceSyncRecordsBatch(records) {
 
     const db = await openDB()
     const result = await new Promise((resolve, reject) => {
-        const tx = db.transaction('syncRecords', 'readwrite')
+        const tx = db.transaction(['syncRecords', 'settings'], 'readwrite')
         const store = tx.objectStore('syncRecords')
+        const settingsStore = tx.objectStore('settings')
         store.clear()
         let nextSeq = 0
         const written = []
@@ -490,6 +639,7 @@ export async function replaceSyncRecordsBatch(records) {
             store.put(stored, p.key)
             written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
         }
+        settingsStore.put(nextSeq, 'syncSeq')
         tx.oncomplete = () => resolve({ seq: nextSeq, written })
         tx.onerror = () => reject(tx.error)
     })
@@ -497,9 +647,12 @@ export async function replaceSyncRecordsBatch(records) {
     // Recompute O(1) Merkle cache directly from the newly written set
     merkleEpoch += 1
     const epoch = merkleEpoch
+    pendingDirtyBuckets.clear()
+    broadcastMerkleMessage({ type: 'reset' })
     await enqueueMerkleOp(async () => {
         if (epoch !== merkleEpoch) {
             merkleCache = null
+            pendingDirtyBuckets.clear()
             return
         }
         const bucketHashes = new Array(NUM_BUCKETS)
@@ -511,6 +664,7 @@ export async function replaceSyncRecordsBatch(records) {
             merkleCache = { bucketHashes, rootHash }
         } else {
             merkleCache = null
+            pendingDirtyBuckets.clear()
         }
     })
     return result
@@ -902,12 +1056,71 @@ export async function getAllPeerMetaIds() {
     return withStore('peerMeta', 'readonly', store => store.getAllKeys())
 }
 
+export async function getAllPeerMeta() {
+    const db = await openDB()
+    const tx = db.transaction('peerMeta', 'readonly')
+    const entries = await readStoreEntries(tx.objectStore('peerMeta'))
+    const map = new Map()
+    for (const [devId, raw] of entries) {
+        if (devId) map.set(devId, normalizePeerMeta(raw))
+    }
+    return map
+}
+
+export async function getPeerMeta(deviceId) {
+    if (!deviceId) return null
+    const raw = await withStore('peerMeta', 'readonly', store => store.get(deviceId))
+    return raw ? normalizePeerMeta(raw) : null
+}
+
+export async function updatePeerMeta(deviceId, updates) {
+    if (!deviceId) return null
+    const db = await openDB()
+    let saved = null
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction('peerMeta', 'readwrite')
+        const store = tx.objectStore('peerMeta')
+        const req = store.get(deviceId)
+        req.onsuccess = () => {
+            const existing = normalizePeerMeta(req.result)
+            const patch = typeof updates === 'function' ? updates(existing) : updates
+            if (!patch) {
+                saved = existing
+                return
+            }
+            saved = normalizePeerMeta({ ...existing, ...patch })
+            store.put(saved, deviceId)
+        }
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+    })
+    return saved
+}
+
+export async function clearPeerLastRemoteSeqs() {
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('peerMeta', 'readwrite')
+        const store = tx.objectStore('peerMeta')
+        store.openCursor().onsuccess = e => {
+            const c = e.target.result
+            if (!c) return
+            const norm = normalizePeerMeta(c.value)
+            if (norm.lastRemoteSeq !== null) {
+                norm.lastRemoteSeq = null
+                c.update(norm)
+            }
+            c.continue()
+        }
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
 export async function setPeerLastSeen(deviceId, lastSeenAt) {
     if (!deviceId) return
-    if (!lastSeenAt || lastSeenAt <= 0) {
-        return withStore('peerMeta', 'readwrite', store => store.delete(deviceId))
-    }
-    return withStore('peerMeta', 'readwrite', store => store.put({ lastSeenAt }, deviceId))
+    const ts = Number.isFinite(lastSeenAt) && lastSeenAt > 0 ? Math.floor(lastSeenAt) : 0
+    return updatePeerMeta(deviceId, { lastSeenAt: ts })
 }
 
 export async function deletePeerMeta(deviceId) {

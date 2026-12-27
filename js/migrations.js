@@ -36,7 +36,8 @@ import {
 } from './sync-model.js'
 
 export const DB_NAME = 'foliate-pwa-db'
-export const CURRENT_DB_VERSION = 7
+export const CURRENT_DB_VERSION = 8
+export const LEGACY_PEER_CACHE_KEY = 'foliate-sync-peer-cache-v9'
 
 /**
  * Create the pristine current-version IndexedDB schema (all stores use
@@ -45,7 +46,7 @@ export const CURRENT_DB_VERSION = 7
 export function createCurrentSchema(db) {
     const syncStore = db.createObjectStore('syncRecords')
     syncStore.createIndex('seq', 'seq', { unique: false })
-    syncStore.createIndex('bucket', 'bucket', { unique: false })
+    syncStore.createIndex('bucketHash', ['bucket', 'recHash'], { unique: false })
     db.createObjectStore('localBooks')
     db.createObjectStore('peerMeta')
     db.createObjectStore('bookFiles')
@@ -812,11 +813,129 @@ export async function migrateSyncRecordsV6ToV7(entries) {
 }
 
 /**
+ * Pure migration from v7 -> v8:
+ * - Computes persistent monotonic `syncSeq` counter (`settings['syncSeq']`) from
+ *   the highest existing `seq` in `syncRecords` (preventing `seq` regression after
+ *   compaction deletes).
+ * - Unifies legacy `localStorage['foliate-sync-peer-cache-v9']` (`files`, `seqs`)
+ *   into IndexedDB `peerMeta` (`{ lastSeenAt, availableFiles, localFilesHash, lastRemoteSeq }`).
+ * Exported for unit testing.
+ */
+export function migrateV7ToV8({
+    maxRecordSeq = 0,
+    storedSyncSeq = 0,
+    peerMetaEntries = [],
+    legacyPeerCacheJson = null,
+} = {}) {
+    const syncSeq = Math.max(
+        Number.isFinite(storedSyncSeq) && storedSyncSeq > 0 ? Math.floor(storedSyncSeq) : 0,
+        Number.isFinite(maxRecordSeq) && maxRecordSeq > 0 ? Math.floor(maxRecordSeq) : 0,
+    )
+
+    const peerMeta = new Map()
+    const getOrInit = pid => {
+        let entry = peerMeta.get(pid)
+        if (!entry) {
+            entry = {
+                lastSeenAt: 0,
+                availableFiles: [],
+                localFilesHash: '',
+                lastRemoteSeq: null,
+            }
+            peerMeta.set(pid, entry)
+        }
+        return entry
+    }
+
+    for (const [k, v] of peerMetaEntries || []) {
+        const pid = (v && typeof v === 'object' && typeof v.deviceId === 'string') ? v.deviceId : String(k || '')
+        if (!pid) continue
+        const entry = getOrInit(pid)
+        if (Number.isFinite(v?.lastSeenAt) && v.lastSeenAt > 0) {
+            entry.lastSeenAt = Math.max(entry.lastSeenAt, Math.floor(v.lastSeenAt))
+        }
+        if (Array.isArray(v?.availableFiles)) {
+            entry.availableFiles = v.availableFiles.filter(h => typeof h === 'string' && h)
+        }
+        if (typeof v?.localFilesHash === 'string') {
+            entry.localFilesHash = v.localFilesHash
+        }
+        if (typeof v?.lastRemoteSeq === 'number' && Number.isFinite(v.lastRemoteSeq) && v.lastRemoteSeq >= 0) {
+            entry.lastRemoteSeq = Math.floor(v.lastRemoteSeq)
+        }
+    }
+
+    if (typeof legacyPeerCacheJson === 'string' && legacyPeerCacheJson) {
+        try {
+            const parsed = JSON.parse(legacyPeerCacheJson)
+            if (parsed?.files && typeof parsed.files === 'object') {
+                for (const [pid, f] of Object.entries(parsed.files)) {
+                    if (!pid || !f || typeof f !== 'object') continue
+                    if (typeof f.hash !== 'string' || !Array.isArray(f.list)) continue
+                    const entry = getOrInit(pid)
+                    if (!entry.localFilesHash && entry.availableFiles.length === 0) {
+                        entry.localFilesHash = f.hash
+                        entry.availableFiles = f.list.filter(h => typeof h === 'string' && h)
+                    }
+                }
+            }
+            if (parsed?.seqs && typeof parsed.seqs === 'object') {
+                for (const [pid, seq] of Object.entries(parsed.seqs)) {
+                    if (!pid || typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0) continue
+                    const entry = getOrInit(pid)
+                    if (entry.lastRemoteSeq === null) {
+                        entry.lastRemoteSeq = Math.floor(seq)
+                    }
+                }
+            }
+        } catch { /* ignore malformed legacy localStorage */ }
+    }
+
+    return { syncSeq, peerMeta }
+}
+
+function readMaxSyncRecordSeq(db) {
+    if (!db.objectStoreNames.contains('syncRecords')) return Promise.resolve(0)
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('syncRecords', 'readonly')
+        const store = tx.objectStore('syncRecords')
+        if (store.indexNames.contains('seq')) {
+            const req = store.index('seq').openKeyCursor(null, 'prev')
+            req.onsuccess = () => {
+                const k = req.result?.key
+                resolve(typeof k === 'number' && Number.isFinite(k) && k > 0 ? Math.floor(k) : 0)
+            }
+            req.onerror = () => reject(req.error)
+            return
+        }
+        let maxSeq = 0
+        store.openCursor().onsuccess = e => {
+            const c = e.target.result
+            if (!c) return resolve(maxSeq)
+            const s = Number(c.value?.seq) || 0
+            if (s > maxSeq) maxSeq = s
+            c.continue()
+        }
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
+function readSingleStoreValue(db, storeName, key) {
+    if (!db.objectStoreNames.contains(storeName)) return Promise.resolve(undefined)
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readonly')
+        const req = tx.objectStore(storeName).get(key)
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+    })
+}
+
+/**
  * Ordered registry of schema migrations.
- * To add a future migration (e.g. v7 -> v8):
- *   1. Bump `CURRENT_DB_VERSION` to 8.
+ * To add a future migration (e.g. v8 -> v9):
+ *   1. Bump `CURRENT_DB_VERSION` to 9.
  *   2. Update `createCurrentSchema(db)` for fresh installs.
- *   3. Append `{ toVersion: 8, prepare?(oldDb), apply(db, tx, prepared) }` here.
+ *   3. Append `{ toVersion: 9, prepare?(oldDb), apply(db, tx, prepared), postApply?() }` here.
  */
 const MIGRATIONS = [
     {
@@ -869,13 +988,57 @@ const MIGRATIONS = [
         },
         apply(db, tx, prepared) {
             const store = tx.objectStore('syncRecords')
-            if (!store.indexNames.contains('bucket')) {
+            if (!store.indexNames.contains('bucket') && !store.indexNames.contains('bucketHash')) {
                 store.createIndex('bucket', 'bucket', { unique: false })
             }
             if (!prepared) return
             for (const [k, v] of prepared) {
                 store.put(v, k)
             }
+        },
+    },
+    {
+        toVersion: 8,
+        async prepare(oldDb) {
+            const [maxRecordSeq, storedSyncSeq, peerMetaEntries] = await Promise.all([
+                readMaxSyncRecordSeq(oldDb),
+                readSingleStoreValue(oldDb, 'settings', 'syncSeq'),
+                readAllStoreEntries(oldDb, 'peerMeta'),
+            ])
+            let legacyPeerCacheJson = null
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    legacyPeerCacheJson = localStorage.getItem(LEGACY_PEER_CACHE_KEY)
+                }
+            } catch { /* ignore storage restrictions */ }
+            return migrateV7ToV8({
+                maxRecordSeq,
+                storedSyncSeq: typeof storedSyncSeq === 'number' ? storedSyncSeq : 0,
+                peerMetaEntries,
+                legacyPeerCacheJson,
+            })
+        },
+        apply(db, tx, prepared) {
+            const syncStore = tx.objectStore('syncRecords')
+            if (syncStore.indexNames.contains('bucket')) {
+                syncStore.deleteIndex('bucket')
+            }
+            if (!syncStore.indexNames.contains('bucketHash')) {
+                syncStore.createIndex('bucketHash', ['bucket', 'recHash'], { unique: false })
+            }
+            if (!prepared) return
+            tx.objectStore('settings').put(prepared.syncSeq, 'syncSeq')
+            const pmStore = tx.objectStore('peerMeta')
+            for (const [pid, meta] of prepared.peerMeta) {
+                pmStore.put(meta, pid)
+            }
+        },
+        postApply() {
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    localStorage.removeItem(LEGACY_PEER_CACHE_KEY)
+                }
+            } catch { /* ignore storage restrictions */ }
         },
     },
 ]
@@ -920,9 +1083,16 @@ export async function openAndMigrateDB() {
     // Brand-new empty DB -> create fresh schema directly at CURRENT_DB_VERSION
     if (db.objectStoreNames.length === 0) {
         db.close()
-        return openRaw(CURRENT_DB_VERSION, upgradeDb => {
+        const freshDb = await openRaw(CURRENT_DB_VERSION, (upgradeDb, tx) => {
             createCurrentSchema(upgradeDb)
+            tx.objectStore('settings').put(0, 'syncSeq')
         })
+        try {
+            if (typeof localStorage !== 'undefined') {
+                localStorage.removeItem(LEGACY_PEER_CACHE_KEY)
+            }
+        } catch { /* ignore */ }
+        return freshDb
     }
 
     // Existing older DB -> run each pending migration sequentially (async prepare, atomic apply)
@@ -933,6 +1103,7 @@ export async function openAndMigrateDB() {
         db = await openRaw(migration.toVersion, (upgradeDb, tx) => {
             migration.apply(upgradeDb, tx, prepared)
         })
+        if (migration.postApply) migration.postApply()
     }
 
     return db

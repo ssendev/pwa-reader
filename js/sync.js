@@ -17,6 +17,9 @@ import {
     getDeviceRecord,
     getPeer,
     getAllPeerMetaIds,
+    getAllPeerMeta,
+    updatePeerMeta,
+    clearPeerLastRemoteSeqs,
     setPeerLastSeen,
     deletePeerMeta,
     clearAllPeerMeta,
@@ -367,7 +370,7 @@ export class SyncManager {
         }
         if (dirty) await saveSyncSettings(this.settings)
 
-        this._loadPeerCaches()
+        await this._loadPeerCaches()
 
         const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
         conn?.addEventListener?.('change', () => {
@@ -1471,16 +1474,13 @@ export class SyncManager {
             }
         }
 
-        let cacheDirty = false
         for (const map of [this.peerLocalFilesHash, this.peerAvailableFiles, this.peerLastRemoteSeq, this.peerRelayHints]) {
             for (const pid of [...map.keys()]) {
                 if (!keep.has(pid)) {
                     map.delete(pid)
-                    cacheDirty = true
                 }
             }
         }
-        if (cacheDirty) this._savePeerCaches()
     }
 
     async _cleanupOrphanedLocalStateLocked(deletedKeys) {
@@ -1687,11 +1687,11 @@ export class SyncManager {
 
             // Clear per-peer delta seq cache & stale caches for retired devices
             this.peerLastRemoteSeq.clear()
+            await clearPeerLastRemoteSeqs()
             const activeAfterRoll = (await getAllDeviceRecords())
                 .filter(d => d?.deviceId && isDeviceActive(d))
                 .map(d => d.deviceId)
             await this._pruneStalePeerStateLocked(activeAfterRoll)
-            this._savePeerCaches()
 
             return { gen: newGen, purgedCount: toDelete.length }
         })
@@ -2543,7 +2543,6 @@ export class SyncManager {
             this.gcState = normalizeGcState(null)
             await saveGcState(encodeGcState(this.gcState))
         })
-        this._savePeerCaches()
         this._pendingRejoin = null
         this._justJoinedGroup = false
 
@@ -2716,41 +2715,34 @@ export class SyncManager {
         }), null)
     }
 
-    _loadPeerCaches() {
+    async _loadPeerCaches() {
         try {
-            const raw = localStorage.getItem('foliate-sync-peer-cache-v9')
-            if (!raw) return
-            const parsed = JSON.parse(raw)
-            if (parsed?.files && typeof parsed.files === 'object') {
-                for (const [pid, entry] of Object.entries(parsed.files)) {
-                    if (entry && typeof entry.hash === 'string' && Array.isArray(entry.list)) {
-                        this.peerLocalFilesHash.set(pid, entry.hash)
-                        this.peerAvailableFiles.set(pid, new Set(entry.list))
-                    }
+            const allMeta = await getAllPeerMeta()
+            for (const [pid, meta] of allMeta.entries()) {
+                if (meta.localFilesHash || meta.availableFiles.length > 0) {
+                    this.peerLocalFilesHash.set(pid, meta.localFilesHash)
+                    this.peerAvailableFiles.set(pid, new Set(meta.availableFiles))
                 }
-            }
-            if (parsed?.seqs && typeof parsed.seqs === 'object') {
-                for (const [pid, seq] of Object.entries(parsed.seqs)) {
-                    if (typeof seq === 'number' && Number.isFinite(seq)) {
-                        this.peerLastRemoteSeq.set(pid, seq)
-                    }
+                if (meta.lastRemoteSeq !== null) {
+                    this.peerLastRemoteSeq.set(pid, meta.lastRemoteSeq)
                 }
             }
         } catch { /* ignore */ }
     }
 
-    _savePeerCaches() {
+    async _persistPeerFilesCache(peerId) {
         try {
-            const files = {}
-            for (const [pid, hash] of this.peerLocalFilesHash.entries()) {
-                const set = this.peerAvailableFiles.get(pid)
-                files[pid] = { hash, list: set ? Array.from(set) : [] }
-            }
-            const seqs = {}
-            for (const [pid, seq] of this.peerLastRemoteSeq.entries()) {
-                seqs[pid] = seq
-            }
-            localStorage.setItem('foliate-sync-peer-cache-v9', JSON.stringify({ files, seqs }))
+            const set = this.peerAvailableFiles.get(peerId)
+            const availableFiles = set ? Array.from(set) : []
+            const localFilesHash = this.peerLocalFilesHash.get(peerId) || ''
+            await updatePeerMeta(peerId, { availableFiles, localFilesHash })
+        } catch { /* ignore */ }
+    }
+
+    async _persistPeerLastRemoteSeq(peerId, seq) {
+        try {
+            const val = (typeof seq === 'number' && Number.isFinite(seq) && seq >= 0) ? Math.floor(seq) : null
+            await updatePeerMeta(peerId, { lastRemoteSeq: val })
         } catch { /* ignore */ }
     }
 
@@ -2759,7 +2751,7 @@ export class SyncManager {
         if (!h) {
             this.peerAvailableFiles.set(peerId, new Set())
             this.peerLocalFilesHash.set(peerId, '')
-            this._savePeerCaches()
+            await this._persistPeerFilesCache(peerId)
             return
         }
         if (this.peerLocalFilesHash.get(peerId) === h && this.peerAvailableFiles.has(peerId)) {
@@ -2777,7 +2769,7 @@ export class SyncManager {
             if (hdr.ok && Array.isArray(hdr.localFileHashes)) {
                 this.peerAvailableFiles.set(peerId, new Set(hdr.localFileHashes))
                 this.peerLocalFilesHash.set(peerId, typeof hdr.files === 'string' ? hdr.files : h)
-                this._savePeerCaches()
+                await this._persistPeerFilesCache(peerId)
             }
         } catch (err) {
             console.warn(`Failed to fetch local file list from ${peerId}:`, err?.message || err)
@@ -3640,7 +3632,7 @@ export class SyncManager {
 
             if (remoteSeq !== null) {
                 this.peerLastRemoteSeq.set(peerId, remoteSeq)
-                this._savePeerCaches()
+                await this._persistPeerLastRemoteSeq(peerId, remoteSeq)
             }
             if (Array.isArray(remoteDeltaRecords) && remoteDeltaRecords.length > 0) {
                 await this._applyIncomingRecords(peerId, remoteDeltaRecords)
@@ -4194,7 +4186,7 @@ export class SyncManager {
             }
             await saveSyncSettings(this.settings)
             this.peerLastRemoteSeq.delete(peerId)
-            this._savePeerCaches()
+            await this._persistPeerLastRemoteSeq(peerId, null)
         })
 
         await this._gcLocalBlobs()

@@ -44,7 +44,7 @@ import {
     packLegacyCssWithDataUrls,
     sha256Hex,
 } from '../js/sync-model.js'
-import { migrateLegacySnapshotToV6, migrateSyncRecordsV6ToV7 } from '../js/migrations.js'
+import { migrateLegacySnapshotToV6, migrateSyncRecordsV6ToV7, migrateV7ToV8 } from '../js/migrations.js'
 
 test('PROTOCOL_VERSION is 18 and NUM_BUCKETS is 64', () => {
     assert.equal(PROTOCOL_VERSION, 18)
@@ -994,4 +994,356 @@ test('migrateSyncRecordsV6ToV7 and incremental bucket hashes match computeSyncSt
     )
     assert.deepEqual(incBucketHashes, expectedAfter.bucketHashes)
     assert.equal(incRootAfter, expectedAfter.rootHash)
+})
+
+test('migrateV7ToV8 computes monotonic syncSeq and unifies legacy localStorage peer cache into peerMeta', () => {
+    const legacyJson = JSON.stringify({
+        files: {
+            peerA: { hash: 'h1', list: ['book1', 'book2'] },
+            peerB: { hash: 'h2', list: ['book3'] },
+        },
+        seqs: {
+            peerA: 42,
+            peerC: 7,
+        },
+    })
+
+    const res = migrateV7ToV8({
+        maxRecordSeq: 120,
+        storedSyncSeq: 150,
+        peerMetaEntries: [
+            ['peerA', { lastSeenAt: 9999 }],
+            ['peerD', { lastSeenAt: 5555, availableFiles: ['existing'], localFilesHash: 'hd', lastRemoteSeq: 10 }],
+        ],
+        legacyPeerCacheJson: legacyJson,
+    })
+
+    assert.equal(res.syncSeq, 150)
+    assert.deepEqual(res.peerMeta.get('peerA'), {
+        lastSeenAt: 9999,
+        availableFiles: ['book1', 'book2'],
+        localFilesHash: 'h1',
+        lastRemoteSeq: 42,
+    })
+    assert.deepEqual(res.peerMeta.get('peerB'), {
+        lastSeenAt: 0,
+        availableFiles: ['book3'],
+        localFilesHash: 'h2',
+        lastRemoteSeq: null,
+    })
+    assert.deepEqual(res.peerMeta.get('peerC'), {
+        lastSeenAt: 0,
+        availableFiles: [],
+        localFilesHash: '',
+        lastRemoteSeq: 7,
+    })
+    assert.deepEqual(res.peerMeta.get('peerD'), {
+        lastSeenAt: 5555,
+        availableFiles: ['existing'],
+        localFilesHash: 'hd',
+        lastRemoteSeq: 10,
+    })
+})
+
+test('db.js v8: monotonic syncSeq across compaction, key-cursor bucketHash, multi-tab BroadcastChannel, and unified peerMeta', async () => {
+    // Minimal faithful in-memory IndexedDB + IDBKeyRange + BroadcastChannel mock
+    function idbCmp(a, b) {
+        if (Array.isArray(a) && Array.isArray(b)) {
+            const len = Math.min(a.length, b.length)
+            for (let i = 0; i < len; i++) {
+                const c = idbCmp(a[i], b[i])
+                if (c !== 0) return c
+            }
+            return a.length - b.length
+        }
+        if (typeof a === 'number' && typeof b === 'number') return a - b
+        if (a < b) return -1
+        if (a > b) return 1
+        return 0
+    }
+    function matchRange(k, range) {
+        if (!range) return true
+        if (range.lower !== undefined) {
+            const c = idbCmp(k, range.lower)
+            if (range.lowerOpen ? c <= 0 : c < 0) return false
+        }
+        if (range.upper !== undefined) {
+            const c = idbCmp(k, range.upper)
+            if (range.upperOpen ? c >= 0 : c > 0) return false
+        }
+        return true
+    }
+    function evalKeyPath(obj, kp) {
+        if (Array.isArray(kp)) return kp.map(k => obj?.[k])
+        return obj?.[kp]
+    }
+    function makeReq(exec) {
+        const req = { result: undefined, error: null, onsuccess: null, onerror: null }
+        queueMicrotask(() => {
+            try {
+                req.result = exec()
+                req.onsuccess?.({ target: req })
+            } catch (err) {
+                req.error = err
+                req.onerror?.({ target: req })
+            }
+        })
+        return req
+    }
+    let openCursorCallsOnBucketHash = 0
+    let openKeyCursorCallsOnBucketHash = 0
+    const databases = new Map()
+    function createStoreData() {
+        return { data: new Map(), indexes: new Map() }
+    }
+    function wrapStore(sd, tx) {
+        const track = req => {
+            tx._pending += 1
+            const origOk = () => {
+                tx._pending -= 1
+                if (tx._pending === 0) queueMicrotask(() => { if (tx._pending === 0) tx.oncomplete?.() })
+            }
+            const origSet = Object.getOwnPropertyDescriptor(req, 'onsuccess')
+            let userOk = null
+            Object.defineProperty(req, 'onsuccess', {
+                get: () => userOk,
+                set: fn => { userOk = fn },
+                configurable: true,
+            })
+            queueMicrotask(() => {
+                try {
+                    req.result = req._exec()
+                    userOk?.({ target: req })
+                    origOk()
+                } catch (err) {
+                    req.error = err
+                    req.onerror?.({ target: req })
+                    tx.onerror?.({ target: tx })
+                }
+            })
+            return req
+        }
+        const makeTracked = exec => track({ _exec: exec, result: undefined, error: null, onerror: null })
+        const makeCursorReq = (list, keyOnly, onUpdate) => {
+            const req = { result: null, error: null, onsuccess: null, onerror: null }
+            tx._pending += 1
+            let idx = 0
+            const step = () => {
+                queueMicrotask(() => {
+                    if (idx >= list.length) {
+                        req.result = null
+                        req.onsuccess?.({ target: req })
+                        tx._pending -= 1
+                        if (tx._pending === 0) queueMicrotask(() => { if (tx._pending === 0) tx.oncomplete?.() })
+                        return
+                    }
+                    const item = list[idx++]
+                    let continued = false
+                    const next = () => { continued = true; step() }
+                    const cursor = keyOnly
+                        ? { key: item.indexKey, primaryKey: item.primaryKey, continue: next }
+                        : {
+                            key: item.indexKey,
+                            primaryKey: item.primaryKey,
+                            value: item.value,
+                            update: v => onUpdate(item.primaryKey, v),
+                            continue: next,
+                        }
+                    req.result = cursor
+                    req.onsuccess?.({ target: req })
+                    if (!continued) {
+                        tx._pending -= 1
+                        if (tx._pending === 0) queueMicrotask(() => { if (tx._pending === 0) tx.oncomplete?.() })
+                    }
+                })
+            }
+            step()
+            return req
+        }
+        return {
+            indexNames: { contains: name => sd.indexes.has(name) },
+            createIndex(name, keyPath) { sd.indexes.set(name, { keyPath }) },
+            deleteIndex(name) { sd.indexes.delete(name) },
+            get: key => makeTracked(() => sd.data.get(key)),
+            put: (val, key) => makeTracked(() => { sd.data.set(key, structuredClone(val)); return key }),
+            delete: key => makeTracked(() => { sd.data.delete(key) }),
+            clear: () => makeTracked(() => { sd.data.clear() }),
+            getAllKeys: range => makeTracked(() => [...sd.data.keys()].filter(k => matchRange(k, range)).sort(idbCmp)),
+            getAll: range => makeTracked(() => [...sd.data.entries()].filter(([k]) => matchRange(k, range)).sort((a, b) => idbCmp(a[0], b[0])).map(([, v]) => structuredClone(v))),
+            openCursor: (range, dir = 'next') => {
+                const items = [...sd.data.entries()]
+                    .filter(([k]) => matchRange(k, range))
+                    .sort((a, b) => (dir === 'prev' ? -idbCmp(a[0], b[0]) : idbCmp(a[0], b[0])))
+                    .map(([k, v]) => ({ indexKey: k, primaryKey: k, value: structuredClone(v) }))
+                return makeCursorReq(items, false, (pk, v) => sd.data.set(pk, structuredClone(v)))
+            },
+            index(name) {
+                const def = sd.indexes.get(name)
+                if (!def) throw new Error(`Index ${name} not found`)
+                const listFor = (range, dir = 'next') => [...sd.data.entries()]
+                    .map(([pk, v]) => ({ indexKey: evalKeyPath(v, def.keyPath), primaryKey: pk, value: structuredClone(v) }))
+                    .filter(it => it.indexKey !== undefined && matchRange(it.indexKey, range))
+                    .sort((a, b) => {
+                        const c = idbCmp(a.indexKey, b.indexKey) || idbCmp(a.primaryKey, b.primaryKey)
+                        return dir === 'prev' ? -c : c
+                    })
+                return {
+                    openCursor(range, dir = 'next') {
+                        if (name === 'bucketHash') openCursorCallsOnBucketHash += 1
+                        return makeCursorReq(listFor(range, dir), false, (pk, v) => sd.data.set(pk, structuredClone(v)))
+                    },
+                    openKeyCursor(range, dir = 'next') {
+                        if (name === 'bucketHash') openKeyCursorCallsOnBucketHash += 1
+                        return makeCursorReq(listFor(range, dir), true, () => {})
+                    },
+                }
+            },
+        }
+    }
+    function makeDbHandle(entry) {
+        return {
+            get version() { return entry.version },
+            get objectStoreNames() {
+                const names = [...entry.stores.keys()]
+                names.contains = n => entry.stores.has(n)
+                return names
+            },
+            createObjectStore(name) {
+                const sd = createStoreData()
+                entry.stores.set(name, sd)
+                return wrapStore(sd, { _pending: 0 })
+            },
+            deleteObjectStore(name) { entry.stores.delete(name) },
+            transaction() {
+                const tx = { _pending: 0, oncomplete: null, onerror: null, objectStore: name => wrapStore(entry.stores.get(name), tx) }
+                return tx
+            },
+            close() {},
+            onversionchange: null,
+        }
+    }
+
+    const bcChannels = new Map()
+    class MockBroadcastChannel {
+        constructor(name) {
+            this.name = name
+            this.onmessage = null
+            if (!bcChannels.has(name)) bcChannels.set(name, new Set())
+            bcChannels.get(name).add(this)
+        }
+        postMessage(data) {
+            for (const ch of bcChannels.get(this.name) || []) {
+                if (ch !== this) ch.onmessage?.({ data: structuredClone(data) })
+            }
+        }
+        close() { bcChannels.get(this.name)?.delete(this) }
+    }
+
+    const prevIdb = globalThis.indexedDB
+    const prevKeyRange = globalThis.IDBKeyRange
+    const prevBc = globalThis.BroadcastChannel
+    globalThis.IDBKeyRange = {
+        only: v => ({ lower: v, upper: v, lowerOpen: false, upperOpen: false }),
+        lowerBound: (v, open = false) => ({ lower: v, lowerOpen: open }),
+        bound: (l, u, lo = false, uo = false) => ({ lower: l, upper: u, lowerOpen: lo, upperOpen: uo }),
+    }
+    globalThis.BroadcastChannel = MockBroadcastChannel
+    globalThis.indexedDB = {
+        open(name, version) {
+            const req = { result: null, transaction: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null }
+            queueMicrotask(() => {
+                let entry = databases.get(name)
+                if (!entry) {
+                    entry = { version: version || 1, stores: new Map() }
+                    databases.set(name, entry)
+                    const db = makeDbHandle(entry)
+                    req.result = db
+                    if (version !== undefined) {
+                        const tx = db.transaction()
+                        req.transaction = tx
+                        req.onupgradeneeded?.({ oldVersion: 0, target: req })
+                    }
+                    req.onsuccess?.({ target: req })
+                    return
+                }
+                const oldVersion = entry.version
+                const db = makeDbHandle(entry)
+                req.result = db
+                if (version !== undefined && version > oldVersion) {
+                    entry.version = version
+                    const tx = db.transaction()
+                    req.transaction = tx
+                    req.onupgradeneeded?.({ oldVersion, target: req })
+                }
+                req.onsuccess?.({ target: req })
+            })
+            return req
+        },
+    }
+
+    try {
+        const dbMod = await import('../js/db.js')
+        const siblingChannel = new MockBroadcastChannel('foliate-pwa-db-sync')
+        const broadcasts = []
+        siblingChannel.onmessage = e => broadcasts.push(e.data)
+
+        // 1. Write 2 records -> seq = 1, 2
+        const r1 = { key: Keys.bookMeta('b1'), hlc: { wall: 1000, counter: 0, node: 'devA' }, value: { title: 'Dune' } }
+        const r2 = { key: Keys.bookmark('b1', 'cfi-1'), hlc: { wall: 1001, counter: 0, node: 'devA' }, value: { label: 'L1', deleted: true } }
+        const w1 = await dbMod.putSyncRecordsBatch([r1, r2])
+        assert.equal(w1.seq, 2)
+        assert.equal(await dbMod.getLatestSyncSeq(), 2)
+
+        // 2. Delete the highest-seq record (simulating compaction) -> latest seq MUST NOT regress!
+        await dbMod.deleteSyncRecordsBatch([r2.key])
+        assert.equal(await dbMod.getLatestSyncSeq(), 2)
+
+        // 3. Subsequent write MUST get seq = 3 (strictly monotonic, never reusing seq = 2)
+        const r3 = { key: Keys.theme('t1'), hlc: { wall: 1002, counter: 0, node: 'devA' }, value: { name: 'Dark', deleted: false } }
+        const w2 = await dbMod.putSyncRecordsBatch([r3])
+        assert.equal(w2.seq, 3)
+        assert.equal(w2.written[0].seq, 3)
+        assert.equal(await dbMod.getLatestSyncSeq(), 3)
+
+        // 4. Merkle root matches computeSyncStateHashes and uses openKeyCursor (0 openCursor calls on bucketHash)
+        const merkle = await dbMod.getSyncRootAndBuckets()
+        const expected = await computeSyncStateHashes([r1, r3])
+        assert.equal(merkle.rootHash, expected.rootHash)
+        assert.deepEqual(merkle.bucketHashes, expected.bucketHashes)
+        assert.ok(openKeyCursorCallsOnBucketHash > 0, 'expected index-only openKeyCursor on bucketHash')
+        assert.equal(openCursorCallsOnBucketHash, 0, 'must not call value-deserializing openCursor on bucketHash')
+
+        // 5. Multi-tab coherence: sibling tab writes directly to IDB and broadcasts dirty bucket
+        assert.ok(broadcasts.some(b => b.type === 'dirty-buckets'))
+        const r4 = { key: Keys.theme('t2'), hlc: { wall: 2000, counter: 0, node: 'devB' }, value: { name: 'Light', deleted: false } }
+        const b4 = bucketForKey(r4.key)
+        const h4 = await hashSyncRecord(r4)
+        databases.get('foliate-pwa-db').stores.get('syncRecords').data.set(r4.key, {
+            seq: 4, hlc: r4.hlc, value: r4.value, bucket: b4, recHash: h4,
+        })
+        siblingChannel.postMessage({ type: 'dirty-buckets', buckets: [b4] })
+        const merkleAfterSibling = await dbMod.getSyncRootAndBuckets()
+        const expectedAfterSibling = await computeSyncStateHashes([r1, r3, r4])
+        assert.equal(merkleAfterSibling.rootHash, expectedAfterSibling.rootHash)
+
+        // 6. Unified peerMeta preserves lastSeenAt alongside availableFiles/localFilesHash/lastRemoteSeq
+        await dbMod.setPeerLastSeen('peer1', 123456)
+        await dbMod.updatePeerMeta('peer1', { availableFiles: ['b1'], localFilesHash: 'fh1', lastRemoteSeq: 9 })
+        await dbMod.setPeerLastSeen('peer1', 234567)
+        const pm = await dbMod.getPeerMeta('peer1')
+        assert.deepEqual(pm, {
+            lastSeenAt: 234567,
+            availableFiles: ['b1'],
+            localFilesHash: 'fh1',
+            lastRemoteSeq: 9,
+        })
+        await dbMod.clearPeerLastRemoteSeqs()
+        assert.equal((await dbMod.getPeerMeta('peer1')).lastRemoteSeq, null)
+        assert.deepEqual((await dbMod.getPeerMeta('peer1')).availableFiles, ['b1'])
+        siblingChannel.close()
+    } finally {
+        globalThis.indexedDB = prevIdb
+        globalThis.IDBKeyRange = prevKeyRange
+        globalThis.BroadcastChannel = prevBc
+    }
 })
