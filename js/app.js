@@ -596,6 +596,7 @@ class FoliatePWA {
     isRestoringLocation = false
     isProgrammaticNavigation = false
     suppressRelocateUntil = 0
+    lastRestoredPosition = null
     stopQrScan = null
     pairingCountdownTimer = null
     downloadBookTarget = null
@@ -2981,6 +2982,7 @@ class FoliatePWA {
         this.isRestoringLocation = true
         this.isProgrammaticNavigation = false
         this.suppressRelocateUntil = 0
+        this.lastRestoredPosition = null
         this.currentBookmarks = await getBookmarksForBook(record.contentHash || record.id)
         this.renderBookmarks()
         this.renderPositions(record)
@@ -3291,6 +3293,7 @@ class FoliatePWA {
 
             if (cfi && cfi !== this.lastSavedCfi) {
                 this.lastSavedCfi = cfi
+                this.lastRestoredPosition = null
                 const topLineCfi = this.currentTopLineCfi || this.getTopLineCfi(detail)
                 const deviceId = this.sync?.deviceId || 'local'
                 const now = Date.now()
@@ -3720,6 +3723,7 @@ class FoliatePWA {
         this.isRestoringLocation = false
         this.isProgrammaticNavigation = false
         this.suppressRelocateUntil = 0
+        this.lastRestoredPosition = null
         $('#reader-container').innerHTML = ''
         $('#reader-view').classList.remove('active')
         $('#library-view').classList.add('active')
@@ -4779,22 +4783,38 @@ class FoliatePWA {
             now,
         })
         const maxHist = this.settings?.maxPositionHistory
-        if (existing.lastCfi && existing.lastCfi !== snapshot.cfi && maxHist !== 0) {
-            const currentSnap = {
-                cfi: existing.lastCfi,
-                ...(existing.lastTopLineCfi ? { topLineCfi: existing.lastTopLineCfi } : {}),
-                fraction: existing.progressFraction || 0,
-                chapter: existing.lastChapter || '',
-                locationLabel: existing.locationLabel || '',
-                savedAt: now,
-                jumpReason: 'restore',
+        const alreadyAtRestored = this.lastRestoredPosition?.bookId === bookId
+        if (!alreadyAtRestored && existing.lastCfi && existing.lastCfi !== snapshot.cfi && maxHist !== 0) {
+            const hist = Array.isArray(existing.positionHistory) ? existing.positionHistory : []
+            const existingIdx = hist.findIndex(h =>
+                h?.cfi === existing.lastCfi
+                || (existing.lastTopLineCfi && h?.topLineCfi === existing.lastTopLineCfi)
+            )
+            if (existingIdx >= 0) {
+                const moved = hist[existingIdx]
+                const rest = hist.filter((_, i) => i !== existingIdx)
+                bookPatch.positionHistory = pushPositionHistory(rest, moved, maxHist)
+            } else {
+                const currentSnap = {
+                    cfi: existing.lastCfi,
+                    ...(existing.lastTopLineCfi ? { topLineCfi: existing.lastTopLineCfi } : {}),
+                    fraction: existing.progressFraction || 0,
+                    chapter: existing.lastChapter || '',
+                    locationLabel: existing.locationLabel || '',
+                    savedAt: now,
+                    jumpReason: 'restore',
+                }
+                bookPatch.positionHistory = pushPositionHistory(hist, currentSnap, maxHist)
             }
-            const deduped = (existing.positionHistory || []).filter(h => h?.cfi !== existing.lastCfi)
-            bookPatch.positionHistory = pushPositionHistory(deduped, currentSnap, maxHist)
         }
         await savePosition(position)
         const updated = await updateBookProgress(bookId, bookPatch)
         if (updated) {
+            this.lastRestoredPosition = {
+                bookId,
+                cfi: snapshot.cfi,
+                topLineCfi: snapshot.topLineCfi || null,
+            }
             this.sync?.notifyPositionChanged(contentHash, { immediate: true })
             let navFailed = false
             if (this.currentBookId === bookId && this.view) {
