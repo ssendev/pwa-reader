@@ -1,26 +1,48 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use directories::BaseDirs;
 use iroh::SecretKey;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrations::{CURRENT_SCHEMA_VERSION, run_migrations};
 use crate::model::{
     GcState, Hlc, HlcMap, NUM_BUCKETS, ParsedKey, SyncRecord, advance_gc_floor,
     book_content_hash_from_key, bucket_for_key, compute_compacted_floor, decode_gc_state_value,
-    derive_initial_group_id, encode_gc_state, find_books_ready_for_purge_step1, hash_sync_record,
-    hlc_compare, hlc_is_zero, hlc_max, hlc_tick_monotonic, is_blocked_by_purged_book,
-    is_book_auxiliary_key, is_hlc_at_or_below_floor, is_purgeable_tombstone, key_book_cover,
-    key_book_delack, key_book_delete, key_book_meta, key_dev_member, key_dev_profile,
-    key_dev_relay, key_group_config, merge_sync_record, normalize_gc_state, now_ms, parse_sync_key,
-    prune_retired_seen_rows, record_self_local_write, short_hash,
+    derive_initial_group_id, encode_gc_state, encode_pairing_code,
+    find_books_ready_for_purge_step1, hash_sync_record, hlc_compare, hlc_is_zero, hlc_max,
+    hlc_tick_monotonic, is_blocked_by_purged_book, is_book_auxiliary_key, is_hlc_at_or_below_floor,
+    is_purgeable_tombstone, key_book_cover, key_book_delack, key_book_delete, key_book_meta,
+    key_dev_member, key_dev_profile, key_dev_relay, key_group_config, merge_sync_record,
+    normalize_gc_state, now_ms, parse_sync_key, prune_retired_seen_rows, record_self_local_write,
+    short_hash,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoredPairingSession {
+    pub secret: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeTransportConfig {
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub custom_relay: bool,
+    #[serde(default)]
+    pub local_gateway_url: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalBookState {
@@ -98,6 +120,7 @@ impl Store {
         let db_path = data_dir.join("state.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open SQLite DB {}", db_path.display()))?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         run_migrations(&conn, &data_dir)?;
 
         let mut device_name = String::new();
@@ -1498,32 +1521,51 @@ impl Store {
         out
     }
 
+    pub fn set_active_pairing(&self, secret: &str, expires_at: u64) -> Result<()> {
+        let json = serde_json::to_string(&StoredPairingSession {
+            secret: secret.to_string(),
+            expires_at,
+        })?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_pairing', ?1)",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_active_pairing(&self) -> Result<Option<StoredPairingSession>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'active_pairing'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str::<StoredPairingSession>(&s).ok()))
+    }
+
+    pub fn clear_active_pairing(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = 'active_pairing'", [])?;
+        Ok(())
+    }
+
+    pub fn set_runtime_transport(&self, cfg: &RuntimeTransportConfig) -> Result<()> {
+        let json = serde_json::to_string(cfg)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('runtime_transport', ?1)",
+            params![json],
+        )?;
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Secret Key & On-Disk Binary Blobs
     // -------------------------------------------------------------------------
 
     pub fn load_or_create_secret_key(&self) -> Result<SecretKey> {
-        let key_path = self.data_dir.join("secret.key");
-        if key_path.exists() {
-            let bytes = std::fs::read(&key_path)
-                .with_context(|| format!("Failed to read {}", key_path.display()))?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("{} must be exactly 32 bytes", key_path.display()))?;
-            return Ok(SecretKey::from_bytes(&arr));
-        }
-
-        let mut arr = [0u8; 32];
-        rand::rng().fill_bytes(&mut arr);
-        let key = SecretKey::from_bytes(&arr);
-        std::fs::write(&key_path, arr)
-            .with_context(|| format!("Failed to write {}", key_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(key)
+        load_or_create_secret_key_in_dir(&self.data_dir)
     }
 
     pub fn book_path(&self, content_hash: &str) -> Result<PathBuf> {
@@ -1637,6 +1679,165 @@ fn validate_hash(hash: &str) -> Result<()> {
         bail!("Invalid hash: {hash}");
     }
     Ok(())
+}
+
+fn load_existing_secret_key(data_dir: &Path) -> Result<SecretKey> {
+    let key_path = data_dir.join("secret.key");
+    let bytes = std::fs::read(&key_path)
+        .with_context(|| format!("Failed to read {}", key_path.display()))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{} must be exactly 32 bytes", key_path.display()))?;
+    Ok(SecretKey::from_bytes(&arr))
+}
+
+fn load_or_create_secret_key_in_dir(data_dir: &Path) -> Result<SecretKey> {
+    let key_path = data_dir.join("secret.key");
+    if key_path.exists() {
+        return load_existing_secret_key(data_dir);
+    }
+
+    let mut arr = [0u8; 32];
+    rand::rng().fill_bytes(&mut arr);
+    let key = SecretKey::from_bytes(&arr);
+    std::fs::write(&key_path, arr)
+        .with_context(|| format!("Failed to write {}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+/// Returns true once the running gateway has initialized `secret.key` and
+/// recorded `meta['runtime_transport']` in `state.db`.
+pub fn has_runtime_transport_in_db(data_dir: &Path) -> bool {
+    if !data_dir.join("secret.key").is_file() {
+        return false;
+    }
+    let db_path = data_dir.join("state.db");
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = Connection::open(&db_path) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    conn.query_row(
+        "SELECT 1 FROM meta WHERE key = 'runtime_transport'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Generate a fresh pairing session and persist it directly into `state.db`'s
+/// `meta['active_pairing']` so an already-running `ebookreader-gateway run`
+/// instance can validate and complete the incoming `PAIR_REQUEST` without
+/// touching the daemon's in-memory sync caches or files.
+pub fn create_pairing_code_in_db(data_dir: &Path, ttl_ms: u64) -> Result<String> {
+    let key = load_existing_secret_key(data_dir)?;
+    let endpoint_id = key.public().to_string();
+
+    let db_path = data_dir.join("state.db");
+    let conn = Connection::open(&db_path)
+        .with_context(|| format!("Failed to open SQLite DB {}", db_path.display()))?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+
+    let device_name: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'device_name'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "EbookReader Gateway".to_string());
+
+    let transport: RuntimeTransportConfig = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'runtime_transport'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            let relay_url = conn
+                .query_row(
+                    "SELECT value FROM sync_records WHERE key = ?1",
+                    params![key_dev_relay(&endpoint_id)],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .and_then(|v| {
+                    v.get("relayUrl")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            RuntimeTransportConfig {
+                relay_url,
+                custom_relay: false,
+                local_gateway_url: String::new(),
+            }
+        });
+
+    let (gw_url, gw_shared) = if !transport.local_gateway_url.trim().is_empty() {
+        (transport.local_gateway_url.trim().to_string(), false)
+    } else {
+        let shared = conn
+            .query_row(
+                "SELECT value FROM sync_records WHERE key = ?1",
+                params![key_group_config()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            .and_then(|v| {
+                v.get("gatewayUrl")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        if shared.is_empty() {
+            (String::new(), false)
+        } else {
+            (shared, true)
+        }
+    };
+
+    let mut buf = [0u8; 16];
+    rand::rng().fill_bytes(&mut buf);
+    let secret = URL_SAFE_NO_PAD.encode(buf);
+    let expires_at = now_ms() + ttl_ms;
+
+    let session_json = serde_json::to_string(&StoredPairingSession {
+        secret: secret.clone(),
+        expires_at,
+    })?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_pairing', ?1)",
+        params![session_json],
+    )?;
+
+    Ok(encode_pairing_code(
+        &endpoint_id,
+        &transport.relay_url,
+        &secret,
+        &device_name,
+        true,
+        transport.custom_relay,
+        &gw_url,
+        gw_shared,
+    ))
 }
 
 #[cfg(test)]

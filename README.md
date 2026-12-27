@@ -38,17 +38,15 @@ cargo build --release
 ### Usage
 
 ```bash
-# Show Endpoint ID, XDG data directory, paired peers, and downloaded books (default)
-./target/release/ebookreader-gateway
+# Show Endpoint ID, XDG data directory, paired peers, and downloaded books
+./target/release/ebookreader-gateway status
 
 # Start the gateway (automatically prints a pairing code when no peers are paired yet)
 ./target/release/ebookreader-gateway run
 
-# Pair with an existing device using a code from Settings → Sync
-./target/release/ebookreader-gateway run --pair 'reader-pair:v1:...'
-
-# Force printing a fresh pairing code on startup
-./target/release/ebookreader-gateway run --print-pair-code
+# Generate a fresh pairing code (writes it to the gateway DB when `run` is already running,
+# or listens directly for pairing when transport flags such as --ws-addr / --use-n0-relay are passed)
+./target/release/ebookreader-gateway print-pair-code
 ```
 
 Optional global flags:

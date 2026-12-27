@@ -13,7 +13,7 @@ use iroh::endpoint::{Connection, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl};
 use rand::RngCore;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::model::{
@@ -25,13 +25,13 @@ use crate::model::{
     normalize_gc_state, now_ms, parse_pairing_code, parse_sync_key, record_self_local_write,
     sha256_hex,
 };
-use crate::storage::Store;
+use crate::storage::{RuntimeTransportConfig, Store};
 use crate::wire::{
     ALPN, MAX_BLOB_BYTES, MAX_RPC_BODY_BYTES, read_body_exact, read_header_and_len, write_frame,
 };
 use crate::ws_server::{WsPeerConn, write_ws_reply};
 
-const PAIRING_TTL_MS: u64 = 10 * 60 * 1000;
+pub const PAIRING_TTL_MS: u64 = 10 * 60 * 1000;
 const RECORD_BATCH_SIZE: usize = 200;
 const ANTI_ENTROPY_INTERVAL_SECS: u64 = 5 * 60;
 
@@ -47,9 +47,11 @@ fn fmt_bytes(n: usize) -> String {
     out
 }
 
-struct PairingSession {
-    secret: String,
-    expires_at: u64,
+#[derive(Debug, Clone)]
+pub enum PairingEvent {
+    Paired { device_id: String, name: String },
+    Expired,
+    Replaced,
 }
 
 pub enum ReplySink {
@@ -68,7 +70,7 @@ pub struct Gateway {
     ws_peers: Mutex<HashMap<String, Arc<WsPeerConn>>>,
     syncing_peers: Mutex<HashSet<String>>,
     downloading_books: Mutex<HashSet<String>>,
-    active_pairing: Mutex<Option<PairingSession>>,
+    pairing_notify: Mutex<Option<oneshot::Sender<PairingEvent>>>,
     custom_relay_url: Option<String>,
     custom_relay: Option<RelayUrl>,
     stun_servers_override: Option<String>,
@@ -123,7 +125,7 @@ impl Gateway {
             ws_peers: Mutex::new(HashMap::new()),
             syncing_peers: Mutex::new(HashSet::new()),
             downloading_books: Mutex::new(HashSet::new()),
-            active_pairing: Mutex::new(None),
+            pairing_notify: Mutex::new(None),
             custom_relay_url,
             custom_relay,
             stun_servers_override: stun_servers_override
@@ -138,6 +140,7 @@ impl Gateway {
             let _ = tokio::time::timeout(Duration::from_secs(10), ep.online()).await;
         }
         gw.ensure_self_device_records(false).await;
+        gw.persist_runtime_transport().await;
         {
             let mut store = gw.store.lock().await;
             let _ = store.ensure_gc_state_initialized(&gw.endpoint_id);
@@ -259,6 +262,16 @@ impl Gateway {
             .unwrap_or_default()
     }
 
+    async fn persist_runtime_transport(&self) {
+        let cfg = RuntimeTransportConfig {
+            relay_url: self.relay_url(),
+            custom_relay: self.custom_relay.is_some(),
+            local_gateway_url: self.local_gateway_url.clone().unwrap_or_default(),
+        };
+        let store = self.store.lock().await;
+        let _ = store.set_runtime_transport(&cfg);
+    }
+
     async fn ensure_self_device_records(&self, reactivate: bool) -> WirePairDevice {
         let relay = self.relay_url();
         let mut store = self.store.lock().await;
@@ -303,6 +316,11 @@ impl Gateway {
                 &my_id,
                 json!({ "relayUrl": relay }),
             );
+            let _ = store.set_runtime_transport(&RuntimeTransportConfig {
+                relay_url: relay.clone(),
+                custom_relay: self.custom_relay.is_some(),
+                local_gateway_url: self.local_gateway_url.clone().unwrap_or_default(),
+            });
         }
 
         let final_name = store.device_name_for(&my_id);
@@ -388,6 +406,12 @@ impl Gateway {
     }
 
     pub async fn start_pairing_session(&self) -> String {
+        self.start_pairing_session_with_notify().await.0
+    }
+
+    pub async fn start_pairing_session_with_notify(
+        &self,
+    ) -> (String, oneshot::Receiver<PairingEvent>) {
         let mut buf = [0u8; 16];
         rand::rng().fill_bytes(&mut buf);
         let secret = URL_SAFE_NO_PAD.encode(buf);
@@ -420,8 +444,17 @@ impl Gateway {
             gw_shared,
         );
 
-        *self.active_pairing.lock().await = Some(PairingSession { secret, expires_at });
-        code
+        let (tx, rx) = oneshot::channel();
+        {
+            let store = self.store.lock().await;
+            if let Err(e) = store.set_active_pairing(&secret, expires_at) {
+                warn!("Failed to persist active pairing session: {e}");
+            }
+        }
+        if let Some(old_tx) = self.pairing_notify.lock().await.replace(tx) {
+            let _ = old_tx.send(PairingEvent::Replaced);
+        }
+        (code, rx)
     }
 
     pub async fn pair_with_code(self: &Arc<Self>, raw_code: &str) -> Result<WirePairDevice> {
@@ -509,6 +542,11 @@ impl Gateway {
     }
 
     pub async fn close(&self) {
+        let ws_conns: Vec<Arc<WsPeerConn>> =
+            self.ws_peers.lock().await.drain().map(|(_, c)| c).collect();
+        for ws in ws_conns {
+            ws.close();
+        }
         let conns: Vec<Connection> = self.connections.lock().await.drain().map(|(_, c)| c).collect();
         for c in conns {
             c.close(0u32.into(), b"shutdown");
@@ -905,33 +943,42 @@ impl Gateway {
             return;
         }
 
-        let mut pairing_guard = self.active_pairing.lock().await;
-        let Some(session) = pairing_guard.as_ref() else {
-            drop(pairing_guard);
-            Self::reply(
-                send,
-                &json!({
-                    "type": "PAIR_ACCEPT",
-                    "v": PROTOCOL_VERSION,
-                    "ok": false,
-                    "error": "No active pairing session on gateway",
-                }),
-                &[],
-            )
-            .await;
-            return;
+        let incoming_secret = msg.get("secret").and_then(|v| v.as_str()).unwrap_or("");
+        let verify_result = {
+            let store = self.store.lock().await;
+            match store.get_active_pairing() {
+                Ok(Some(session)) => {
+                    if now_ms() > session.expires_at {
+                        let _ = store.clear_active_pairing();
+                        Err(("Pairing code expired", true))
+                    } else if !constant_time_eq(incoming_secret, &session.secret) {
+                        Err(("Invalid pairing secret", false))
+                    } else {
+                        let _ = store.clear_active_pairing();
+                        Ok(())
+                    }
+                }
+                Ok(None) => Err(("No active pairing session on gateway", false)),
+                Err(e) => {
+                    warn!("Failed to read active pairing session from DB: {e}");
+                    Err(("No active pairing session on gateway", false))
+                }
+            }
         };
 
-        if now_ms() > session.expires_at {
-            *pairing_guard = None;
-            drop(pairing_guard);
+        if let Err((err_msg, expired)) = verify_result {
+            if expired {
+                if let Some(tx) = self.pairing_notify.lock().await.take() {
+                    let _ = tx.send(PairingEvent::Expired);
+                }
+            }
             Self::reply(
                 send,
                 &json!({
                     "type": "PAIR_ACCEPT",
                     "v": PROTOCOL_VERSION,
                     "ok": false,
-                    "error": "Pairing code expired",
+                    "error": err_msg,
                 }),
                 &[],
             )
@@ -939,25 +986,7 @@ impl Gateway {
             return;
         }
 
-        let incoming_secret = msg.get("secret").and_then(|v| v.as_str()).unwrap_or("");
-        if !constant_time_eq(incoming_secret, &session.secret) {
-            drop(pairing_guard);
-            Self::reply(
-                send,
-                &json!({
-                    "type": "PAIR_ACCEPT",
-                    "v": PROTOCOL_VERSION,
-                    "ok": false,
-                    "error": "Invalid pairing secret",
-                }),
-                &[],
-            )
-            .await;
-            return;
-        }
-
-        *pairing_guard = None;
-        drop(pairing_guard);
+        let notify = self.pairing_notify.lock().await.take();
 
         let remote_dev = msg
             .get("device")
@@ -997,6 +1026,12 @@ impl Gateway {
         .await;
 
         info!("Accepted pairing from {} ({peer_id})", peer.name);
+        if let Some(tx) = notify {
+            let _ = tx.send(PairingEvent::Paired {
+                device_id: peer.device_id.clone(),
+                name: peer.name.clone(),
+            });
+        }
         if !changed.is_empty() {
             self.forward_records_to_other_peers(peer_id, &changed).await;
         }
@@ -3068,5 +3103,155 @@ impl Gateway {
                     .await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use futures_util::{SinkExt, StreamExt};
+    use iroh::SecretKey;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::storage::create_pairing_code_in_db;
+    use crate::ws_server::{
+        FRAME_GW_AUTH, FRAME_GW_AUTH_OK, FRAME_GW_HELLO, FRAME_RPC_REQ, FRAME_RPC_RESP,
+        encode_single_frame, start_ws_server,
+    };
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ebr-gw-dbpair-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn send_ws_pair_request(
+        ws_port: u16,
+        peer_key: &SecretKey,
+        peer_name: &str,
+        secret: &str,
+    ) -> Value {
+        let peer_id = peer_key.public().to_string();
+        let url = format!("ws://127.0.0.1:{ws_port}/ws?deviceId={peer_id}");
+        let (mut ws, _) = connect_async(&url).await.expect("WS connect");
+
+        let hello_msg = ws.next().await.unwrap().unwrap();
+        let hello_bytes = match hello_msg {
+            Message::Binary(b) => b,
+            other => panic!("Expected binary hello, got {other:?}"),
+        };
+        assert_eq!(hello_bytes[0], FRAME_GW_HELLO);
+        let hello: Value = serde_json::from_slice(&hello_bytes[1..]).unwrap();
+        let challenge = BASE64
+            .decode(hello["challenge"].as_str().unwrap())
+            .unwrap();
+
+        let sig = peer_key.sign(&challenge);
+        let mut auth_frame = Vec::with_capacity(65);
+        auth_frame.push(FRAME_GW_AUTH);
+        auth_frame.extend_from_slice(&sig.to_bytes());
+        ws.send(Message::Binary(auth_frame.into())).await.unwrap();
+
+        let auth_ok = ws.next().await.unwrap().unwrap();
+        let auth_ok_bytes = match auth_ok {
+            Message::Binary(b) => b,
+            other => panic!("Expected binary auth ok, got {other:?}"),
+        };
+        assert_eq!(auth_ok_bytes.as_ref(), &[FRAME_GW_AUTH_OK]);
+
+        let req_header = json!({
+            "type": "PAIR_REQUEST",
+            "v": PROTOCOL_VERSION,
+            "secret": secret,
+            "device": {
+                "deviceId": peer_id,
+                "name": peer_name,
+                "color": "#3366ff",
+                "relayUrl": "",
+                "isGateway": false,
+            }
+        })
+        .to_string();
+        let req_frame = encode_single_frame(FRAME_RPC_REQ, 1, &req_header, &[]).unwrap();
+        ws.send(Message::Binary(req_frame.into())).await.unwrap();
+
+        let resp_msg = ws.next().await.unwrap().unwrap();
+        let resp_bytes = match resp_msg {
+            Message::Binary(b) => b,
+            other => panic!("Expected binary rpc resp, got {other:?}"),
+        };
+        assert_eq!(resp_bytes[0], FRAME_RPC_RESP);
+        let hdr_len = u32::from_be_bytes([
+            resp_bytes[5],
+            resp_bytes[6],
+            resp_bytes[7],
+            resp_bytes[8],
+        ]) as usize;
+        serde_json::from_slice(&resp_bytes[9..9 + hdr_len]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn db_written_pair_code_pairs_against_running_gateway_and_is_single_use() {
+        let dir = temp_data_dir("live");
+        let store = Store::open(dir.clone(), Some("TestGW".into())).unwrap();
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let public_gw_url = format!("ws://127.0.0.1:{ws_port}/ws");
+        let gw = Gateway::start(store, None, false, None, Some(public_gw_url.clone()))
+            .await
+            .unwrap();
+        start_ws_server(Arc::clone(&gw), &format!("127.0.0.1:{ws_port}"))
+            .await
+            .unwrap();
+
+        // Simulate a separate `ebookreader-gateway print-pair-code` process writing to SQLite
+        let code1 = create_pairing_code_in_db(&dir, PAIRING_TTL_MS).unwrap();
+        let ticket1 = parse_pairing_code(&code1).unwrap();
+        assert_eq!(ticket1.endpoint_id, gw.endpoint_id());
+        assert_eq!(ticket1.gateway_url, public_gw_url);
+        assert_eq!(ticket1.device_name, "TestGW");
+        assert!(ticket1.is_gateway);
+
+        // Generating a second code overwrites the active DB session
+        let code2 = create_pairing_code_in_db(&dir, PAIRING_TTL_MS).unwrap();
+        let ticket2 = parse_pairing_code(&code2).unwrap();
+        assert_ne!(ticket1.secret, ticket2.secret);
+
+        let peer_key = SecretKey::generate();
+        let peer_id = peer_key.public().to_string();
+
+        // Superseded code1 is rejected
+        let reject = send_ws_pair_request(ws_port, &peer_key, "Phone", &ticket1.secret).await;
+        assert_eq!(reject["ok"], false);
+
+        // Active DB code2 succeeds against the running gateway
+        let accept = send_ws_pair_request(ws_port, &peer_key, "Phone", &ticket2.secret).await;
+        assert_eq!(accept["ok"], true);
+        assert_eq!(accept["device"]["deviceId"], gw.endpoint_id());
+        assert!(gw.is_active_peer(&peer_id).await);
+
+        // Single-use: replaying code2 from another device is rejected
+        let peer2 = SecretKey::generate();
+        let replay = send_ws_pair_request(ws_port, &peer2, "Other", &ticket2.secret).await;
+        assert_eq!(replay["ok"], false);
+
+        gw.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
