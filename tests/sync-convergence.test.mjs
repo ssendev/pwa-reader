@@ -1092,6 +1092,7 @@ test('db.js v8: monotonic syncSeq across compaction, key-cursor bucketHash, mult
     }
     let openCursorCallsOnBucketHash = 0
     let openKeyCursorCallsOnBucketHash = 0
+    let readwriteTxCount = 0
     const databases = new Map()
     function createStoreData() {
         return { data: new Map(), indexes: new Map() }
@@ -1214,7 +1215,8 @@ test('db.js v8: monotonic syncSeq across compaction, key-cursor bucketHash, mult
                 return wrapStore(sd, { _pending: 0 })
             },
             deleteObjectStore(name) { entry.stores.delete(name) },
-            transaction() {
+            transaction(storeNames, mode) {
+                if (mode === 'readwrite') readwriteTxCount += 1
                 const tx = { _pending: 0, oncomplete: null, onerror: null, objectStore: name => wrapStore(entry.stores.get(name), tx) }
                 return tx
             },
@@ -1340,10 +1342,213 @@ test('db.js v8: monotonic syncSeq across compaction, key-cursor bucketHash, mult
         await dbMod.clearPeerLastRemoteSeqs()
         assert.equal((await dbMod.getPeerMeta('peer1')).lastRemoteSeq, null)
         assert.deepEqual((await dbMod.getPeerMeta('peer1')).availableFiles, ['b1'])
+
+        // 7. Exact exclusive UTF-16 prefixUpperBound & prefixRange (includes \uffff+suffix, excludes next code unit)
+        assert.equal(dbMod.prefixUpperBound('book:'), 'book;')
+        assert.equal(dbMod.prefixUpperBound('a\uffff'), 'b')
+        assert.equal(dbMod.prefixUpperBound('\uffff'), null)
+        assert.equal(dbMod.prefixUpperBound(''), null)
+        const bmEdge = { key: 'bm:b1:\ufffftail', hlc: { wall: 3000, counter: 0, node: 'devA' }, value: { label: 'Edge', deleted: false } }
+        const bmNext = { key: 'bm:b1;other', hlc: { wall: 3001, counter: 0, node: 'devA' }, value: { label: 'Other', deleted: false } }
+        await dbMod.putSyncRecordsBatch([bmEdge, bmNext])
+        const b1Bookmarks = await dbMod.getSyncRecordsByPrefix('bm:b1:')
+        assert.deepEqual(b1Bookmarks.map(r => r.key), ['bm:b1:\ufffftail'])
+
+        // 8. Atomic multi-store transactions (single readwrite tx per batch)
+        await dbMod.updateLocalBook('b1', { hasFile: true })
+        await dbMod.updateLocalBook('bDrop', { hasFile: true })
+        await dbMod.saveBookFile('bDrop', { size: 42 })
+        await dbMod.updatePeerMeta('peerDrop', { lastSeenAt: 10, lastRemoteSeq: 5 })
+        await dbMod.updatePeerMeta('peerKeep', { lastSeenAt: 20, lastRemoteSeq: 8 })
+
+        // 8a. putSyncRecordsBatch commits records + deleteKeys + syncSettings + gcState + localBookUpdates in ONE tx
+        const txBeforePut = readwriteTxCount
+        const putRes = await dbMod.putSyncRecordsBatch(
+            [{ key: Keys.theme('t3'), hlc: { wall: 4000, counter: 0, node: 'devA' }, value: { name: 'Atomic', deleted: false } }],
+            {
+                deleteKeys: ['bm:b1;other'],
+                syncSettings: { deviceName: 'AtomicReader', lastSyncedSeq: 99 },
+                gcState: { groupId: 'g1', gen: 2 },
+                localBookUpdates: [['b1', { syncedGroupId: 'g1', syncedGen: 2 }]],
+            },
+        )
+        assert.equal(readwriteTxCount - txBeforePut, 1, 'putSyncRecordsBatch must commit in a single readwrite tx')
+        assert.equal(await dbMod.getSyncRecord('bm:b1;other'), null)
+        assert.equal((await dbMod.getSyncSettings()).deviceName, 'AtomicReader')
+        assert.deepEqual(await dbMod.getGcState(), { groupId: 'g1', gen: 2 })
+        assert.equal((await dbMod.getLocalBook('b1')).syncedGen, 2)
+        assert.equal(putRes.written.length, 1)
+
+        // 8b. saveSyncMetadata commits syncSettings + gcState in ONE tx
+        const txBeforeMeta = readwriteTxCount
+        await dbMod.saveSyncMetadata({
+            syncSettings: { deviceName: 'MetaReader', lastSyncedSeq: 100 },
+            gcState: { groupId: 'g1', gen: 3 },
+        })
+        assert.equal(readwriteTxCount - txBeforeMeta, 1, 'saveSyncMetadata must commit in a single readwrite tx')
+        assert.equal((await dbMod.getSyncSettings()).deviceName, 'MetaReader')
+        assert.equal((await dbMod.getGcState()).gen, 3)
+
+        // 8c. deleteSyncRecordsBatch commits deletes + localBooks/bookFiles + peerMeta + clearPeerLastRemoteSeqs + gcState + syncSettings in ONE tx
+        const txBeforeDel = readwriteTxCount
+        await dbMod.deleteSyncRecordsBatch(['bm:b1:\ufffftail'], {
+            deleteLocalBooks: ['bDrop'],
+            localBookUpdates: [['b1', { syncedGen: 4 }]],
+            deletePeerMetaIds: ['peerDrop'],
+            clearPeerLastRemoteSeqs: true,
+            gcState: { groupId: 'g1', gen: 4 },
+            syncSettings: { deviceName: 'Compacted', lastSyncedSeq: 101 },
+        })
+        assert.equal(readwriteTxCount - txBeforeDel, 1, 'deleteSyncRecordsBatch must commit in a single readwrite tx')
+        assert.equal(await dbMod.getSyncRecord('bm:b1:\ufffftail'), null)
+        assert.equal(await dbMod.getLocalBook('bDrop'), null)
+        assert.equal(await dbMod.getBookFile('bDrop'), null)
+        assert.equal((await dbMod.getLocalBook('b1')).syncedGen, 4)
+        assert.equal(await dbMod.getPeerMeta('peerDrop'), null)
+        assert.equal((await dbMod.getPeerMeta('peerKeep')).lastRemoteSeq, null)
+        assert.equal((await dbMod.getGcState()).gen, 4)
+
+        // 8d. replaceSyncRecordsBatch commits snapshot + callback syncSettings(seq) + gcState + peerMeta in ONE tx
+        await dbMod.updatePeerMeta('peerKeep', { lastRemoteSeq: 77 })
+        const txBeforeReplace = readwriteTxCount
+        let seenSeqInCb = null
+        await dbMod.replaceSyncRecordsBatch([r1, r3], {
+            clearPeerLastRemoteSeqIds: ['peerKeep'],
+            gcState: { groupId: 'g2', gen: 1 },
+            syncSettings: seq => {
+                seenSeqInCb = seq
+                return { deviceName: 'SnapReader', lastGroupId: 'g2', lastGroupGen: 1, lastSyncedSeq: seq }
+            },
+        })
+        assert.equal(readwriteTxCount - txBeforeReplace, 1, 'replaceSyncRecordsBatch must commit in a single readwrite tx')
+        assert.equal(seenSeqInCb, 2)
+        assert.equal((await dbMod.getSyncSettings()).lastSyncedSeq, 2)
+        assert.equal((await dbMod.getGcState()).groupId, 'g2')
+        assert.equal((await dbMod.getPeerMeta('peerKeep')).lastRemoteSeq, null)
+
         siblingChannel.close()
     } finally {
         globalThis.indexedDB = prevIdb
         globalThis.IDBKeyRange = prevKeyRange
         globalThis.BroadcastChannel = prevBc
     }
+})
+
+test('sw.js caches IndexedDB handle across media fetches and releases immediately on versionchange', async () => {
+    const fs = await import('node:fs')
+    const vm = await import('node:vm')
+    const swCode = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8')
+
+    let openCalls = 0
+    let closeCalls = 0
+    let currentDb = null
+    let failNextTxWithInvalidState = false
+    const coverData = new Map([
+        ['aaaa', new Blob([new Uint8Array([1, 2, 3])], { type: 'image/webp' })],
+        ['bbbb', new Blob([new Uint8Array([4, 5, 6])], { type: 'image/jpeg' })],
+    ])
+
+    const listeners = new Map()
+    const sandbox = {
+        URL,
+        Blob,
+        Response,
+        Headers,
+        Uint8Array,
+        DataView,
+        TextDecoder,
+        decodeURIComponent,
+        Number,
+        Promise,
+        caches: {
+            open: async () => ({ match: async () => null, put: async () => {} }),
+            match: async () => null,
+            keys: async () => [],
+            delete: async () => true,
+        },
+        fetch: async () => new Response('', { status: 404 }),
+        indexedDB: {
+            open() {
+                openCalls += 1
+                const req = { result: null, onsuccess: null, onerror: null }
+                queueMicrotask(() => {
+                    const db = {
+                        closed: false,
+                        onversionchange: null,
+                        onclose: null,
+                        objectStoreNames: { contains: name => name === 'coverBlobs' || name === 'fontBlobs' },
+                        transaction(storeName) {
+                            if (failNextTxWithInvalidState || db.closed) {
+                                failNextTxWithInvalidState = false
+                                const err = new Error('The database connection is closing.')
+                                err.name = 'InvalidStateError'
+                                throw err
+                            }
+                            return {
+                                objectStore: () => ({
+                                    get(key) {
+                                        const getReq = { result: null, onsuccess: null, onerror: null }
+                                        queueMicrotask(() => {
+                                            getReq.result = storeName === 'coverBlobs' ? (coverData.get(key) || null) : null
+                                            getReq.onsuccess?.({ target: getReq })
+                                        })
+                                        return getReq
+                                    },
+                                }),
+                            }
+                        },
+                        close() {
+                            if (!db.closed) {
+                                db.closed = true
+                                closeCalls += 1
+                            }
+                        },
+                    }
+                    currentDb = db
+                    req.result = db
+                    req.onsuccess?.({ target: req })
+                })
+                return req
+            },
+        },
+        self: {
+            location: { origin: 'https://reader.local' },
+            addEventListener(type, fn) { listeners.set(type, fn) },
+            skipWaiting: () => Promise.resolve(),
+            clients: { claim: () => Promise.resolve() },
+        },
+    }
+    vm.runInNewContext(swCode, sandbox)
+    const fetchHandler = listeners.get('fetch')
+    assert.ok(fetchHandler)
+
+    const fetchCover = hash => new Promise(resolve => {
+        fetchHandler({
+            request: { method: 'GET', url: `https://reader.local/covers/${hash}` },
+            respondWith: p => resolve(p),
+        })
+    })
+
+    // 1. Multiple cover fetches share a single IndexedDB connection
+    const [r1, r2, r3] = await Promise.all([fetchCover('aaaa'), fetchCover('bbbb'), fetchCover('aaaa')])
+    assert.equal(r1.status, 200)
+    assert.equal(r2.status, 200)
+    assert.equal(r3.status, 200)
+    assert.equal(openCalls, 1, 'should reuse cached IndexedDB handle across fetches')
+    assert.equal(closeCalls, 0)
+
+    // 2. Tab schema upgrade triggers onversionchange -> SW closes DB immediately and reopens on next fetch
+    assert.equal(typeof currentDb.onversionchange, 'function')
+    currentDb.onversionchange()
+    assert.equal(closeCalls, 1, 'versionchange must close cached handle immediately')
+
+    const r4 = await fetchCover('aaaa')
+    assert.equal(r4.status, 200)
+    assert.equal(openCalls, 2, 'should reopen cleanly after versionchange')
+
+    // 3. InvalidStateError race recovers transparently by reopening once
+    failNextTxWithInvalidState = true
+    const r5 = await fetchCover('bbbb')
+    assert.equal(r5.status, 200)
+    assert.equal(openCalls, 3, 'should retry once after InvalidStateError')
 })

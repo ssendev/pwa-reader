@@ -200,8 +200,27 @@ function readStoreEntries(store, range = undefined) {
     })
 }
 
+/**
+ * Compute the exact exclusive UTF-16 upper bound for an IndexedDB string
+ * prefix scan (matching IndexedDB's UTF-16 code-unit key ordering).
+ * Returns `null` only if every code unit in `prefix` is `0xFFFF`.
+ */
+export function prefixUpperBound(prefix) {
+    const str = String(prefix ?? '')
+    for (let i = str.length - 1; i >= 0; i--) {
+        const code = str.charCodeAt(i)
+        if (code < 0xffff) {
+            return str.slice(0, i) + String.fromCharCode(code + 1)
+        }
+    }
+    return null
+}
+
 function prefixRange(prefix) {
-    return IDBKeyRange.bound(prefix, `${prefix}\uffff`)
+    const upper = prefixUpperBound(prefix)
+    return upper === null
+        ? IDBKeyRange.lowerBound(prefix, false)
+        : IDBKeyRange.bound(prefix, upper, false, true)
 }
 
 function hydrateSyncRecord(key, stored) {
@@ -278,7 +297,7 @@ async function readBucketKeyHashPairs(bucketIdx) {
     return new Promise((resolve, reject) => {
         const tx = db.transaction('syncRecords', 'readonly')
         const idx = tx.objectStore('syncRecords').index('bucketHash')
-        const range = IDBKeyRange.bound([bucketIdx, ''], [bucketIdx, '\uffff'])
+        const range = IDBKeyRange.bound([bucketIdx, ''], [bucketIdx + 1, ''], false, true)
         const pairs = []
         idx.openKeyCursor(range).onsuccess = e => {
             const c = e.target.result
@@ -530,59 +549,218 @@ export async function getLatestSyncSeq() {
     })
 }
 
+function hasAtomicSideEffects(opts) {
+    if (!opts) return false
+    return opts.syncSettings !== undefined
+        || opts.gcState !== undefined
+        || (Array.isArray(opts.deleteLocalBooks) && opts.deleteLocalBooks.length > 0)
+        || (Array.isArray(opts.localBookUpdates) && opts.localBookUpdates.length > 0)
+        || (Array.isArray(opts.deletePeerMetaIds) && opts.deletePeerMetaIds.length > 0)
+        || Boolean(opts.clearAllPeerMeta)
+        || Boolean(opts.clearPeerLastRemoteSeqs)
+        || (Array.isArray(opts.clearPeerLastRemoteSeqIds) && opts.clearPeerLastRemoteSeqIds.length > 0)
+}
+
+function collectAtomicStoreNames(baseStores, opts = {}) {
+    const stores = new Set(baseStores)
+    if (opts.syncSettings !== undefined || opts.gcState !== undefined) {
+        stores.add('settings')
+    }
+    if ((opts.deleteLocalBooks && opts.deleteLocalBooks.length > 0)
+        || (opts.localBookUpdates && opts.localBookUpdates.length > 0)) {
+        stores.add('localBooks')
+    }
+    if (opts.deleteLocalBooks && opts.deleteLocalBooks.length > 0) {
+        stores.add('bookFiles')
+    }
+    if ((opts.deletePeerMetaIds && opts.deletePeerMetaIds.length > 0)
+        || opts.clearAllPeerMeta
+        || opts.clearPeerLastRemoteSeqs
+        || (opts.clearPeerLastRemoteSeqIds && opts.clearPeerLastRemoteSeqIds.length > 0)) {
+        stores.add('peerMeta')
+    }
+    return [...stores]
+}
+
+function applyAtomicSideEffects(tx, opts = {}, committedSeq = null) {
+    if (opts.syncSettings !== undefined || opts.gcState !== undefined) {
+        const settingsStore = tx.objectStore('settings')
+        if (opts.syncSettings !== undefined) {
+            const resolved = typeof opts.syncSettings === 'function'
+                ? opts.syncSettings(committedSeq)
+                : opts.syncSettings
+            if (resolved !== undefined) settingsStore.put(resolved, 'sync')
+        }
+        if (opts.gcState !== undefined) {
+            settingsStore.put(opts.gcState, 'gcState')
+        }
+    }
+    const deletedBooks = new Set()
+    if (opts.deleteLocalBooks && opts.deleteLocalBooks.length > 0) {
+        const lbStore = tx.objectStore('localBooks')
+        const bfStore = tx.objectStore('bookFiles')
+        for (const ch of opts.deleteLocalBooks) {
+            if (!ch) continue
+            deletedBooks.add(ch)
+            lbStore.delete(ch)
+            bfStore.delete(ch)
+        }
+    }
+    if (opts.localBookUpdates && opts.localBookUpdates.length > 0) {
+        const lbStore = tx.objectStore('localBooks')
+        for (const [ch, patch] of opts.localBookUpdates) {
+            if (!ch || !patch || deletedBooks.has(ch)) continue
+            const getReq = lbStore.get(ch)
+            getReq.onsuccess = () => {
+                const existing = { ...DEFAULT_LOCAL_BOOK, ...(getReq.result || {}) }
+                lbStore.put(pickLocalBookFields({ ...existing, ...patch }), ch)
+            }
+        }
+    }
+    if (opts.clearAllPeerMeta) {
+        tx.objectStore('peerMeta').clear()
+    } else {
+        const deletedPeers = new Set()
+        if (opts.deletePeerMetaIds && opts.deletePeerMetaIds.length > 0) {
+            const pmStore = tx.objectStore('peerMeta')
+            for (const pid of opts.deletePeerMetaIds) {
+                if (!pid) continue
+                deletedPeers.add(pid)
+                pmStore.delete(pid)
+            }
+        }
+        if (opts.clearPeerLastRemoteSeqs) {
+            const pmStore = tx.objectStore('peerMeta')
+            pmStore.openCursor().onsuccess = e => {
+                const c = e.target.result
+                if (!c) return
+                if (!deletedPeers.has(c.key)) {
+                    const norm = normalizePeerMeta(c.value)
+                    if (norm.lastRemoteSeq !== null) {
+                        norm.lastRemoteSeq = null
+                        c.update(norm)
+                    }
+                }
+                c.continue()
+            }
+        } else if (opts.clearPeerLastRemoteSeqIds && opts.clearPeerLastRemoteSeqIds.length > 0) {
+            const pmStore = tx.objectStore('peerMeta')
+            for (const pid of opts.clearPeerLastRemoteSeqIds) {
+                if (!pid || deletedPeers.has(pid)) continue
+                const getReq = pmStore.get(pid)
+                getReq.onsuccess = () => {
+                    if (!getReq.result) return
+                    const norm = normalizePeerMeta(getReq.result)
+                    if (norm.lastRemoteSeq !== null) {
+                        norm.lastRemoteSeq = null
+                        pmStore.put(norm, pid)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Atomically persist `settings['sync']` and/or `settings['gcState']` in a
+ * single IndexedDB `readwrite` transaction.
+ */
+export async function saveSyncMetadata({ syncSettings = undefined, gcState = undefined } = {}) {
+    if (syncSettings === undefined && gcState === undefined) return
+    const db = await openDB()
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('settings', 'readwrite')
+        const store = tx.objectStore('settings')
+        if (syncSettings !== undefined) store.put(syncSettings, 'sync')
+        if (gcState !== undefined) store.put(gcState, 'gcState')
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+    })
+}
+
 /**
  * Atomically write a batch of SyncRecords with strictly monotonic `seq`
  * persisted in `settings['syncSeq']` (never regresses after compaction deletes),
- * precomputed `bucket`, and `recHash`, then incrementally refresh only dirty
- * buckets in the O(1) Merkle cache.
+ * precomputed `bucket`, and `recHash`, optionally alongside atomic deletes and
+ * metadata/local-store updates in the same IndexedDB transaction, then
+ * incrementally refresh only dirty buckets in the O(1) Merkle cache.
  */
-export async function putSyncRecordsBatch(records) {
-    if (!records || records.length === 0) return { seq: await getLatestSyncSeq(), written: [] }
+export async function putSyncRecordsBatch(records, options = {}) {
     // Precompute bucket + recHash outside the IDB transaction so async SHA-256
     // never stalls or auto-commits the transaction.
     const prepared = []
     const dirtyBuckets = new Set()
-    for (const r of records) {
+    for (const r of records || []) {
         if (!r?.key) continue
         const bucket = bucketForKey(r.key)
         const recHash = await hashSyncRecord(r)
         prepared.push({ key: r.key, hlc: r.hlc, value: r.value, bucket, recHash })
         dirtyBuckets.add(bucket)
     }
-    if (prepared.length === 0) return { seq: await getLatestSyncSeq(), written: [] }
+    const validDeletes = Array.isArray(options.deleteKeys)
+        ? options.deleteKeys.filter(Boolean)
+        : []
+    for (const k of validDeletes) dirtyBuckets.add(bucketForKey(k))
+    const sideEffects = hasAtomicSideEffects(options)
+    if (prepared.length === 0 && validDeletes.length === 0 && !sideEffects) {
+        return { seq: await getLatestSyncSeq(), written: [] }
+    }
 
     const db = await openDB()
+    const baseStores = (prepared.length > 0 || validDeletes.length > 0)
+        ? ['syncRecords', 'settings']
+        : ['settings']
+    const storeNames = collectAtomicStoreNames(baseStores, options)
+
     const result = await new Promise((resolve, reject) => {
-        const tx = db.transaction(['syncRecords', 'settings'], 'readwrite')
-        const syncStore = tx.objectStore('syncRecords')
+        const tx = db.transaction(storeNames, 'readwrite')
         const settingsStore = tx.objectStore('settings')
         const written = []
         let nextSeq = 0
 
-        const seqReq = settingsStore.get('syncSeq')
-        seqReq.onsuccess = () => {
-            const storedSeq = (typeof seqReq.result === 'number' && Number.isFinite(seqReq.result) && seqReq.result > 0)
-                ? Math.floor(seqReq.result)
-                : 0
-            const curReq = syncStore.index('seq').openKeyCursor(null, 'prev')
-            curReq.onsuccess = () => {
-                const k = curReq.result?.key
-                const cursorSeq = (typeof k === 'number' && Number.isFinite(k) && k > 0) ? Math.floor(k) : 0
-                nextSeq = Math.max(storedSeq, cursorSeq)
-                for (const p of prepared) {
-                    nextSeq += 1
-                    const stored = { seq: nextSeq, hlc: p.hlc, value: p.value, bucket: p.bucket, recHash: p.recHash }
-                    syncStore.put(stored, p.key)
-                    written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
+        if (prepared.length > 0) {
+            const syncStore = tx.objectStore('syncRecords')
+            const seqReq = settingsStore.get('syncSeq')
+            seqReq.onsuccess = () => {
+                const storedSeq = (typeof seqReq.result === 'number' && Number.isFinite(seqReq.result) && seqReq.result > 0)
+                    ? Math.floor(seqReq.result)
+                    : 0
+                const curReq = syncStore.index('seq').openKeyCursor(null, 'prev')
+                curReq.onsuccess = () => {
+                    const k = curReq.result?.key
+                    const cursorSeq = (typeof k === 'number' && Number.isFinite(k) && k > 0) ? Math.floor(k) : 0
+                    nextSeq = Math.max(storedSeq, cursorSeq)
+                    for (const p of prepared) {
+                        nextSeq += 1
+                        const stored = { seq: nextSeq, hlc: p.hlc, value: p.value, bucket: p.bucket, recHash: p.recHash }
+                        syncStore.put(stored, p.key)
+                        written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
+                    }
+                    for (const delKey of validDeletes) syncStore.delete(delKey)
+                    settingsStore.put(nextSeq, 'syncSeq')
+                    applyAtomicSideEffects(tx, options, nextSeq)
                 }
-                settingsStore.put(nextSeq, 'syncSeq')
+            }
+        } else {
+            const seqReq = settingsStore.get('syncSeq')
+            seqReq.onsuccess = () => {
+                nextSeq = (typeof seqReq.result === 'number' && Number.isFinite(seqReq.result) && seqReq.result > 0)
+                    ? Math.floor(seqReq.result)
+                    : 0
+                if (validDeletes.length > 0) {
+                    const syncStore = tx.objectStore('syncRecords')
+                    for (const delKey of validDeletes) syncStore.delete(delKey)
+                }
+                applyAtomicSideEffects(tx, options, nextSeq)
             }
         }
         tx.oncomplete = () => resolve({ seq: nextSeq, written })
         tx.onerror = () => reject(tx.error)
     })
 
-    await refreshDirtyBuckets(dirtyBuckets)
+    if (dirtyBuckets.size > 0) {
+        await refreshDirtyBuckets(dirtyBuckets)
+    }
     return result
 }
 
@@ -592,25 +770,31 @@ export async function deleteSyncRecord(key) {
     await refreshDirtyBuckets(new Set([bucketForKey(key)]))
 }
 
-export async function deleteSyncRecordsBatch(keys) {
-    if (!keys || keys.length === 0) return 0
-    const valid = keys.filter(Boolean)
-    if (valid.length === 0) return 0
+export async function deleteSyncRecordsBatch(keys, options = {}) {
+    const valid = (keys || []).filter(Boolean)
+    const sideEffects = hasAtomicSideEffects(options)
+    if (valid.length === 0 && !sideEffects) return 0
     const dirtyBuckets = new Set()
     for (const k of valid) dirtyBuckets.add(bucketForKey(k))
+    const storeNames = collectAtomicStoreNames(valid.length > 0 ? ['syncRecords'] : [], options)
     const db = await openDB()
     await new Promise((resolve, reject) => {
-        const tx = db.transaction('syncRecords', 'readwrite')
-        const store = tx.objectStore('syncRecords')
-        for (const k of valid) store.delete(k)
+        const tx = db.transaction(storeNames, 'readwrite')
+        if (valid.length > 0) {
+            const store = tx.objectStore('syncRecords')
+            for (const k of valid) store.delete(k)
+        }
+        applyAtomicSideEffects(tx, options, null)
         tx.oncomplete = () => resolve()
         tx.onerror = () => reject(tx.error)
     })
-    await refreshDirtyBuckets(dirtyBuckets)
+    if (dirtyBuckets.size > 0) {
+        await refreshDirtyBuckets(dirtyBuckets)
+    }
     return valid.length
 }
 
-export async function replaceSyncRecordsBatch(records) {
+export async function replaceSyncRecordsBatch(records, options = {}) {
     const prepared = []
     const bucketPairs = Array.from({ length: NUM_BUCKETS }, () => [])
     const dedup = new Map()
@@ -626,8 +810,9 @@ export async function replaceSyncRecordsBatch(records) {
     }
 
     const db = await openDB()
+    const storeNames = collectAtomicStoreNames(['syncRecords', 'settings'], options)
     const result = await new Promise((resolve, reject) => {
-        const tx = db.transaction(['syncRecords', 'settings'], 'readwrite')
+        const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('syncRecords')
         const settingsStore = tx.objectStore('settings')
         store.clear()
@@ -640,6 +825,7 @@ export async function replaceSyncRecordsBatch(records) {
             written.push({ key: p.key, seq: nextSeq, hlc: p.hlc, value: p.value })
         }
         settingsStore.put(nextSeq, 'syncSeq')
+        applyAtomicSideEffects(tx, options, nextSeq)
         tx.oncomplete = () => resolve({ seq: nextSeq, written })
         tx.onerror = () => reject(tx.error)
     })

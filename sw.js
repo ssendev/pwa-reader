@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foliate-pwa-v429'
+const CACHE_NAME = 'foliate-pwa-v430'
 const CUSTOM_FONT_CACHE = 'foliate-custom-font'
 const DB_NAME = 'foliate-pwa-db'
 const CSP_HEADER = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data: https://fonts.gstatic.com; media-src 'self' blob: data:; frame-src blob:; worker-src 'self'; connect-src 'self' blob: data: https: wss: ws:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"
@@ -62,38 +62,64 @@ self.addEventListener('activate', event => {
     )
 })
 
-function readRecordFromDB(storeName, key) {
-    return new Promise(resolve => {
+let cachedDbPromise = null
+
+function closeCachedDB(db) {
+    try { db?.close() } catch { /* ignore */ }
+    cachedDbPromise = null
+}
+
+function getCachedDB() {
+    if (cachedDbPromise) return cachedDbPromise
+    cachedDbPromise = new Promise(resolve => {
         let req
         try {
             req = indexedDB.open(DB_NAME)
         } catch {
+            cachedDbPromise = null
             return resolve(null)
         }
-        req.onerror = () => resolve(null)
+        req.onerror = () => {
+            cachedDbPromise = null
+            resolve(null)
+        }
         req.onsuccess = () => {
             const db = req.result
-            if (!db.objectStoreNames.contains(storeName)) {
-                db.close()
-                return resolve(null)
+            // Immediately release the handle if a tab initiates a schema upgrade
+            db.onversionchange = () => closeCachedDB(db)
+            db.onclose = () => {
+                if (cachedDbPromise) cachedDbPromise = null
             }
+            resolve(db)
+        }
+    })
+    return cachedDbPromise
+}
+
+async function readRecordFromDB(storeName, key) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const db = await getCachedDB()
+        if (!db) return null
+        if (!db.objectStoreNames.contains(storeName)) {
+            closeCachedDB(db)
+            return null
+        }
+        const res = await new Promise(resolve => {
             try {
                 const tx = db.transaction(storeName, 'readonly')
                 const getReq = tx.objectStore(storeName).get(key)
-                getReq.onsuccess = () => {
-                    db.close()
-                    resolve(getReq.result || null)
-                }
-                getReq.onerror = () => {
-                    db.close()
-                    resolve(null)
-                }
-            } catch {
-                db.close()
-                resolve(null)
+                getReq.onsuccess = () => resolve({ ok: true, value: getReq.result || null })
+                getReq.onerror = () => resolve({ ok: false, retry: false })
+            } catch (err) {
+                const retry = err?.name === 'InvalidStateError'
+                if (retry) closeCachedDB(db)
+                resolve({ ok: false, retry })
             }
-        }
-    })
+        })
+        if (res.ok) return res.value
+        if (!res.retry) return null
+    }
+    return null
 }
 
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
