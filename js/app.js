@@ -4784,17 +4784,21 @@ class FoliatePWA {
         })
         const maxHist = this.settings?.maxPositionHistory
         const alreadyAtRestored = this.lastRestoredPosition?.bookId === bookId
-        if (!alreadyAtRestored && existing.lastCfi && existing.lastCfi !== snapshot.cfi && maxHist !== 0) {
+        if (maxHist !== 0 && existing.lastCfi && existing.lastCfi !== snapshot.cfi) {
             const hist = Array.isArray(existing.positionHistory) ? existing.positionHistory : []
+            const matchCfi = alreadyAtRestored ? this.lastRestoredPosition.cfi : existing.lastCfi
+            const matchTopLineCfi = alreadyAtRestored ? this.lastRestoredPosition.topLineCfi : existing.lastTopLineCfi
             const existingIdx = hist.findIndex(h =>
-                h?.cfi === existing.lastCfi
+                h?.cfi === matchCfi
+                || h?.cfi === existing.lastCfi
+                || (matchTopLineCfi && h?.topLineCfi === matchTopLineCfi)
                 || (existing.lastTopLineCfi && h?.topLineCfi === existing.lastTopLineCfi)
             )
             if (existingIdx >= 0) {
                 const moved = hist[existingIdx]
                 const rest = hist.filter((_, i) => i !== existingIdx)
                 bookPatch.positionHistory = pushPositionHistory(rest, moved, maxHist)
-            } else {
+            } else if (!alreadyAtRestored) {
                 const currentSnap = {
                     cfi: existing.lastCfi,
                     ...(existing.lastTopLineCfi ? { topLineCfi: existing.lastTopLineCfi } : {}),
