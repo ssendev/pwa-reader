@@ -856,15 +856,32 @@ class FoliatePWA {
         $('#empty-add-btn').addEventListener('click', onAddClick)
 
         const bindSyncHeaderBtn = (btn, onOpen) => {
+            const isManualMode = () =>
+                this.sync?.syncMode === 'manual' || this.sync?.gwSyncMode === 'manual'
+            const triggerSync = async () => {
+                if (!this.sync?.isEnabled) {
+                    onOpen()
+                    return
+                }
+                this.showToast('Syncing…')
+                try {
+                    await this.sync.runManualSync()
+                    this.showToast('Sync complete')
+                } catch (err) {
+                    console.error('Manual sync failed:', err)
+                    this.showToast(`Sync failed: ${err?.message || err}`)
+                }
+            }
             let longPressTimer = null
             let longPressFired = false
             btn.addEventListener('pointerdown', e => {
-                if ((this.sync?.syncMode !== 'manual' && this.sync?.gwSyncMode !== 'manual') || e.button === 2) return
+                if (e.button === 2) return
                 longPressFired = false
                 clearTimeout(longPressTimer)
                 longPressTimer = setTimeout(() => {
                     longPressFired = true
-                    onOpen()
+                    if (isManualMode()) onOpen()
+                    else triggerSync()
                 }, 500)
             })
             const cancelLongPress = () => clearTimeout(longPressTimer)
@@ -874,22 +891,16 @@ class FoliatePWA {
             btn.addEventListener('contextmenu', e => {
                 e.preventDefault()
                 clearTimeout(longPressTimer)
-                onOpen()
+                if (isManualMode()) onOpen()
+                else triggerSync()
             })
             btn.addEventListener('click', async () => {
                 if (longPressFired) {
                     longPressFired = false
                     return
                 }
-                if (this.sync?.syncMode === 'manual' || this.sync?.gwSyncMode === 'manual') {
-                    this.showToast('Syncing…')
-                    try {
-                        await this.sync.runManualSync()
-                        this.showToast('Sync complete')
-                    } catch (err) {
-                        console.error('Manual sync failed:', err)
-                        this.showToast(`Sync failed: ${err?.message || err}`)
-                    }
+                if (isManualMode()) {
+                    await triggerSync()
                     return
                 }
                 onOpen()
