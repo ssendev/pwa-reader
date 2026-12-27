@@ -54,7 +54,8 @@ cargo build --release
 Optional global flags:
 - `--data-dir <PATH>` — override the XDG data directory
 - `--name <NAME>` — set the device name advertised to paired peers
-- `--relay-url <URL>` — use a custom Iroh relay URL instead of n0's default relays
+- `--relay-url <URL>` — enable Iroh transport using a custom Iroh relay URL
+- `--use-n0-relay` — enable Iroh transport using n0's default public relays (Iroh is disabled if neither `--relay-url` nor `--use-n0-relay` is passed)
 
 ## Credits
 

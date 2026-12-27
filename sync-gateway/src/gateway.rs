@@ -61,7 +61,7 @@ pub enum ReplySink {
 }
 
 pub struct Gateway {
-    endpoint: Endpoint,
+    endpoint: Option<Endpoint>,
     endpoint_id: String,
     store: Mutex<Store>,
     connections: Mutex<HashMap<EndpointId, Connection>>,
@@ -79,10 +79,12 @@ impl Gateway {
     pub async fn start(
         store: Store,
         custom_relay_url: Option<String>,
+        use_n0_relay: bool,
         stun_servers_override: Option<String>,
         local_gateway_url: Option<String>,
     ) -> Result<Arc<Self>> {
         let secret_key = store.load_or_create_secret_key()?;
+        let endpoint_id = secret_key.public().to_string();
 
         let custom_relay = match custom_relay_url.as_deref().map(str::trim) {
             Some(trimmed) if !trimmed.is_empty() => Some(
@@ -92,17 +94,26 @@ impl Gateway {
             _ => None,
         };
 
-        let builder = if let Some(ref relay_url) = custom_relay {
-            Endpoint::builder(presets::Minimal)
+        let endpoint = if let Some(ref relay_url) = custom_relay {
+            let ep = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Custom(RelayMap::from(relay_url.clone())))
+                .secret_key(secret_key)
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .context("Failed to bind Iroh endpoint")?;
+            Some(ep)
+        } else if use_n0_relay {
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .context("Failed to bind Iroh endpoint")?;
+            Some(ep)
         } else {
-            Endpoint::builder(presets::N0)
-        }
-        .secret_key(secret_key)
-        .alpns(vec![ALPN.to_vec()]);
-
-        let endpoint = builder.bind().await.context("Failed to bind Iroh endpoint")?;
-        let endpoint_id = endpoint.id().to_string();
+            None
+        };
 
         let gw = Arc::new(Self {
             endpoint,
@@ -123,26 +134,33 @@ impl Gateway {
                 .filter(|s| !s.is_empty()),
         });
 
-        let _ = tokio::time::timeout(Duration::from_secs(10), gw.endpoint.online()).await;
+        if let Some(ref ep) = gw.endpoint {
+            let _ = tokio::time::timeout(Duration::from_secs(10), ep.online()).await;
+        }
         gw.ensure_self_device_records(false).await;
         {
             let mut store = gw.store.lock().await;
             let _ = store.ensure_gc_state_initialized(&gw.endpoint_id);
         }
 
-        // Accept incoming Iroh connections
-        let gw_accept = Arc::clone(&gw);
-        tokio::spawn(async move {
-            while let Some(incoming) = gw_accept.endpoint.accept().await {
-                let gw_conn = Arc::clone(&gw_accept);
-                tokio::spawn(async move {
-                    match incoming.await {
-                        Ok(conn) => gw_conn.register_connection(conn).await,
-                        Err(e) => debug!("Incoming connection failed: {e}"),
-                    }
-                });
-            }
-        });
+        // Accept incoming Iroh connections (when Iroh is enabled)
+        if gw.endpoint.is_some() {
+            let gw_accept = Arc::clone(&gw);
+            tokio::spawn(async move {
+                let Some(ref ep) = gw_accept.endpoint else {
+                    return;
+                };
+                while let Some(incoming) = ep.accept().await {
+                    let gw_conn = Arc::clone(&gw_accept);
+                    tokio::spawn(async move {
+                        match incoming.await {
+                            Ok(conn) => gw_conn.register_connection(conn).await,
+                            Err(e) => debug!("Incoming connection failed: {e}"),
+                        }
+                    });
+                }
+            });
+        }
 
         // Startup + periodic anti-entropy loop (ensures multi-gateway & peer convergence after restarts)
         let gw_loop = Arc::clone(&gw);
@@ -182,7 +200,7 @@ impl Gateway {
             let connected = self.is_peer_connected(&peer_id).await;
             // Always anti-entropy sync with connected peers and all other active gateways
             // (and dial disconnected Iroh peers that advertise a relay URL)
-            if connected || is_gw || !relay.is_empty() {
+            if connected || (self.endpoint.is_some() && (is_gw || !relay.is_empty())) {
                 let gw = Arc::clone(self);
                 tokio::spawn(async move {
                     gw.sync_with_peer(&peer_id).await;
@@ -229,12 +247,14 @@ impl Gateway {
             .await;
     }
 
+    pub fn iroh_enabled(&self) -> bool {
+        self.endpoint.is_some()
+    }
+
     pub fn relay_url(&self) -> String {
         self.endpoint
-            .addr()
-            .relay_urls()
-            .next()
-            .map(|u| u.to_string())
+            .as_ref()
+            .and_then(|ep| ep.addr().relay_urls().next().map(|u| u.to_string()))
             .or_else(|| self.custom_relay_url.clone())
             .unwrap_or_default()
     }
@@ -493,7 +513,9 @@ impl Gateway {
         for c in conns {
             c.close(0u32.into(), b"shutdown");
         }
-        self.endpoint.close().await;
+        if let Some(ref ep) = self.endpoint {
+            ep.close().await;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -588,8 +610,11 @@ impl Gateway {
             }
         }
 
-        let conn = self
-            .endpoint
+        let Some(ref endpoint) = self.endpoint else {
+            bail!("Iroh transport is disabled (pass --relay-url or --use-n0-relay to enable)");
+        };
+
+        let conn = endpoint
             .connect(addr, ALPN)
             .await
             .with_context(|| format!("Failed to connect to {peer_id_str}"))?;

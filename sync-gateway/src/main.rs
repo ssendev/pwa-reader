@@ -31,9 +31,13 @@ struct Cli {
     #[arg(long, global = true)]
     name: Option<String>,
 
-    /// Custom Iroh relay URL (uses n0 default relays if omitted)
+    /// Custom Iroh relay URL (enables Iroh transport with this relay)
     #[arg(long, global = true)]
     relay_url: Option<String>,
+
+    /// Enable Iroh transport using n0's default public relays
+    #[arg(long, global = true)]
+    use_n0_relay: bool,
 
     /// Local STUN servers override for WebRTC (comma-separated URLs, or "none")
     #[arg(long, global = true)]
@@ -150,7 +154,14 @@ async fn main() -> Result<()> {
             }
 
             let data_dir_display = store.data_dir().display().to_string();
-            let gw = Gateway::start(store, cli.relay_url, cli.stun_servers, cli.gateway_url).await?;
+            let gw = Gateway::start(
+                store,
+                cli.relay_url,
+                cli.use_n0_relay,
+                cli.stun_servers,
+                cli.gateway_url,
+            )
+            .await?;
 
             info!("Gateway started (sync protocol v{})", crate::model::PROTOCOL_VERSION);
             info!("  Data dir:    {data_dir_display}");
@@ -158,6 +169,8 @@ async fn main() -> Result<()> {
             let relay = gw.relay_url();
             if !relay.is_empty() {
                 info!("  Relay URL:   {relay}");
+            } else if !gw.iroh_enabled() {
+                info!("  Iroh:        disabled (pass --relay-url or --use-n0-relay to enable)");
             }
 
             if let Some(ref ws_addr) = cli.ws_addr {
