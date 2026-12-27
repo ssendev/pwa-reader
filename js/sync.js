@@ -3510,7 +3510,7 @@ export class SyncManager {
     }
 
     async _handleWebRtcGetBook(peerId, msg, responder) {
-        if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
+        if (this._activeTransport === 'gateway' || !this.webrtcEnabled || typeof RTCPeerConnection === 'undefined' || !msg?.sdp) {
             await responder.reply(JSON.stringify({ ok: false, fallback: true, error: 'WebRTC unavailable' }), null)
             return
         }
@@ -3633,7 +3633,7 @@ export class SyncManager {
     }
 
     async _downloadBookViaWebRTC(peer, contentHash, reqOffset, onProgress) {
-        if (!this.webrtcEnabled || typeof RTCPeerConnection === 'undefined') return null
+        if (this._activeTransport === 'gateway' || !this.webrtcEnabled || typeof RTCPeerConnection === 'undefined') return null
         const pc = new RTCPeerConnection({ iceServers: this.getIceServers() })
         const dc = pc.createDataChannel('book', { ordered: true })
         dc.binaryType = 'arraybuffer'
@@ -4931,7 +4931,7 @@ export class SyncManager {
                                 hash: contentHash,
                                 offset: reqOffset,
                             }),
-                            makeProgress('Iroh'),
+                            makeProgress(this._activeTransport === 'gateway' ? 'Gateway' : 'Iroh'),
                         )
                     }
                     reachedAnyPeer = true
