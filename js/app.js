@@ -4276,7 +4276,7 @@ class FoliatePWA {
         for (const btn of [$('#library-sync-btn'), $('#reader-sync-btn')]) {
             btn?.classList.toggle('hidden', !show)
         }
-        this.updateBootCache({ showSync: show })
+        this.updateBootCache({ showSync: show, syncUnsynced: Boolean(st?.hasUnsyncedLocal) })
         requestAnimationFrame(() => this.updateAppBarLayout())
     }
 

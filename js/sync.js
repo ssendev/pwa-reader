@@ -336,6 +336,7 @@ export class SyncManager {
 
     constructor(callbacks = {}) {
         this.callbacks = callbacks
+        this._loadUnsyncedState()
     }
 
     /**
@@ -377,6 +378,10 @@ export class SyncManager {
 
         window.addEventListener('online', () => {
             if (this.canSyncNow()) this.syncAllPeers()
+        })
+        window.addEventListener('storage', e => {
+            if (e.key !== 'foliate-sync-unsynced-v1') return
+            this._reloadUnsyncedStateFromStorage()
         })
         document.addEventListener('visibilitychange', () => {
             if (!this.canSyncNow()) return
@@ -4336,9 +4341,73 @@ export class SyncManager {
     // Incremental Live Pushes (`SYNC_PATCH`)
     // -------------------------------------------------------------------------
 
+    _reloadUnsyncedStateFromStorage() {
+        const wasUnsynced = this._unsyncedSeq.size > 0 || this.positionPushTimers.size > 0
+        this._unsyncedSeq.clear()
+        this._peerAckedSeq.clear()
+        this._loadUnsyncedState()
+        const isUnsynced = this._unsyncedSeq.size > 0 || this.positionPushTimers.size > 0
+        if (wasUnsynced !== isUnsynced) {
+            this.callbacks.onStatusChange?.(this.getStatusSnapshot())
+        }
+    }
+
+    _loadUnsyncedState() {
+        try {
+            if (typeof localStorage === 'undefined') return
+            const raw = localStorage.getItem('foliate-sync-unsynced-v1')
+            if (!raw) return
+            const data = JSON.parse(raw)
+            if (!data || typeof data !== 'object') return
+            if (Number.isFinite(data.seq) && data.seq > this._localChangeSeq) {
+                this._localChangeSeq = data.seq
+            }
+            if (Array.isArray(data.unsynced)) {
+                for (const entry of data.unsynced) {
+                    if (Array.isArray(entry) && typeof entry[0] === 'string' && Number.isFinite(entry[1])) {
+                        this._unsyncedSeq.set(entry[0], entry[1])
+                        if (entry[1] > this._localChangeSeq) this._localChangeSeq = entry[1]
+                    }
+                }
+            }
+            if (Array.isArray(data.acked)) {
+                for (const peerEntry of data.acked) {
+                    if (!Array.isArray(peerEntry) || typeof peerEntry[0] !== 'string' || !Array.isArray(peerEntry[1])) continue
+                    const map = new Map()
+                    for (const kv of peerEntry[1]) {
+                        if (Array.isArray(kv) && typeof kv[0] === 'string' && Number.isFinite(kv[1])) {
+                            map.set(kv[0], kv[1])
+                        }
+                    }
+                    if (map.size > 0) this._peerAckedSeq.set(peerEntry[0], map)
+                }
+            }
+        } catch { /* ignore malformed storage */ }
+    }
+
+    _saveUnsyncedState() {
+        try {
+            if (typeof localStorage === 'undefined') return
+            if (this._unsyncedSeq.size === 0) {
+                localStorage.removeItem('foliate-sync-unsynced-v1')
+                return
+            }
+            const acked = []
+            for (const [pid, map] of this._peerAckedSeq.entries()) {
+                if (map.size > 0) acked.push([pid, Array.from(map.entries())])
+            }
+            localStorage.setItem('foliate-sync-unsynced-v1', JSON.stringify({
+                seq: this._localChangeSeq,
+                unsynced: Array.from(this._unsyncedSeq.entries()),
+                acked,
+            }))
+        } catch { /* ignore storage errors */ }
+    }
+
     _markUnsynced(entityKey) {
         const wasUnsynced = this._unsyncedSeq.size > 0 || this.positionPushTimers.size > 0
         this._unsyncedSeq.set(entityKey, ++this._localChangeSeq)
+        this._saveUnsyncedState()
         if (!wasUnsynced) {
             this.callbacks.onStatusChange?.(this.getStatusSnapshot())
         }
@@ -4350,7 +4419,10 @@ export class SyncManager {
             map = new Map()
             this._peerAckedSeq.set(peerId, map)
         }
-        if ((map.get(entityKey) || 0) < seq) map.set(entityKey, seq)
+        if ((map.get(entityKey) || 0) < seq) {
+            map.set(entityKey, seq)
+            this._saveUnsyncedState()
+        }
     }
 
     _markPeerAckedUpTo(peerId, maxSeq) {
@@ -4370,6 +4442,7 @@ export class SyncManager {
             if (hasAll) {
                 this._unsyncedSeq.clear()
                 this._peerAckedSeq.clear()
+                this._saveUnsyncedState()
                 return true
             }
         }
